@@ -14,28 +14,53 @@ pub use registry::{
     Caller, CompletionValues, LocalRegistry, RegisterError, Registry, check, complete,
 };
 
-/// Xiu's version as people read it: Cargo's `1.0.0-alpha` is 1.0.0a. Every place that shows the version takes it
-/// from here.
-pub const VERSION: &str = shown(env!("CARGO_PKG_VERSION_PRE"));
+/// Xiu's version as people read it, MAJOR.MINOR.SUB.REVISION and a letter: Cargo's `1.0.1-alpha.8` is 1.0.1.8a, and
+/// `1.0.0-alpha` is 1.0.0a. An odd SUB is development, an even one a release; REVISION counts the builds. Every place
+/// that shows the version takes it from here.
+pub const VERSION: &str = match std::str::from_utf8(SHOWN.0.split_at(SHOWN.1).0) {
+    Ok(text) => text,
+    Err(_) => panic!("a version is ASCII"),
+};
 
-const fn shown(pre: &str) -> &'static str {
-    macro_rules! short {
-        ($letter:literal) => {
-            concat!(
-                env!("CARGO_PKG_VERSION_MAJOR"),
-                ".",
-                env!("CARGO_PKG_VERSION_MINOR"),
-                ".",
-                env!("CARGO_PKG_VERSION_PATCH"),
-                $letter
-            )
-        };
+const SHOWN: ([u8; 48], usize) = shown(env!("CARGO_PKG_VERSION"));
+
+/// The three numbers, then REVISION behind a point, then the first letter of `alpha` or `beta`.
+const fn shown(cargo: &str) -> ([u8; 48], usize) {
+    let (from, mut to) = (cargo.as_bytes(), [0; 48]);
+    let (mut at, mut len, mut letter) = (0, 0, 0);
+    while at < from.len() {
+        if from[at] == b'-' && at + 1 < from.len() {
+            letter = from[at + 1];
+            at += 1;
+            while at < from.len() && from[at] != b'.' {
+                at += 1;
+            }
+            continue;
+        }
+        to[len] = from[at];
+        len += 1;
+        at += 1;
     }
-    match pre.as_bytes() {
-        b"" => short!(""),
-        b"alpha" => short!("a"),
-        b"beta" => short!("b"),
-        _ => env!("CARGO_PKG_VERSION"),
+    if letter != 0 {
+        to[len] = letter;
+        len += 1;
+    }
+    (to, len)
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn a_build_shows_its_four_numbers_and_its_letter() {
+        for (cargo, want) in [
+            ("1.0.0-alpha", "1.0.0a"),
+            ("1.0.1-alpha.8", "1.0.1.8a"),
+            ("1.0.1-beta.12", "1.0.1.12b"),
+            ("1.0.2", "1.0.2"),
+        ] {
+            let (text, len) = super::shown(cargo);
+            assert_eq!(std::str::from_utf8(&text[..len]).unwrap(), want);
+        }
     }
 }
 

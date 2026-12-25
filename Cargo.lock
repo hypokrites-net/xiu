@@ -3442,7 +3442,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xiu-app"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "arboard",
  "env_logger",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-classic"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-cli"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "libc",
  "png",
@@ -3496,11 +3496,11 @@ dependencies = [
 
 [[package]]
 name = "xiu-command"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 
 [[package]]
 name = "xiu-core"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "libc",
  "log",
@@ -3523,7 +3523,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-draw"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "lhtml-display-list",
  "png",
@@ -3535,7 +3535,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-glyphs"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "etagere",
  "libc",
@@ -3550,7 +3550,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-package"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "lhtml-image",
  "png",
@@ -3563,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-perf"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -3577,7 +3577,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-pty"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "libc",
  "log",
@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-render"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "cosmic-text",
  "lhtml-display-list",
@@ -3608,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-scheme"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "log",
  "wgpu",
@@ -3616,7 +3616,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-term"
-version = "1.0.0-alpha"
+version = "1.0.1-alpha.8"
 dependencies = [
  "libc",
  "memchr",

@@ -28,7 +28,10 @@ impl Command for StandIn {
 #[test]
 fn an_alpha_is_shown_with_a_letter() {
     let cargo = env!("CARGO_PKG_VERSION");
-    let want = cargo.replace("-alpha", "a").replace("-beta", "b");
+    let want = match cargo.split_once("-alpha.") {
+        Some((numbers, revision)) => format!("{numbers}.{revision}a"),
+        None => cargo.replace("-alpha", "a").replace("-beta", "b"),
+    };
     assert_eq!(xiu_command::VERSION, want);
 }
 

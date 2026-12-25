@@ -6,7 +6,8 @@ Xiu is a terminal for Windows and Linux. It opens a window with tabs in which yo
 run, and draws it with the graphics card. It is written in Rust. The title of the window is "Liminal 修"; 修 is read
 *xiu*.
 
-**This is an alpha, version 1.0.0a.** It is good enough to try, and it still has faults. Keep your present terminal at
+**This is an alpha.** The last release is 1.0.0a; `xiu --version` names the build you have, and an odd third number, as in
+1.0.1.8a, is a build in development. It is good enough to try, and it still has faults. Keep your present terminal at
 hand.
 
 ## What it can do
