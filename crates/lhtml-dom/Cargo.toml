@@ -1,0 +1,12 @@
+# copied by tools/copy_renderer.py from revision 173df452d99cd3a1d42c8ed3df280d8a6b1f1de5
+[package]
+name = "lhtml-dom"
+description = "The page renderer's document tree: an arena of nodes, the document's quirks mode and its base URL"
+version = "0.11.0"
+edition = "2024"
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+url = "2.5.8"

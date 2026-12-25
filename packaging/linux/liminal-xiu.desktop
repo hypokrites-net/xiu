@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Liminal Xiu
+Exec=liminal-xiu
+TryExec=liminal-xiu
+Icon=liminal-xiu
+StartupWMClass=liminal-xiu
+Terminal=false
+Categories=System;TerminalEmulator;

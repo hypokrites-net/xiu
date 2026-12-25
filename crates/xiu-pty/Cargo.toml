@@ -1,0 +1,45 @@
+[package]
+name = "xiu-pty"
+description = "Liminal Xiu's pseudo-terminals: ConPTY on Windows, the Unix pty, a tab's threads, its life and its close"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The Unix half is rustix 1.1's pty.
+[dependencies]
+xiu-perf.workspace = true
+xiu-core.workspace = true
+log.workspace = true
+# the tab's lock, let go fairly between chunks; wgpu and winit use the same crate
+parking_lot = "0.12.5"
+
+# ConPTY, the pipes, the job object, the environment block, the program's folder and the DLL search order;
+# windows-sys 0.61 as the lock holds it (features add bindings only)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    # the names of the WSL distributions
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    # Program Files as Windows names it (SHGetKnownFolderPath, CoTaskMemFree); CommandLineToArgvW in a test
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
+
+# the Unix pty: rustix 1.1 (wgpu and winit use it too; naming 1.1 keeps a third copy out) with pty, termios, process,
+# event and fs; libc for the passwd entry, the wait and the pre-exec steps
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["pty", "termios", "process", "event", "fs"] }

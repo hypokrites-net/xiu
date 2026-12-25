@@ -1,0 +1,55 @@
+# W3C code      Base Shift AltGr Shift+AltGr  Caps (base, altgr, both or -)
+
+Backquote      `      ~      ◌~     ·      -
+Digit1         1      !      ¡      ¹      -
+Digit2         2      @      º      ²      -
+Digit3         3      #      ª      ³      -
+Digit4         4      $      ¢      £      -
+Digit5         5      %      €      ¥      -
+Digit6         6      ^      ħ      Ħ      altgr
+Digit7         7      &      ð      Ð      altgr
+Digit8         8      *      þ      Þ      altgr
+Digit9         9      (      ‘      “      -
+Digit0         0      )      ’      ”      -
+Minus          -      _      –      —      -
+Equal          =      +      ×      ÷      -
+
+KeyQ           q      Q      ä      Ä      both
+KeyW           w      W      å      Å      both
+KeyE           f      F      ã      Ã      both
+KeyR           p      P      ø      Ø      both
+KeyT           g      G      ◌˛     ·      base
+KeyY           j      J      đ      Đ      both
+KeyU           l      L      ł      Ł      both
+KeyI           u      U      ú      Ú      both
+KeyO           y      Y      ü      Ü      both
+KeyP           ;      :      ö      Ö      altgr
+BracketLeft    [      {      «      ‹      -
+BracketRight   ]      }      »      ›      -
+Backslash      \      |      ◌*     ·      -
+
+KeyA           a      A      á      Á      both
+KeyS           r      R      ◌`     ·      base
+KeyD           s      S      ß      ẞ      both
+KeyF           t      T      ◌´     ◌˝     base
+KeyG           d      D      ◌¨     ·      base
+KeyH           h      H      ◌ˇ     ·      base
+KeyJ           n      N      ñ      Ñ      both
+KeyK           e      E      é      É      both
+KeyL           i      I      í      Í      both
+Semicolon      o      O      ó      Ó      both
+Quote          '      "      õ      Õ      altgr
+
+IntlBackslash  \      |      ·      ·      -
+KeyZ           z      Z      æ      Æ      both
+KeyX           x      X      ◌^     ·      base
+KeyC           c      C      ç      Ç      both
+KeyV           v      V      œ      Œ      both
+KeyB           b      B      ◌˘     ·      base
+KeyN           k      K      ◌˚     ·      base
+KeyM           m      M      ◌¯     ·      base
+Comma          ,      <      ◌¸     ·      -
+Period         .      >      ◌˙     ·      -
+Slash          /      ?      ¿      ·      -
+
+Space          ␣      ␣      ␣      ⍽      -

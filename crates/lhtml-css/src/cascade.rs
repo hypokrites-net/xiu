@@ -1,0 +1,2229 @@
+//! The cascade (CSS Cascade 4): for each element, the declarations that apply from every
+//! origin, sorted by origin and importance, specificity and order; the winners computed,
+//! the rest inherited or initial.
+
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use lhtml_dom::{Document, NodeId, QuirksMode};
+
+use crate::animation::{HeldKeyframes, KeyframesByName, STILL, collect_keyframes};
+use crate::hints::{HtmlPresentationalHints, PresentationalHints};
+use crate::media::MediaContext;
+use crate::properties::{
+    ComputeContext, ComputedValues, CssWideKeyword, Direction, FontSize, LonghandId, MEDIUM_FONT_SIZE,
+    PropertyDeclaration, ShorthandId, SubstitutionBudget,
+};
+use crate::selectors::{
+    DomElement, ElementStates, FormStates, MAX_CASCADE_STEPS, MAX_SELECTOR_STEPS, MatchState, MatchingContext,
+    Specificity, StateUse, search,
+};
+use crate::stylesheet::{
+    Appearance, CssRule, Importance, Origin, PaddingAxis, StyleRule, StyleSheet, parse_declaration, parse_padding_pair,
+    parse_style_attribute,
+};
+use crate::syntax::{ComponentValue, Token};
+use crate::ua::{base_select_style, is_select_dropdown, quirks_stylesheet, ua_stylesheet};
+use crate::values::{FontUnitMetrics, LengthContext, ValueParser};
+
+/// Where a declaration ranks: origin and importance first (CSS Cascade 4, 6.1).
+fn rank(origin: Origin, importance: Importance, from_inner_tree: bool) -> (u8, bool) {
+    let origin_rank = match (origin, importance) {
+        (Origin::UserAgent, Importance::Normal) => 0,
+        (Origin::User, Importance::Normal) => 1,
+        (Origin::Author, Importance::Normal) => 2,
+        // 3 is for the animations.
+        (Origin::Author, Importance::Important) => 4,
+        (Origin::User, Importance::Important) => 5,
+        (Origin::UserAgent, Importance::Important) => 6,
+    };
+    // Encapsulation breaks ties within an origin. Outer normal declarations
+    // win and inner important declarations win, even against inline style.
+    (origin_rank, from_inner_tree == (importance == Importance::Important))
+}
+
+/// Later layers win for normal declarations; earlier layers win for `!important`
+/// (CSS Cascade 5 §4.4.1). Unlayered styles are after every layer.
+fn layer_key(importance: Importance, layer: u32) -> u32 {
+    match importance {
+        Importance::Normal => layer,
+        Importance::Important => u32::MAX - layer,
+    }
+}
+
+/// The layer of what is in no layer, the same in every tree.
+const UNLAYERED: u32 = u32::MAX;
+
+/// The cascade layers of one origin and one tree (the document's or a shadow root's), in the order they are first
+/// named. Trees do not share layers.
+struct LayerTree {
+    children: Vec<Vec<u32>>,
+    named: HashMap<(u32, String), u32>,
+    index: Vec<u32>,
+}
+
+impl LayerTree {
+    fn new() -> LayerTree {
+        LayerTree {
+            children: vec![Vec::new()],
+            named: HashMap::new(),
+            index: Vec::new(),
+        }
+    }
+
+    fn register(&mut self, mut parent: u32, path: &[String]) -> u32 {
+        for name in path {
+            let key = (parent, name.clone());
+            parent = if let Some(&id) = self.named.get(&key) {
+                id
+            } else {
+                let id = self.children.len() as u32;
+                self.children.push(Vec::new());
+                self.children[key.0 as usize].push(id);
+                self.named.insert(key, id);
+                id
+            };
+        }
+        parent
+    }
+
+    fn anonymous(&mut self, parent: u32) -> u32 {
+        let id = self.children.len() as u32;
+        self.children.push(Vec::new());
+        self.children[parent as usize].push(id);
+        id
+    }
+
+    /// A layer comes after the layers in it. A name may have any number of parts, so this does not recurse.
+    fn number(&mut self) {
+        self.index = vec![UNLAYERED; self.children.len()];
+        let mut n = 0;
+        let mut open = vec![(0, 0)];
+        while let Some((id, next)) = open.last_mut() {
+            if let Some(&child) = self.children[*id as usize].get(*next) {
+                *next += 1;
+                open.push((child, 0));
+            } else {
+                if *id != 0 {
+                    self.index[*id as usize] = n;
+                    n += 1;
+                }
+                open.pop();
+            }
+        }
+    }
+
+    fn numbered(&self, id: u32) -> u32 {
+        self.index[id as usize]
+    }
+}
+
+/// The rules that apply, each with its layer. What stands in a media query that does not match gives its layers no place
+/// in the order either.
+fn walk_layers<'a>(
+    rules: &'a [CssRule],
+    media: &MediaContext,
+    parent: u32,
+    tree: &mut LayerTree,
+    out: &mut Vec<(&'a StyleRule, u32)>,
+) {
+    for rule in rules {
+        match rule {
+            CssRule::Style(style) => out.push((style, parent)),
+            CssRule::Media { query, rules } => {
+                if crate::media::evaluate(query, media) {
+                    walk_layers(rules, media, parent, tree, out);
+                }
+            }
+            CssRule::Supports { rules } => walk_layers(rules, media, parent, tree, out),
+            CssRule::Layer { name, rules } => {
+                let id = match name {
+                    None => tree.anonymous(parent),
+                    Some(path) => tree.register(parent, path),
+                };
+                walk_layers(rules, media, id, tree, out);
+            }
+            CssRule::LayerStatement { names } => {
+                for name in names {
+                    tree.register(parent, name);
+                }
+            }
+            CssRule::Import { .. } | CssRule::Unsupported(_) | CssRule::Keyframes { .. } => {}
+        }
+    }
+}
+
+/// Animations rank above every normal declaration and below every important one.
+const ANIMATED: (u8, bool) = (3, false);
+
+/// The computed values of every element of a document, by node.
+#[derive(Clone, Debug, Default)]
+pub struct StyleMap {
+    styles: Vec<Option<StyledElement>>,
+    // Computation shares the declaration's item slice. Index by its identity,
+    // since equal text lists can have different images or different base URLs.
+    content_images: HashMap<usize, Arc<crate::stylesheet::ContentImages>>,
+    substitutions: SubstitutionBudget,
+    selectors_truncated: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StyledElement {
+    style: Arc<ComputedValues>,
+    appearance: ComputedAppearance,
+    base_select: bool,
+    base_list: bool,
+    picker_icon: Option<Arc<ComputedValues>>,
+    permission_icon: Option<Arc<ComputedValues>>,
+    before: Option<Arc<ComputedValues>>,
+    first_line: Option<Arc<ComputedValues>>,
+    first_letter: Option<Box<LetterRules>>,
+    after: Option<Arc<ComputedValues>>,
+    /// `::scroll-marker` (css-overflow-5 §3.2), if its `content` produces text or an image.
+    scroll_marker: Option<Arc<ComputedValues>>,
+    /// `::scroll-marker-group` (css-overflow-5 §3.1), if any rule matched it.
+    scroll_marker_group: Option<Arc<ComputedValues>>,
+    /// `::column::scroll-marker` (css-multicol-2 §2.1), if its `content` produces text or an image.
+    column_markers: Option<Box<ColumnMarkers>>,
+    /// `::scroll-button()` (css-overflow-5 §2), block-start, inline-start, inline-end,
+    /// block-end, each if its `content` produces text or an image.
+    scroll_buttons: Option<Box<[Option<Arc<ComputedValues>>; 4]>>,
+    /// A details element's `::details-content` (HTML 15.3.13).
+    details_content: Option<Box<DetailsContent>>,
+    substitution_bytes: usize,
+}
+
+/// The values of a details element's `::details-content` slot and its pseudo-elements.
+#[derive(Clone, Debug)]
+pub struct DetailsContent {
+    pub style: Arc<ComputedValues>,
+    pub before: Option<Arc<ComputedValues>>,
+    pub after: Option<Arc<ComputedValues>>,
+    pub first_line: Option<Arc<ComputedValues>>,
+    first_letter: Option<Box<LetterRules>>,
+}
+
+impl DetailsContent {
+    pub fn has_first_letter(&self) -> bool {
+        self.first_letter.is_some()
+    }
+}
+
+/// A multi-column scroll container's column markers: the values every column's marker
+/// takes, those of the current column's, and how many columns layout made.
+#[derive(Clone, Debug)]
+pub struct ColumnMarkers {
+    pub every: Arc<ComputedValues>,
+    pub current_style: Arc<ComputedValues>,
+    pub count: usize,
+    pub current: Option<usize>,
+}
+
+impl ColumnMarkers {
+    /// The values of column `index`'s marker.
+    pub fn style(&self, index: usize) -> &Arc<ComputedValues> {
+        if self.current == Some(index) {
+            &self.current_style
+        } else {
+            &self.every
+        }
+    }
+}
+
+// Keep shared blocks until layout knows which inline actually contains the letter.
+#[derive(Clone, Debug)]
+struct LetterRules {
+    blocks: Vec<(
+        Arc<crate::stylesheet::DeclarationBlock>,
+        Origin,
+        Specificity,
+        u32,
+        bool,
+        u32,
+    )>,
+    media: MediaContext,
+    root_font_size: f32,
+}
+
+impl StyleMap {
+    /// Images before each item of the winning list, in source order. The index
+    /// may equal the item count for trailing images.
+    pub fn content_images(
+        &self,
+        items: &[crate::properties::ContentItem],
+    ) -> impl Iterator<Item = (usize, usize, f32)> {
+        self.content_images
+            .get(&(items.as_ptr() as usize))
+            .into_iter()
+            .flat_map(|list| &list.images)
+            .filter_map(|(at, slot, density)| Some((*at, *slot.get()?, *density)))
+    }
+
+    /// A selector search ran out of work since the last full restyle.
+    pub fn selectors_truncated(&self) -> bool {
+        self.selectors_truncated
+    }
+
+    /// An element's computed values (`None` for a node that is not an element).
+    pub fn get(&self, node: NodeId) -> Option<&Arc<ComputedValues>> {
+        self.styles.get(node.index())?.as_ref().map(|s| &s.style)
+    }
+
+    /// Drops the values of an element that left the document.
+    pub fn forget(&mut self, node: NodeId) {
+        if let Some(style) = self.styles.get_mut(node.index()) {
+            *style = None;
+        }
+    }
+
+    pub fn permission_icon(&self, node: NodeId) -> Option<&ComputedValues> {
+        self.styles.get(node.index())?.as_ref()?.permission_icon.as_deref()
+    }
+
+    /// The first generated child, if its `content` produces text or an image.
+    pub fn before(&self, node: NodeId) -> Option<&Arc<ComputedValues>> {
+        self.styles.get(node.index())?.as_ref()?.before.as_ref()
+    }
+
+    pub fn first_line(&self, node: NodeId) -> Option<&Arc<ComputedValues>> {
+        self.styles.get(node.index())?.as_ref()?.first_line.as_ref()
+    }
+    pub fn has_first_letter(&self, node: NodeId) -> bool {
+        self.styles
+            .get(node.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|s| s.first_letter.is_some())
+    }
+
+    /// One box-tree pass shares the document's remaining substitution allowance.
+    pub fn letter_resolver<'a>(
+        &'a self,
+        doc: &'a Document,
+        metrics: impl FnMut(&ComputedValues) -> FontUnitMetrics + 'a,
+    ) -> impl FnMut(NodeId, &ComputedValues) -> Option<Arc<ComputedValues>> + 'a {
+        let mut resolve = self.letter_resolver_with_details_content(doc, metrics);
+        move |node, parent| resolve(node, false, parent)
+    }
+
+    /// Resolve first-letter rules of an element or its details slot with a shared budget.
+    pub fn letter_resolver_with_details_content<'a>(
+        &'a self,
+        doc: &'a Document,
+        metrics: impl FnMut(&ComputedValues) -> FontUnitMetrics + 'a,
+    ) -> impl FnMut(NodeId, bool, &ComputedValues) -> Option<Arc<ComputedValues>> + 'a {
+        let metrics = RefCell::new(metrics);
+        let mut budget = self.substitutions.clone();
+        move |node, in_details_content, parent| {
+            let styled = self.styles.get(node.index())?.as_ref()?;
+            let rules = if in_details_content {
+                styled.details_content.as_ref()?.first_letter.as_ref()?
+            } else {
+                styled.first_letter.as_ref()?
+            };
+            let mut applicable = Vec::new();
+            for (index, (block, origin, specificity, order, inner, layer)) in rules.blocks.iter().enumerate() {
+                for (position, (declaration, importance)) in block.declarations.iter().enumerate() {
+                    applicable.push(Applicable {
+                        declaration,
+                        key: CascadeKey::new(
+                            *origin,
+                            *importance,
+                            *inner,
+                            false,
+                            *layer,
+                            *specificity,
+                            *order,
+                            index,
+                            position,
+                        ),
+                        padding_pair: block.pending_padding_pairs.get(&position).copied(),
+                    });
+                }
+            }
+            let mut style = Computation {
+                doc,
+                media: rules.media,
+                source_heights: None,
+                held: None,
+            }
+            .compute(
+                None,
+                parent,
+                rules.root_font_size,
+                &|s| metrics.borrow_mut()(s),
+                &mut budget,
+                applicable,
+            );
+            style.position = crate::properties::Position::Static;
+            Some(Arc::new(style))
+        }
+    }
+
+    /// The last generated child, if its `content` produces text or an image.
+    pub fn after(&self, node: NodeId) -> Option<&Arc<ComputedValues>> {
+        self.styles.get(node.index())?.as_ref()?.after.as_ref()
+    }
+
+    /// The element's `::scroll-marker`, if its `content` produces text or an image.
+    pub fn scroll_marker(&self, node: NodeId) -> Option<&Arc<ComputedValues>> {
+        self.styles.get(node.index())?.as_ref()?.scroll_marker.as_ref()
+    }
+
+    /// A details element's `::details-content` slot and its pseudo-elements.
+    pub fn details_content(&self, node: NodeId) -> Option<&DetailsContent> {
+        self.styles.get(node.index())?.as_ref()?.details_content.as_deref()
+    }
+
+    /// Whether this drop-down uses the base appearance.
+    pub fn base_select(&self, node: NodeId) -> bool {
+        self.styles
+            .get(node.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|s| s.base_select)
+    }
+
+    /// Whether this element is a base-appearance list box or inside one.
+    pub fn in_base_list(&self, node: NodeId) -> bool {
+        self.styles
+            .get(node.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|s| s.base_list)
+    }
+
+    /// Whether CSS suppresses the element's native appearance.
+    pub fn appearance_none(&self, node: NodeId) -> bool {
+        self.styles
+            .get(node.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|s| s.appearance == ComputedAppearance::None)
+    }
+
+    /// The generated icon of a base-appearance drop-down.
+    pub fn picker_icon(&self, node: NodeId) -> Option<&Arc<ComputedValues>> {
+        self.styles.get(node.index())?.as_ref()?.picker_icon.as_ref()
+    }
+
+    /// The element's `::column::scroll-marker`s, if their `content` produces text or an image.
+    pub fn column_markers(&self, node: NodeId) -> Option<&ColumnMarkers> {
+        self.styles.get(node.index())?.as_ref()?.column_markers.as_deref()
+    }
+
+    /// The element's `::scroll-marker-group`, if any rule matched it. Layout
+    /// generates it only for a scroll container whose `scroll-marker-group` is not `none`.
+    pub fn scroll_marker_group(&self, node: NodeId) -> Option<&Arc<ComputedValues>> {
+        self.styles.get(node.index())?.as_ref()?.scroll_marker_group.as_ref()
+    }
+
+    /// The element's `::scroll-button()`s in box order (block-start, inline-start,
+    /// inline-end, block-end), those whose `content` produces text or an image.
+    pub fn scroll_buttons(&self, node: NodeId) -> impl Iterator<Item = &Arc<ComputedValues>> {
+        let buttons = self
+            .styles
+            .get(node.index())
+            .and_then(|s| s.as_ref()?.scroll_buttons.as_deref());
+        buttons.into_iter().flatten().flatten()
+    }
+
+    /// How many elements have computed values.
+    pub fn len(&self) -> usize {
+        self.styles.iter().filter(|s| s.is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The style sheets of one document and what styling it needs: the UA sheet (the built-in
+/// one, and any the caller adds), the user's and the author's sheets, the presentational
+/// hints, and the media.
+pub struct Stylist {
+    selector_steps: usize,
+    user_agent: Vec<Arc<StyleSheet>>,
+    user: Vec<Arc<StyleSheet>>,
+    author: Vec<Arc<StyleSheet>>,
+    author_hosts: Vec<Option<NodeId>>,
+    inline_images: Arc<HashMap<String, usize>>,
+    /// Whether pseudo-elements that make no box are styled too.
+    absent: bool,
+    source_heights: Arc<HashMap<String, f32>>,
+    hints: Box<dyn PresentationalHints>,
+    media: MediaContext,
+    states: ElementStates,
+    animation_time: Option<f32>,
+}
+
+impl Stylist {
+    /// A stylist with the UA style sheet and the HTML standard's presentational hints.
+    pub fn new(media: MediaContext) -> Stylist {
+        Stylist {
+            selector_steps: MAX_CASCADE_STEPS,
+            user_agent: Vec::new(),
+            user: Vec::new(),
+            author: Vec::new(),
+            author_hosts: Vec::new(),
+            inline_images: Arc::default(),
+            absent: false,
+            source_heights: Arc::default(),
+            hints: Box::new(HtmlPresentationalHints),
+            media,
+            states: ElementStates::default(),
+            animation_time: None,
+        }
+    }
+
+    /// Has animations that hold still at this time, in ms since the page was loaded, take part in
+    /// the cascade ([`crate::animation`]). Without a time none does.
+    pub fn set_animation_time(&mut self, now: f32) {
+        self.animation_time = Some(now);
+    }
+
+    pub fn set_source_heights(&mut self, heights: Arc<HashMap<String, f32>>) {
+        self.source_heights = heights;
+    }
+
+    /// Loader-approved style attribute image slots, relative to this document.
+    /// Has every element's `::before`, `::after` and the like styled, also those that make no
+    /// box: for telling a computed value, not for making boxes.
+    pub fn style_absent_pseudo_elements(&mut self) {
+        self.absent = true;
+    }
+
+    pub fn set_inline_images(&mut self, images: Arc<HashMap<String, usize>>) {
+        self.inline_images = images;
+    }
+
+    /// Adds a style sheet in its origin's place, after those of its origin already added
+    /// (document order for the author's; a host's UA sheet after the built-in one).
+    pub fn add_stylesheet(&mut self, sheet: Arc<StyleSheet>) {
+        self.add_scoped_stylesheet(sheet, None);
+    }
+
+    /// Tree scope belongs to the sheet's use, since a cached sheet may be
+    /// linked from the document and from several different shadow trees.
+    pub fn add_scoped_stylesheet(&mut self, sheet: Arc<StyleSheet>, host: Option<NodeId>) {
+        match sheet.origin {
+            Origin::Author => {
+                self.author.push(sheet);
+                self.author_hosts.push(host);
+            }
+            Origin::User => self.user.push(sheet),
+            Origin::UserAgent => self.user_agent.push(sheet),
+        }
+    }
+
+    /// Replaces the presentational hints (a host can turn them off so).
+    pub fn set_hints(&mut self, hints: Box<dyn PresentationalHints>) {
+        self.hints = hints;
+    }
+
+    pub fn media(&self) -> &MediaContext {
+        &self.media
+    }
+
+    /// Changes the media (a new viewport); the next styling uses it.
+    pub fn set_media(&mut self, media: MediaContext) {
+        self.media = media;
+    }
+
+    pub fn states(&self) -> &ElementStates {
+        &self.states
+    }
+
+    /// Changes hover, active and focus (selectors-4 §9-10) and the engine's form states
+    /// (`:checked`, `:disabled`, `:placeholder-shown`, ...); the next styling uses them.
+    pub fn set_states(&mut self, states: ElementStates) {
+        self.states = states;
+    }
+
+    /// Which interaction pseudo-classes the rules in effect under the current media use.
+    pub fn state_use(&self) -> StateUse {
+        let mut used = StateUse::default();
+        let sheets = std::iter::once(ua_stylesheet())
+            .chain([quirks_stylesheet(), crate::ua::widget_stylesheet()])
+            .chain(
+                self.user_agent
+                    .iter()
+                    .chain(&self.user)
+                    .chain(&self.author)
+                    .map(|s| s.as_ref()),
+            );
+        for sheet in sheets {
+            let mut effective = Vec::new();
+            sheet.effective_rules(&self.media, &mut effective);
+            for rule in effective {
+                rule.selectors.iter().for_each(|s| used.add_selector(s));
+            }
+        }
+        used
+    }
+
+    fn held_keyframes(&self) -> HeldKeyframes<'_> {
+        let mut keyframes = KeyframesByName::new();
+        if self.animation_time.is_some() {
+            for sheet in &self.author {
+                collect_keyframes(sheet, &self.media, &mut keyframes);
+            }
+        }
+        HeldKeyframes::new(self.animation_time.unwrap_or(STILL), keyframes)
+    }
+
+    /// The author's style sheets, in order.
+    pub fn author_sheets(&self) -> &[Arc<StyleSheet>] {
+        &self.author
+    }
+
+    /// Computes the style of every element, parents before children.
+    pub fn style_document(&self, doc: &Document) -> StyleMap {
+        let mut map = StyleMap::default();
+        self.style_subtree(doc, NodeId::DOCUMENT, &mut map);
+        map
+    }
+
+    /// Recompute a branch against its already-styled parent, including new descendants.
+    pub fn style_subtree(&self, doc: &Document, root: NodeId, map: &mut StyleMap) {
+        self.style_subtree_with_metrics(doc, root, map, |_| FontUnitMetrics::default());
+    }
+
+    /// Style a branch (or the whole document) with the selected face's font-relative
+    /// unit scales. The font provider is consulted only for declarations using ex/ch.
+    pub fn style_subtree_with_metrics(
+        &self,
+        doc: &Document,
+        root: NodeId,
+        map: &mut StyleMap,
+        metrics: impl FnMut(&ComputedValues) -> FontUnitMetrics,
+    ) {
+        let metrics = RefCell::new(metrics);
+        let quirks_mode = doc.quirks_mode();
+        let mut sheets: Vec<(&StyleSheet, Origin)> = vec![(ua_stylesheet(), Origin::UserAgent)];
+        if quirks_mode == QuirksMode::Quirks {
+            sheets.push((quirks_stylesheet(), Origin::UserAgent));
+        }
+        sheets.extend(self.user_agent.iter().map(|s| (s.as_ref(), Origin::UserAgent)));
+        sheets.extend(self.user.iter().map(|s| (s.as_ref(), Origin::User)));
+        let hints_position = sheets.len();
+        sheets.extend(self.author.iter().map(|s| (s.as_ref(), Origin::Author)));
+        let scope = |i: usize| i.checked_sub(hints_position).and_then(|j| self.author_hosts[j]);
+        // A shared sheet can appear at many cascade positions. The last
+        // active occurrence wins every tie with itself, including on
+        // generated children. Avoid expanding all its declarations per link.
+        let last: HashMap<_, _> = sheets
+            .iter()
+            .enumerate()
+            .map(|(i, &(sheet, origin))| ((std::ptr::from_ref(sheet), origin, scope(i)), i))
+            .collect();
+        if root == NodeId::DOCUMENT {
+            map.content_images.clear();
+        }
+        let mut trees: HashMap<(Origin, Option<NodeId>), LayerTree> = HashMap::new();
+        let mut rules = Vec::new();
+        for (i, (sheet, origin)) in sheets.iter().enumerate() {
+            if last[&(std::ptr::from_ref(*sheet), *origin, scope(i))] != i {
+                continue;
+            }
+            let mut effective = Vec::new();
+            walk_layers(
+                &sheet.rules,
+                &self.media,
+                0,
+                trees.entry((*origin, scope(i))).or_insert_with(LayerTree::new),
+                &mut effective,
+            );
+            // hints come before every author sheet: their order index sits between the
+            // user's sheets and the author's
+            let sheet_order = u32::try_from(if i >= hints_position { i + 1 } else { i }).unwrap_or(u32::MAX);
+            for (rule, layer) in effective {
+                for list in &rule.block.content_images {
+                    map.content_images.insert(list.items.as_ptr() as usize, list.clone());
+                }
+                rules.push((rule, *origin, sheet_order, scope(i), layer));
+            }
+        }
+        // Keep conditional UA rules together. Descendants know their list-box
+        // context before matching, controls need their own computed appearance.
+        let widget_start = rules.len();
+        let mut widgets = Vec::new();
+        walk_layers(
+            &crate::ua::widget_stylesheet().rules,
+            &self.media,
+            0,
+            trees.entry((Origin::UserAgent, None)).or_insert_with(LayerTree::new),
+            &mut widgets,
+        );
+        rules.extend(
+            widgets
+                .into_iter()
+                .map(|(rule, layer)| (rule, Origin::UserAgent, 0, None, layer)),
+        );
+        for tree in trees.values_mut() {
+            tree.number();
+        }
+        for rule in &mut rules {
+            rule.4 = trees[&(rule.1, rule.3)].numbered(rule.4);
+        }
+        let mut cx = Cascade {
+            widget_start,
+            doc,
+            rules,
+            inline_images: &self.inline_images,
+            absent: self.absent,
+            source_heights: &self.source_heights,
+            hints: self.hints.as_ref(),
+            states: self.states.form_states(),
+            hints_order: u32::try_from(hints_position).unwrap_or(u32::MAX),
+            media: self.media,
+            matching: MatchState::new(MatchingContext {
+                quirks_mode,
+                states: self.states.clone(),
+            }),
+            remaining: self.selector_steps,
+            truncated: false,
+            held: RefCell::new(self.held_keyframes()),
+        };
+        map.styles.resize(doc.len(), None);
+        let initial = Arc::new(ComputedValues::initial());
+        let mut root_font_size = doc
+            .document_element()
+            .and_then(|n| map.get(n))
+            .map_or(MEDIUM_FONT_SIZE, |s| s.font_size);
+        // Each details' first summary inherits from the details. Cache the lookup
+        // for this pass so several summary siblings share a single scan.
+        let mut summaries = HashMap::new();
+        // tree order from the document node: each element after its parent
+        for node in std::iter::once(root).chain(doc.shadow_including_descendants(root)) {
+            if !doc.is_element(node) {
+                continue;
+            }
+            let parent = doc
+                .inheritance_parent(node)
+                .and_then(|p| {
+                    if let Some(slot) = map.details_content(p)
+                        && (!doc.is_html_element(node, "summary")
+                            || *summaries.entry(p).or_insert_with(|| doc.details_summary(p)) != Some(node))
+                    {
+                        return Some(slot.style.clone());
+                    }
+                    map.get(p).cloned()
+                })
+                .unwrap_or_else(|| initial.clone());
+            // A branch update may reuse its own allowance. Other branches
+            // still hold their values and keep their charges.
+            if let Some(previous) = map.styles[node.index()].take() {
+                map.substitutions.remaining += previous.substitution_bytes;
+            }
+            let appearance = doc
+                .inheritance_parent(node)
+                .and_then(|p| map.styles[p.index()].as_ref())
+                .map_or(ComputedAppearance::Auto, |s| s.appearance);
+            // A list's UA selectors are scoped to its DOM tree, even for slotted children.
+            let in_base_list = doc
+                .parent(node)
+                .and_then(|p| map.styles[p.index()].as_ref())
+                .is_some_and(|p| p.base_list);
+            let styled = cx.cascade(
+                node,
+                &parent,
+                (appearance, in_base_list),
+                root_font_size,
+                &|s| metrics.borrow_mut()(s),
+                &mut map.substitutions,
+            );
+            if doc.parent(node) == Some(NodeId::DOCUMENT) {
+                root_font_size = styled.style.font_size;
+            }
+            map.styles[node.index()] = Some(styled);
+        }
+        map.selectors_truncated = cx.truncated || (root != NodeId::DOCUMENT && map.selectors_truncated);
+    }
+}
+
+/// One cascade run's state.
+struct Cascade<'a> {
+    inline_images: &'a HashMap<String, usize>,
+    absent: bool,
+    source_heights: &'a HashMap<String, f32>,
+    doc: &'a Document,
+    rules: Vec<(&'a StyleRule, Origin, u32, Option<NodeId>, u32)>,
+    widget_start: usize,
+    hints: &'a dyn PresentationalHints,
+    states: Option<&'a dyn FormStates>,
+    hints_order: u32,
+    media: MediaContext,
+    matching: MatchState,
+    remaining: usize,
+    truncated: bool,
+    held: RefCell<HeldKeyframes<'a>>,
+}
+
+/// A declaration that applies to the element, with what it ranks by: origin and
+/// importance, whether it is the style attribute's, cascade layer, specificity, then
+/// order (the sheet, the rule in all the rules, the declaration in its block).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CascadeKey {
+    origin: (u8, bool),
+    inline: bool,
+    layer: u32,
+    specificity: Specificity,
+    order: u32,
+    rule: usize,
+    position: usize,
+}
+
+impl CascadeKey {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        origin: Origin,
+        importance: Importance,
+        inner: bool,
+        inline: bool,
+        layer: u32,
+        specificity: Specificity,
+        order: u32,
+        rule: usize,
+        position: usize,
+    ) -> CascadeKey {
+        CascadeKey {
+            origin: rank(origin, importance, inner),
+            inline,
+            layer: layer_key(importance, layer),
+            specificity,
+            order,
+            rule,
+            position,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Applicable<'d, D = PropertyDeclaration> {
+    declaration: &'d D,
+    key: CascadeKey,
+    padding_pair: Option<PaddingAxis>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComputedAppearance {
+    Auto,
+    None,
+    BaseSelect,
+}
+
+#[derive(Clone)]
+struct ElementTarget<'d> {
+    node: NodeId,
+    rules: Vec<Applicable<'d, Appearance>>,
+    appearance: ComputedAppearance,
+    widget_rules: Vec<Applicable<'d>>,
+}
+
+fn resolve_appearance(
+    mut rules: Vec<Applicable<'_, Appearance>>,
+    inherited: ComputedAppearance,
+    custom: &BTreeMap<String, Arc<Vec<crate::syntax::ComponentValue>>>,
+    substitutions: &mut SubstitutionBudget,
+) -> ComputedAppearance {
+    rules.sort_by_key(|rule| rule.key);
+    while let Some(rule) = rules.pop() {
+        let value = match rule.declaration {
+            Appearance::Variables(value) => substitutions
+                .substitute(value, custom, 0)
+                .and_then(|value| Appearance::parse(&value))
+                .unwrap_or(Appearance::Auto),
+            value => value.clone(),
+        };
+        match value {
+            Appearance::None => return ComputedAppearance::None,
+            Appearance::BaseSelect => return ComputedAppearance::BaseSelect,
+            Appearance::Inherit => return inherited,
+            Appearance::Revert => {
+                let origin = |(rank, _): (u8, bool)| rank.min(ANIMATED.0 * 2 - rank);
+                rules.retain(|candidate| origin(candidate.key.origin) < origin(rule.key.origin));
+            }
+            Appearance::Auto | Appearance::Variables(_) => return ComputedAppearance::Auto,
+        }
+    }
+    ComputedAppearance::Auto
+}
+
+impl Cascade<'_> {
+    fn cascade(
+        &mut self,
+        node: NodeId,
+        parent: &Arc<ComputedValues>,
+        (mut computed_appearance, in_base_list): (ComputedAppearance, bool),
+        root_font_size: f32,
+        metrics: &dyn Fn(&ComputedValues) -> FontUnitMetrics,
+        substitutions: &mut SubstitutionBudget,
+    ) -> StyledElement {
+        let element = DomElement {
+            doc: self.doc,
+            node,
+            states: self.states,
+        };
+        let mut hints = Vec::new();
+        self.hints.hints(self.doc, node, &mut hints);
+        let style_attribute = self.doc.attr(node, "style").map(|css| {
+            use crate::properties::BackgroundImage;
+            let mut block = parse_style_attribute(css, self.doc.quirks_mode());
+            for (decl, _) in &mut block.declarations {
+                if let PropertyDeclaration::BackgroundImage((image, _))
+                | PropertyDeclaration::ListStyleImage((image, _)) = decl
+                    && let BackgroundImage::Url(url) = image
+                    && let Some(&index) = self.inline_images.get(url)
+                {
+                    *image = BackgroundImage::Slot(Arc::new(std::sync::OnceLock::from(index)));
+                }
+            }
+            block
+        });
+
+        // One selector search and one step allowance. A selector list can
+        // match the element and either pseudo with different specificities.
+        let mut targets: [Vec<Applicable<'_>>; 14] = Default::default();
+        let mut appearance = Vec::new();
+        let permission = self.doc.element(node).is_some_and(|e| {
+            e.name.ns == lhtml_dom::Namespace::Html
+                && matches!(
+                    e.name.local.as_str(),
+                    "geolocation" | "usermedia" | "camera" | "microphone" | "install"
+                )
+        });
+        let scroll = &self.matching.context().states.scroll;
+        // css-overflow-5 §3.3: the element's own marker is the active one of its group.
+        let marker_current = scroll.current_markers.contains(&node);
+        let columns = scroll.columns.iter().find(|c| c.0 == node).map(|c| (c.1, c.2));
+        let mut letter_blocks = Vec::new();
+        let mut slot_letter_blocks = Vec::new();
+        // `::scroll-button()` rules: (rule index, direction, state, specificity).
+        let mut button_rules: Vec<(usize, &str, Option<bool>, Specificity)> = Vec::new();
+
+        let select = self.doc.is_html_element(node, "select");
+        let list = select && !is_select_dropdown(self.doc, node);
+        let widget = select || self.doc.is_html_element(node, "meter");
+        let tree = self.doc.shadow_host(node);
+        // Only an assigned light child inherits from a slot other than its DOM parent.
+        let assigned = if permission {
+            self.doc
+                .inheritance_parent(node)
+                .filter(|&slot| Some(slot) != self.doc.parent(node) && self.doc.is_html_element(slot, "slot"))
+                .and_then(|slot| Some((self.doc.shadow_host(slot)?, slot)))
+        } else {
+            None
+        };
+        'rules: for (index, (rule, origin, order, host, layer)) in self.rules.iter().enumerate() {
+            if index == self.widget_start && !widget && !in_base_list {
+                break;
+            }
+            let slot = assigned.and_then(|(owner, slot)| (*host == Some(owner)).then_some(slot));
+            if *origin == Origin::Author && tree != *host && *host != Some(node) && slot.is_none() {
+                if self.remaining == 0 {
+                    self.truncated = true;
+                    break;
+                }
+                self.remaining -= 1;
+                continue;
+            }
+            self.matching.shadow_host = host.map(NodeId::index);
+            let mut specificities = [None; 16];
+            for selector in &rule.selectors {
+                if self.remaining == 0 {
+                    self.truncated = true;
+                    break 'rules;
+                }
+                let allowance = self.remaining.min(MAX_SELECTOR_STEPS);
+                let mut left = allowance;
+                // Match the argument in the light tree, then the slot and its
+                // ancestors in the sheet's tree, sharing one selector budget.
+                let found = match (slot, selector.slotted_argument()) {
+                    (Some(node), Some(arg)) => {
+                        self.matching.shadow_host = None;
+                        let matches = search(arg, element, &mut self.matching, &mut left);
+                        self.matching.shadow_host = host.map(NodeId::index);
+                        if matches == Some(true) {
+                            let slot = DomElement { node, ..element };
+                            search(selector, slot, &mut self.matching, &mut left)
+                        } else {
+                            matches
+                        }
+                    }
+                    (None, None) => search(selector, element, &mut self.matching, &mut left),
+                    _ => {
+                        left -= 1;
+                        Some(false)
+                    }
+                };
+                self.remaining -= allowance - left;
+                match found {
+                    None => self.truncated = true,
+                    Some(true) => {
+                        let target = match selector.pseudo_element() {
+                            None => 0,
+                            Some("before") => 1,
+                            Some("after") => 2,
+                            Some("first-letter") => 4,
+                            Some("first-line") => 3,
+                            Some("scroll-marker") => 5,
+                            Some("scroll-marker:target-current") if marker_current => 5,
+                            Some("scroll-marker-group") => 6,
+                            // Every column's marker, and the current column's (7, 8).
+                            Some("column::scroll-marker") => {
+                                specificities[8] = specificities[8].max(Some(selector.specificity));
+                                7
+                            }
+                            Some("column::scroll-marker:target-current") => 8,
+                            Some("details-content") => 9,
+                            Some("details-content::before") => 10,
+                            Some("details-content::after") => 11,
+                            Some("details-content::first-line") => 12,
+                            Some("details-content::first-letter") => 13,
+                            Some("picker-icon") => 14,
+                            Some("permission-icon") if permission => 15,
+                            Some(name) if name.starts_with("scroll-button(") => {
+                                let (name, state) = match name.split_once(':') {
+                                    Some((name, "enabled")) => (name, Some(true)),
+                                    Some((name, _)) => (name, Some(false)),
+                                    None => (name, None),
+                                };
+                                let direction = &name["scroll-button(".len()..name.len() - 1];
+                                button_rules.push((index, direction, state, selector.specificity));
+                                continue;
+                            }
+                            _ => continue,
+                        };
+                        specificities[target] = specificities[target].max(Some(selector.specificity));
+                    }
+                    _ => {}
+                }
+            }
+
+            let inner = *host == Some(node) || slot.is_some();
+            if let Some(specificity) = specificities[4] {
+                letter_blocks.push((rule.block.clone(), *origin, specificity, *order, inner, *layer));
+            }
+            if let Some(specificity) = specificities[13] {
+                slot_letter_blocks.push((rule.block.clone(), *origin, specificity, *order, inner, *layer));
+            }
+            if let Some(specificity) = specificities[0] {
+                for (position, (declaration, importance)) in rule.block.appearance.iter().enumerate() {
+                    appearance.push(Applicable {
+                        declaration,
+                        key: CascadeKey::new(
+                            *origin,
+                            *importance,
+                            inner,
+                            false,
+                            *layer,
+                            specificity,
+                            *order,
+                            index,
+                            position,
+                        ),
+                        padding_pair: None,
+                    });
+                }
+            }
+            // Both first-letter targets (4 and 13) keep blocks for layout above.
+            let indices = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15];
+            for (target, i) in targets.iter_mut().zip(indices) {
+                let Some(specificity) = specificities[i] else { continue };
+                for (position, (declaration, importance)) in rule.block.declarations.iter().enumerate() {
+                    target.push(Applicable {
+                        declaration,
+                        key: CascadeKey::new(
+                            *origin,
+                            *importance,
+                            inner,
+                            false,
+                            *layer,
+                            specificity,
+                            *order,
+                            index,
+                            position,
+                        ),
+                        padding_pair: rule.block.pending_padding_pairs.get(&position).copied(),
+                    });
+                }
+            }
+        }
+        let [
+            mut applicable,
+            before,
+            after,
+            line,
+            marker,
+            group,
+            column,
+            column_current,
+            slot,
+            slot_before,
+            slot_after,
+            slot_line,
+            picker,
+            permission_icon,
+        ] = targets;
+        let widget_rules = if widget {
+            let start = applicable.partition_point(|rule| rule.key.rule < self.widget_start);
+            applicable.split_off(start)
+        } else {
+            Vec::new()
+        };
+        for (position, declaration) in hints.iter().enumerate() {
+            applicable.push(Applicable {
+                declaration,
+                padding_pair: None,
+                key: CascadeKey::new(
+                    Origin::Author,
+                    Importance::Normal,
+                    false,
+                    false,
+                    0,
+                    Specificity::default(),
+                    self.hints_order,
+                    0,
+                    position,
+                ),
+            });
+        }
+        if let Some(block) = &style_attribute {
+            for (position, (declaration, importance)) in block.appearance.iter().enumerate() {
+                appearance.push(Applicable {
+                    declaration,
+                    padding_pair: None,
+                    key: CascadeKey::new(
+                        Origin::Author,
+                        *importance,
+                        false,
+                        true,
+                        UNLAYERED,
+                        Specificity::default(),
+                        u32::MAX,
+                        0,
+                        position,
+                    ),
+                });
+            }
+            for (position, (declaration, importance)) in block.declarations.iter().enumerate() {
+                applicable.push(Applicable {
+                    declaration,
+                    padding_pair: block.pending_padding_pairs.get(&position).copied(),
+                    // a style attribute outranks every selector of its origin and importance
+                    key: CascadeKey::new(
+                        Origin::Author,
+                        *importance,
+                        false,
+                        true,
+                        UNLAYERED,
+                        Specificity::default(),
+                        u32::MAX,
+                        0,
+                        position,
+                    ),
+                });
+            }
+        }
+        // Hints and the style attribute belong only to the element. Its
+        // generated children inherit its computed values and share its
+        // substitution charge, including on incremental restyles.
+        let allowance = substitutions.remaining;
+        let computation = Computation {
+            doc: self.doc,
+            media: self.media,
+            source_heights: Some(self.source_heights),
+            held: Some(&self.held),
+        };
+        let (mut style, appearance) = computation.compute_animated(
+            Some(ElementTarget {
+                node,
+                rules: appearance,
+                appearance: computed_appearance,
+                widget_rules,
+            }),
+            parent,
+            root_font_size,
+            metrics,
+            substitutions,
+            applicable,
+        );
+        computed_appearance = appearance;
+        let base = computed_appearance == ComputedAppearance::BaseSelect;
+        let base_select = base && select && !list;
+        let base_list = if select { base && list } else { in_base_list };
+        // CSS Writing Modes §7.3. An orthogonal inline establishes its own formatting context.
+        use crate::properties::{Display, WritingMode};
+        if style.display == Display::Inline
+            && (style.writing_mode == WritingMode::HorizontalTb) != (parent.writing_mode == WritingMode::HorizontalTb)
+        {
+            style.display = Display::InlineBlock;
+        }
+        propagate_decoration(parent, &mut style);
+        if permission {
+            // The control owns its label, including in a list or flex container.
+            use crate::properties::{EmphasisStyle, FontStyle};
+            if matches!(style.display, Display::Contents | Display::ListItem | Display::Inline) {
+                style.display = Display::InlineBlock;
+            }
+            style.text_decorations = Default::default();
+            style.text_decoration_line = Default::default();
+            style.text_shadow.clear();
+            style.text_emphasis_style = EmphasisStyle::None;
+            style.text_fill_color = crate::Color::CurrentColor;
+            style.font_weight = style.font_weight.max(200);
+            if matches!(style.font_style, FontStyle::Oblique | FontStyle::ObliqueAngle(_)) {
+                style.font_style = FontStyle::Normal;
+            }
+            let em = style.font_size;
+            style.letter_spacing = style.letter_spacing.clamp(-0.05 * em, 0.2 * em);
+            style.word_spacing =
+                crate::values::ComputedLength::Px(style.word_spacing.resolve(Some(em)).clamp(0., 0.5 * em));
+        }
+        if let Some(input) = button_layout(self.doc, node) {
+            button_style(parent, &mut style, input);
+        }
+        match input_widget(self.doc, node) {
+            Some(InputWidget::TextField) => style.text_field = true,
+            Some(InputWidget::Mark) if computed_appearance != ComputedAppearance::None => mark_size(parent, &mut style),
+            _ => {}
+        }
+        style.fieldset_layout = self.doc.is_html_element(node, "fieldset");
+        // css-contain-2 §4.1: `content-visibility: auto` turns on layout, style and
+        // paint containment (size containment only while skipped, which is not modelled).
+        if style.content_visibility == crate::properties::ContentVisibility::Auto {
+            style.contain.any = true;
+            style.contain.paint = true;
+        }
+        let style = Arc::new(style);
+        let root_font_size = if self.doc.parent(node) == Some(NodeId::DOCUMENT) {
+            style.font_size
+        } else {
+            root_font_size
+        };
+        let absent = self.absent;
+        let mut generated = |rules: Vec<Applicable<'_>>| {
+            if !absent && !rules.iter().any(|a| a.declaration.id() == Some(LonghandId::Content)) {
+                return None;
+            }
+            let mut child = computation.compute(None, &style, root_font_size, metrics, substitutions, rules);
+            propagate_decoration(&style, &mut child);
+            (absent || child.content.is_some()).then(|| Arc::new(child))
+        };
+        let before = if permission { None } else { generated(before) };
+        let after = if permission { None } else { generated(after) };
+        let picker_icon = if base_select { generated(picker) } else { None };
+        let scroll_marker = generated(marker);
+        // css-multicol-2 §2.1: one marker per column, as many as layout made (one until
+        // it has run), the current column's matching `:target-current`.
+        let column_markers = generated(column).map(|every| {
+            let (count, current) = columns.map_or((1, None), |(n, c)| (n, Some(c)));
+            Box::new(ColumnMarkers {
+                current_style: generated(column_current).unwrap_or_else(|| every.clone()),
+                every,
+                count,
+                current,
+            })
+        });
+        let scroll_buttons = (!button_rules.is_empty()).then(|| {
+            Box::new(std::array::from_fn(|logical| {
+                let direction = scroll_button_physical(&style, logical);
+                let enabled = scroll_button_enabled(&style, logical);
+                let mut rules = Vec::new();
+                for &(index, name, state, _) in &button_rules {
+                    if !(name == "*" || name == SCROLL_BUTTON_LOGICAL[logical] || name == direction)
+                        || state.is_some_and(|s| s != enabled)
+                    {
+                        continue;
+                    }
+                    // The most specific of the rule's selectors that matched this button.
+                    let specificity = button_rules
+                        .iter()
+                        .filter(|r| r.0 == index)
+                        .filter(|r| r.1 == "*" || r.1 == SCROLL_BUTTON_LOGICAL[logical] || r.1 == direction)
+                        .filter(|r| r.2.is_none_or(|s| s == enabled))
+                        .map(|r| r.3)
+                        .max()
+                        .unwrap_or_default();
+                    if rules.iter().any(|a: &Applicable<'_>| a.key.rule == index) {
+                        continue;
+                    }
+                    let (rule, origin, order, host, layer) = &self.rules[index];
+                    for (position, (declaration, importance)) in rule.block.declarations.iter().enumerate() {
+                        rules.push(Applicable {
+                            declaration,
+                            key: CascadeKey::new(
+                                *origin,
+                                *importance,
+                                *host == Some(node),
+                                false,
+                                *layer,
+                                specificity,
+                                *order,
+                                index,
+                                position,
+                            ),
+                            padding_pair: rule.block.pending_padding_pairs.get(&position).copied(),
+                        });
+                    }
+                }
+                generated(rules)
+            }))
+        });
+        let first_letter = |blocks: Vec<_>| {
+            (!blocks.is_empty()).then(|| {
+                Box::new(LetterRules {
+                    blocks,
+                    root_font_size,
+                    media: self.media,
+                })
+            })
+        };
+        // HTML 15.3.13: only a details element has the slot, whatever rules matched.
+        let details_content = self.doc.is_html_element(node, "details").then(|| {
+            let mut slot = computation.compute(None, &style, root_font_size, metrics, substitutions, slot);
+            propagate_decoration(&style, &mut slot);
+            let slot = Arc::new(slot);
+            let mut generated = |rules: Vec<Applicable<'_>>| {
+                if !rules.iter().any(|a| a.declaration.id() == Some(LonghandId::Content)) {
+                    return None;
+                }
+                let mut child = computation.compute(None, &slot, root_font_size, metrics, substitutions, rules);
+                propagate_decoration(&slot, &mut child);
+                child.content.is_some().then(|| Arc::new(child))
+            };
+            let before = generated(slot_before);
+            let after = generated(slot_after);
+            let first_line = (!slot_line.is_empty())
+                .then(|| Arc::new(computation.compute(None, &slot, root_font_size, metrics, substitutions, slot_line)));
+            Box::new(DetailsContent {
+                style: slot,
+                before,
+                after,
+                first_line,
+                first_letter: first_letter(slot_letter_blocks),
+            })
+        });
+        // Only a scroll container with a placement has a group (css-overflow-5 §3.1).
+        // The root's goes to the viewport, which always scrolls.
+        let viewport = self.doc.parent(node) == Some(NodeId::DOCUMENT);
+        let has_group = (viewport || style.is_scroll_container())
+            && style.scroll_marker_group != crate::properties::ScrollMarkerGroup::None;
+        let scroll_marker_group = (has_group && !group.is_empty())
+            .then(|| Arc::new(computation.compute(None, &style, root_font_size, metrics, substitutions, group)));
+        let first_line = (!line.is_empty())
+            .then(|| Arc::new(computation.compute(None, &style, root_font_size, metrics, substitutions, line)));
+        let permission_icon = permission.then(|| {
+            Arc::new(computation.compute(None, &style, root_font_size, metrics, substitutions, permission_icon))
+        });
+        StyledElement {
+            style,
+            appearance: computed_appearance,
+            base_select,
+            base_list,
+            permission_icon,
+            picker_icon,
+            before,
+            after,
+            scroll_marker,
+            scroll_marker_group,
+            column_markers,
+            scroll_buttons,
+            details_content,
+            first_letter: first_letter(letter_blocks),
+            first_line,
+            substitution_bytes: allowance - substitutions.remaining,
+        }
+    }
+}
+
+const SCROLL_BUTTON_LOGICAL: [&str; 4] = ["block-start", "inline-start", "inline-end", "block-end"];
+
+/// The physical `::scroll-button()` direction a logical one maps to (css-overflow-5 §2.1).
+fn scroll_button_physical(style: &ComputedValues, logical: usize) -> &'static str {
+    use crate::properties::{Direction, WritingMode};
+    let rtl = style.direction == Direction::Rtl;
+    // (block-start, block-end, inline-start, inline-end) for ltr.
+    let (bs, be, is, ie) = match style.writing_mode {
+        WritingMode::HorizontalTb => ("up", "down", "left", "right"),
+        WritingMode::VerticalRl | WritingMode::SidewaysRl => ("right", "left", "up", "down"),
+        WritingMode::VerticalLr => ("left", "right", "up", "down"),
+        WritingMode::SidewaysLr => ("left", "right", "down", "up"),
+    };
+    let (is, ie) = if rtl { (ie, is) } else { (is, ie) };
+    [bs, is, ie, be][logical]
+}
+
+/// Whether a scroll button is `:enabled` (css-overflow-5 §2.2). The box tree is
+/// built at the initial scroll position: nothing lies before it, and a scroll
+/// container is taken to have more toward its ends.
+fn scroll_button_enabled(style: &ComputedValues, logical: usize) -> bool {
+    logical >= 2 && style.is_scroll_container()
+}
+
+/// HTML §15.5.3 button layout: `Some(true)` for an `input` button (type
+/// button, submit or reset), `Some(false)` for a `button` element.
+fn button_layout(doc: &Document, node: NodeId) -> Option<bool> {
+    if doc.is_html_element(node, "button") {
+        return Some(false);
+    }
+    let kind = doc
+        .is_html_element(node, "input")
+        .then(|| doc.attr(node, "type"))
+        .flatten()?;
+    let kind = kind.trim();
+    ["button", "submit", "reset"]
+        .iter()
+        .any(|t| kind.eq_ignore_ascii_case(t))
+        .then_some(true)
+}
+
+/// What an `input` that is not a button is drawn as, as far as its box depends on it.
+enum InputWidget {
+    /// One line of text (HTML §15.5.5 and the date and time fields of §15.5.6).
+    TextField,
+    /// A check box or a radio button (§15.5.10, §15.5.11).
+    Mark,
+}
+
+fn input_widget(doc: &Document, node: NodeId) -> Option<InputWidget> {
+    const OTHERS: [&str; 8] = ["button", "submit", "reset", "image", "file", "range", "color", "hidden"];
+    if !doc.is_html_element(node, "input") {
+        return None;
+    }
+    let kind = doc.attr(node, "type").unwrap_or("").trim();
+    let is = |t: &&str| kind.eq_ignore_ascii_case(t);
+    if ["checkbox", "radio"].iter().any(is) {
+        return Some(InputWidget::Mark);
+    }
+    (!OTHERS.iter().any(is)).then_some(InputWidget::TextField)
+}
+
+/// A check box or radio button with no size of its own is 13px each way: a block it stands
+/// in does not stretch it, only flex and grid do. One that has a ratio and one size takes
+/// the other from them.
+fn mark_size(parent: &ComputedValues, style: &mut ComputedValues) {
+    use crate::properties::Display;
+    use crate::values::{ComputedLength, ComputedLengthOrAuto};
+    let item = matches!(
+        parent.display,
+        Display::Flex
+            | Display::InlineFlex
+            | Display::Grid
+            | Display::InlineGrid
+            | Display::GridLanes
+            | Display::InlineGridLanes
+            | Display::Contents
+    );
+    if item && !style.position.is_absolute() {
+        return;
+    }
+    let ratio = style.aspect_ratio.map(|r| r.ratio).filter(|r| *r > 0.);
+    let px = |v: f32| ComputedLengthOrAuto::Length(ComputedLength::Px(crate::values::clamp_length(v)));
+    let from = |size: &ComputedLengthOrAuto, factor: Option<f32>| match (size, factor) {
+        (ComputedLengthOrAuto::Length(ComputedLength::Px(v)), Some(factor)) => px(v * factor),
+        _ => px(13.),
+    };
+    if style.width.is_auto() {
+        style.width = from(&style.height, ratio);
+    }
+    if style.height.is_auto() {
+        style.height = from(&style.width, ratio.map(f32::recip));
+    }
+}
+
+/// HTML §15.5.3: a button's contents sit in an anonymous button content box.
+/// `inline` lays out as `inline-block`, though the button still takes the
+/// decorations of the inline box it sits in (css-text-decor-3 §3; only the
+/// nearest one: the others reach layout through its line, not its style). An
+/// `input` button keeps that content box under flex and grid too (its value
+/// is no item); a flex or grid `button` is that container itself. The
+/// content box is centred in the block axis while `align-content` is
+/// `normal` (or its initial `stretch`, which a block container treats alike).
+fn button_style(parent: &Arc<ComputedValues>, style: &mut ComputedValues, input: bool) {
+    use crate::properties::{Alignment, Display};
+    style.button_layout = true;
+    style.display = match style.display {
+        Display::Inline => {
+            if parent.display == Display::Inline && parent.text_decoration_line != Default::default() {
+                style.decoration_block = Some(parent.clone());
+            }
+            Display::InlineBlock
+        }
+        Display::InlineFlex | Display::InlineGrid | Display::InlineGridLanes if input => Display::InlineBlock,
+        Display::Flex | Display::Grid | Display::GridLanes if input => Display::FlowRoot,
+        other => other,
+    };
+    if matches!(
+        style.display,
+        Display::Block | Display::InlineBlock | Display::FlowRoot | Display::ListItem
+    ) && matches!(style.align_content, Alignment::Normal | Alignment::Stretch)
+    {
+        style.align_content = Alignment::Center;
+    }
+}
+
+/// Track block origins through anonymous boxes. Open inline boxes are
+/// handled in layout, except where a block interrupts the inline.
+fn propagate_decoration(parent: &Arc<ComputedValues>, style: &mut ComputedValues) {
+    use crate::properties::{Display, Float};
+    if style.display != Display::Contents
+        && (style.float != Float::None
+            || style.position.is_absolute()
+            || (style.display.is_inline_level() && style.display != Display::Inline))
+    {
+        return;
+    }
+    let block_origin = parent.display != Display::Inline
+        || parent.position.is_absolute()
+        || parent.float != Float::None
+        || (!style.display.is_inline_level() && style.display != Display::Contents);
+    style.decoration_block =
+        if parent.display != Display::Contents && block_origin && parent.text_decoration_line != Default::default() {
+            Some(parent.clone())
+        } else {
+            parent.decoration_block.clone()
+        };
+}
+
+struct Computation<'a, 'k> {
+    source_heights: Option<&'a HashMap<String, f32>>,
+    doc: &'a Document,
+    media: MediaContext,
+    held: Option<&'a RefCell<HeldKeyframes<'k>>>,
+}
+
+fn physical_id(id: LonghandId, direction: Direction) -> LonghandId {
+    use Direction::{Ltr, Rtl};
+    use LonghandId as L;
+    match (id, direction) {
+        (L::MarginInlineStart, Ltr) | (L::MarginInlineEnd, Rtl) => L::MarginLeft,
+        (L::MarginInlineEnd, Ltr) | (L::MarginInlineStart, Rtl) => L::MarginRight,
+        (L::PaddingInlineStart, Ltr) | (L::PaddingInlineEnd, Rtl) => L::PaddingLeft,
+        (L::PaddingInlineEnd, Ltr) | (L::PaddingInlineStart, Rtl) => L::PaddingRight,
+        _ => id,
+    }
+}
+
+// When the parent has an absolute keyword, use its neighbour in the
+// parse_font_size scale. Off the scale, keep the normal relative factor.
+fn relative_keyword(parent: &ComputedValues, size: FontSize) -> Option<FontSize> {
+    const SCALE: [f32; 8] = [3. / 5., 3. / 4., 8. / 9., 1., 6. / 5., 3. / 2., 2., 3.];
+    let step = match size {
+        FontSize::Larger => 1,
+        FontSize::Smaller => -1,
+        _ => return None,
+    };
+    let scale = parent.font_size_keyword?;
+    let index = SCALE.iter().position(|&s| s == scale)?;
+    SCALE
+        .get(index.checked_add_signed(step)?)
+        .copied()
+        .map(FontSize::Keyword)
+}
+
+/// Substitute an integer attribute as a number only, never as arbitrary CSS.
+fn integer_attr(args: &[ComponentValue], doc: &Document, node: NodeId) -> Option<Token> {
+    let mut p = ValueParser::new(args);
+    let Token::Ident(attr) = p.next_token()? else {
+        return None;
+    };
+    let ComponentValue::Function { name, args } = p.next_value()? else {
+        return None;
+    };
+    let mut ty = ValueParser::new(args);
+    if !name.eq_ignore_ascii_case("type")
+        || ty.next_token()? != &Token::Delim('<')
+        || !ty.keyword("integer")
+        || ty.next_token()? != &Token::Delim('>')
+        || !ty.is_exhausted()
+    {
+        return None;
+    }
+    let fallback = if p.is_exhausted() {
+        None
+    } else {
+        if p.next_token()? != &Token::Comma {
+            return None;
+        }
+        let Token::Number {
+            value, integer: true, ..
+        } = p.next_token()?
+        else {
+            return None;
+        };
+        Some(p.is_exhausted().then_some(*value)?)
+    };
+    let value = doc
+        .attr(node, attr)
+        .and_then(|s| s.trim_ascii().parse::<i32>().ok())
+        .map(f64::from)
+        .or(fallback)?;
+    Some(Token::Number {
+        value,
+        integer: true,
+        signed: value < 0.,
+    })
+}
+
+/// Resolve comparisons of lengths before the ordinary calc parser folds products.
+fn size_functions(
+    values: &mut [ComponentValue],
+    doc: &Document,
+    node: Option<NodeId>,
+    cx: &LengthContext<'_>,
+) -> Option<()> {
+    for v in values {
+        if let ComponentValue::Block { contents, .. } = v {
+            size_functions(contents, doc, node, cx)?;
+            continue;
+        }
+        let ComponentValue::Function { name, args } = v else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("attr") {
+            *v = ComponentValue::Token(integer_attr(args, doc, node?)?);
+            continue;
+        }
+        size_functions(args, doc, node, cx)?;
+        let max = name.eq_ignore_ascii_case("max");
+        if max || name.eq_ignore_ascii_case("min") {
+            let mut p = ValueParser::new(args);
+            let mut px = p.length_sum()?.to_px(cx);
+            while !p.is_exhausted() {
+                if p.next_token()? != &Token::Comma {
+                    return None;
+                }
+                let next = p.length_sum()?.to_px(cx);
+                px = if max { px.max(next) } else { px.min(next) };
+            }
+            *v = ComponentValue::Token(Token::Dimension {
+                value: px.into(),
+                unit: "px".into(),
+                integer: false,
+            });
+        }
+    }
+    Some(())
+}
+
+/// Two-stop color-mix in the default space. On color itself currentColor
+/// refers to the inherited color, including its alpha.
+fn mixed_color(values: &[ComponentValue], inherited: crate::Rgba) -> Option<crate::Rgba> {
+    use crate::values::{Hue, Space};
+    let mut input = ValueParser::new(values);
+    let ComponentValue::Function { name, args } = input.next_value()? else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("color-mix") || !input.is_exhausted() {
+        return None;
+    }
+    let mut p = ValueParser::new(args);
+    let stop = |p: &mut ValueParser<'_>| {
+        let color = p.color()?.resolve(inherited);
+        let weight = p.attempt(|p| match p.next_token()? {
+            Token::Percentage(n) if (0. ..=100.).contains(n) => Some(*n as f32 / 100.),
+            _ => None,
+        });
+        Some((color, weight))
+    };
+    let (a, wa) = stop(&mut p)?;
+    if p.next_token()? != &Token::Comma {
+        return None;
+    }
+    let (b, wb) = stop(&mut p)?;
+    let wa = wa.unwrap_or(1. - wb.unwrap_or(0.5));
+    let wb = wb.unwrap_or(1. - wa);
+    if !p.is_exhausted() || wa + wb == 0. {
+        return None;
+    }
+    let mut color = Space::Oklab.mix(Hue::Shorter, a, b, wb / (wa + wb));
+    color.a = (color.a as f32 * (wa + wb).min(1.)).round() as u8;
+    Some(color)
+}
+
+impl<'k> Computation<'_, 'k> {
+    fn compute<'d>(
+        &self,
+        target: Option<ElementTarget<'d>>,
+        parent: &ComputedValues,
+        root_font_size: f32,
+        metrics: &dyn Fn(&ComputedValues) -> FontUnitMetrics,
+        substitutions: &mut SubstitutionBudget,
+        applicable: Vec<Applicable<'d>>,
+    ) -> ComputedValues
+    where
+        'k: 'd,
+    {
+        self.compute_animated(target, parent, root_font_size, metrics, substitutions, applicable)
+            .0
+    }
+
+    /// The style, and again with what its animations that hold still add to it, and the element's
+    /// `appearance`.
+    fn compute_animated<'d>(
+        &self,
+        target: Option<ElementTarget<'d>>,
+        parent: &ComputedValues,
+        root_font_size: f32,
+        metrics: &dyn Fn(&ComputedValues) -> FontUnitMetrics,
+        substitutions: &mut SubstitutionBudget,
+        mut applicable: Vec<Applicable<'d>>,
+    ) -> (ComputedValues, ComputedAppearance)
+    where
+        'k: 'd,
+    {
+        let once = |target, substitutions: &mut SubstitutionBudget, applicable| {
+            self.compute_once(target, parent, root_font_size, metrics, substitutions, applicable)
+        };
+        let animated = applicable
+            .iter()
+            .any(|a| a.declaration.id() == Some(LonghandId::AnimationName));
+        let Some(held) = self.held.filter(|held| animated && !held.borrow().is_empty()) else {
+            return once(target, substitutions, applicable);
+        };
+        let before = substitutions.clone();
+        let computed = once(target.clone(), substitutions, applicable.clone());
+        let held = held.borrow_mut().of(&computed.0);
+        if held.is_empty() {
+            return computed;
+        }
+        *substitutions = before;
+        applicable.extend(
+            held.into_iter()
+                .enumerate()
+                .map(|(position, (declaration, padding_pair))| Applicable {
+                    declaration,
+                    key: CascadeKey {
+                        origin: ANIMATED,
+                        inline: false,
+                        layer: UNLAYERED,
+                        specificity: Specificity::default(),
+                        order: 0,
+                        rule: 0,
+                        position,
+                    },
+                    padding_pair,
+                }),
+        );
+        once(target, substitutions, applicable)
+    }
+
+    fn compute_once<'d>(
+        &self,
+        target: Option<ElementTarget<'d>>,
+        parent: &ComputedValues,
+        root_font_size: f32,
+        metrics: &dyn Fn(&ComputedValues) -> FontUnitMetrics,
+        substitutions: &mut SubstitutionBudget,
+        mut applicable: Vec<Applicable<'d>>,
+    ) -> (ComputedValues, ComputedAppearance) {
+        let node = target.as_ref().map(|target| target.node);
+        applicable.sort_by_key(|a| a.key);
+
+        // the winner of each longhand, and the custom properties this element declares, in
+        // cascade order
+        let mut winners = vec![None; LonghandId::ALL.len()];
+        let mut declared = BTreeMap::new();
+        for (order, a) in applicable.iter().enumerate() {
+            match a.declaration {
+                PropertyDeclaration::Custom(name, value) => {
+                    declared.insert(name, value);
+                }
+                declaration => {
+                    if let Some(id) = declaration.id() {
+                        winners[id.index()] = Some(order);
+                    }
+                }
+            }
+        }
+        // an element that declares none shares its parent's map (most elements: the map is
+        // not copied per element); one that does copies it, adds its own, and substitutes
+        // those that refer to others once all are known (a cycle or a missing reference
+        // makes the property invalid: removed). The parent's values are substituted already.
+        let custom = if declared.is_empty()
+            || !substitutions.reserve_keys(parent.custom.keys().chain(declared.keys().copied()))
+        {
+            parent.custom.clone()
+        } else {
+            let mut custom: BTreeMap<String, Arc<Vec<crate::syntax::ComponentValue>>> = (*parent.custom).clone();
+            use crate::stylesheet::{WORD_SPACE_TRANSFORM, WordSpaceTransform};
+            let has_transform = declared.keys().any(|name| name.as_str() == WORD_SPACE_TRANSFORM);
+            for (name, value) in &declared {
+                custom.insert((*name).clone(), (*value).clone());
+            }
+            // Resolve against the same unmodified map. Borrow names and
+            // collect the changes so we never clone a second map of keys.
+            let pending: Vec<_> = declared
+                .into_iter()
+                .filter(|(_, value)| crate::properties::contains_var(value))
+                .map(|(name, _)| (name, substitutions.substitute(&custom[name], &custom, 1)))
+                .collect();
+            for (name, resolved) in pending {
+                if let Some(value) = resolved {
+                    *custom.get_mut(name).unwrap() = Arc::new(value);
+                } else {
+                    custom.remove(name);
+                }
+            }
+            // Explicit inheritance and values invalid after substitution both
+            // use the parent's computed transform. 'initial' parses as 'none'.
+            if has_transform
+                && custom
+                    .get(WORD_SPACE_TRANSFORM)
+                    .and_then(|v| WordSpaceTransform::parse(v))
+                    .is_none()
+            {
+                if let Some(inherited) = parent.custom.get(WORD_SPACE_TRANSFORM) {
+                    custom.insert(WORD_SPACE_TRANSFORM.into(), inherited.clone());
+                } else {
+                    custom.remove(WORD_SPACE_TRANSFORM);
+                }
+            }
+            Arc::new(custom)
+        };
+
+        // This block has the type selector specificity of the normal select UA rule
+        // and follows it within the built-in sheet.
+        let base_rule_index = usize::MAX;
+        let unconditional = applicable.len();
+        let mut appearance = ComputedAppearance::Auto;
+        let base_select = target.is_some_and(|target| {
+            appearance = resolve_appearance(target.rules, target.appearance, &custom, substitutions);
+            let base = appearance == ComputedAppearance::BaseSelect;
+            let enabled = if self.doc.is_html_element(target.node, "meter") {
+                appearance != ComputedAppearance::None
+            } else {
+                base
+            };
+            if enabled {
+                applicable.extend(target.widget_rules);
+            }
+            base && self.doc.is_html_element(target.node, "select")
+        });
+        let dropdown = base_select && node.is_some_and(|n| is_select_dropdown(self.doc, n));
+        if base_select {
+            let defaults = if dropdown {
+                base_select_style()
+            } else {
+                crate::ua::base_list_style()
+            };
+            for (position, (declaration, importance)) in defaults.declarations.iter().enumerate() {
+                applicable.push(Applicable {
+                    declaration,
+                    padding_pair: None,
+                    key: CascadeKey::new(
+                        Origin::UserAgent,
+                        *importance,
+                        false,
+                        false,
+                        UNLAYERED,
+                        Specificity(0, 0, 1),
+                        0,
+                        base_rule_index,
+                        position,
+                    ),
+                });
+            }
+        }
+        if applicable.len() != unconditional {
+            applicable.sort_by_key(|a| a.key);
+            for (order, rule) in applicable.iter().enumerate() {
+                if let Some(id) = rule.declaration.id() {
+                    winners[id.index()] = Some(order);
+                }
+            }
+        }
+
+        let mut style = ComputedValues::initial();
+        for &id in LonghandId::ALL {
+            if id.inherited() && (id != LonghandId::FontFamily || substitutions.reserve_families(&parent.font_family)) {
+                style.copy_property(parent, id);
+            }
+        }
+        style.custom = custom;
+        // An inherited `from-font` is the parent's number, not this element's face's.
+        if let crate::properties::FontSizeAdjust::FromFont(m) = style.font_size_adjust {
+            style.font_size_adjust = crate::properties::FontSizeAdjust::FromFontInherited(m);
+        }
+        // A namespaced xml:lang takes precedence. An explicitly empty attribute
+        // makes the language unknown, even when an ancestor declared one.
+        let lang = node.and_then(|id| self.doc.element(id)).and_then(|e| {
+            e.attrs
+                .iter()
+                .find(|a| a.name.ns == Some(lhtml_dom::Namespace::Xml) && a.name.local == "lang")
+                .map(|a| a.value.as_str())
+                .or_else(|| e.attr("lang"))
+        });
+        style.language = match lang {
+            Some("") => None,
+            Some(tag) => Some(Arc::from(tag)),
+            None => parent.language.clone(),
+        };
+        let quirks_mode = self.doc.quirks_mode();
+        let mut cx = ComputeContext {
+            parent,
+            lengths: LengthContext {
+                font_metrics: &|| metrics(parent),
+                font_size: parent.font_size,
+                root_font_size,
+                line_height: parent.line_height_px(),
+                viewport_width: self.media.width,
+                viewport_height: self.media.height,
+            },
+            quirks_mode,
+        };
+        let units = OnceCell::new();
+        let mut resolve = |id: L, winner: &mut Option<usize>, style: &ComputedValues, lengths: &LengthContext| {
+            while let Some(order) = *winner {
+                let rule = &applicable[order];
+                let resolved = match (rule.declaration, rule.padding_pair) {
+                    (PropertyDeclaration::WithVariables { id, value, .. }, Some(axis)) => {
+                        let value = substitutions.substitute(value, &style.custom, 0)?;
+                        parse_padding_pair(&value, quirks_mode, axis)
+                            .ok()?
+                            .into_iter()
+                            .find(|declaration| declaration.id() == Some(*id))?
+                    }
+                    (PropertyDeclaration::WithVariables { id, shorthand, value }, None)
+                        if *shorthand == Some(ShorthandId::Background)
+                            || matches!(id, L::BackgroundImage | L::Content) =>
+                    {
+                        let value = substitutions.substitute(value, &style.custom, 0)?;
+                        let name = shorthand.map_or_else(|| id.name(), ShorthandId::name);
+                        parse_declaration(name, &value, quirks_mode)
+                            .ok()?
+                            .into_iter()
+                            .find(|declaration| declaration.id() == Some(*id))?
+                    }
+                    (PropertyDeclaration::WithVariables { id, shorthand, value }, None)
+                        if shorthand.is_none()
+                            && matches!(
+                                id,
+                                L::Width
+                                    | L::Height
+                                    | L::MinWidth
+                                    | L::MinHeight
+                                    | L::MaxWidth
+                                    | L::MaxHeight
+                                    | L::Color
+                            ) =>
+                    {
+                        let mut values = substitutions.substitute(value, &style.custom, 0)?;
+                        // Preserve percentage comparisons and CSS-wide keywords after var().
+                        if let Ok(mut parsed) = parse_declaration(id.name(), &values, quirks_mode) {
+                            parsed.pop()?
+                        } else if *id == L::Color {
+                            PropertyDeclaration::Color(crate::Color::Rgba(mixed_color(&values, parent.color)?))
+                        } else {
+                            let lengths = LengthContext {
+                                font_metrics: &|| *units.get_or_init(|| metrics(style)),
+                                ..*lengths
+                            };
+                            size_functions(&mut values, self.doc, node, &lengths)?;
+                            parse_declaration(id.name(), &values, quirks_mode).ok()?.pop()?
+                        }
+                    }
+                    (PropertyDeclaration::WithVariables { id, shorthand, value }, None) => {
+                        substitutions.resolve(*id, *shorthand, value, &style.custom, quirks_mode)?
+                    }
+                    (PropertyDeclaration::FontFamily(families), _) if !substitutions.reserve_families(families) => {
+                        return None;
+                    }
+                    (other, _) => other.clone(),
+                };
+                // Substitution can itself yield a rollback. In the single unlayered
+                // group, both keywords exclude this origin, including its normal
+                // declarations when the winner was important.
+                if !matches!(
+                    resolved,
+                    PropertyDeclaration::CssWide(_, CssWideKeyword::Revert | CssWideKeyword::RevertLayer)
+                ) {
+                    return Some(resolved);
+                }
+                let origin = |(rank, _): (u8, bool)| rank.min(ANIMATED.0 * 2 - rank);
+                let current = origin(applicable[order].key.origin);
+                *winner = applicable[..order].iter().rposition(|a| {
+                    origin(a.key.origin) < current
+                        && a.declaration
+                            .id()
+                            .is_some_and(|candidate| physical_id(candidate, style.direction) == id)
+                });
+            }
+            None
+        };
+        // Font properties first. A font-relative font-size uses the parent face and
+        // size; other lengths use this element's selected face at its computed size.
+        let early_properties = [
+            LonghandId::Direction,
+            LonghandId::FontSize,
+            LonghandId::FontSizeAdjust,
+            LonghandId::FontFamily,
+            LonghandId::FontWeight,
+            LonghandId::FontStyle,
+            LonghandId::FontStretch,
+            LonghandId::FontVariationSettings,
+            LonghandId::FontOpticalSizing,
+        ];
+        for id in early_properties {
+            let mut winner = winners[id.index()].take();
+            if let Some(mut declaration) = resolve(id, &mut winner, &style, &cx.lengths) {
+                // The inherited font list was already budgeted above. A CSS-wide
+                // keyword, even via var(), must not bypass a refused copy.
+                if let PropertyDeclaration::CssWide(LonghandId::FontFamily, keyword) = &declaration
+                    && *keyword != CssWideKeyword::Initial
+                {
+                    continue;
+                }
+                if let PropertyDeclaration::FontSize(size) = &mut declaration
+                    && let Some(keyword) = relative_keyword(parent, *size)
+                {
+                    *size = keyword;
+                }
+                style.apply(&declaration, &cx);
+                if id == LonghandId::FontSizeAdjust
+                    && let crate::properties::FontSizeAdjust::FromFont(m) = style.font_size_adjust
+                    && !matches!(declaration, PropertyDeclaration::FontSizeAdjust(_))
+                {
+                    style.font_size_adjust = crate::properties::FontSizeAdjust::FromFontInherited(m);
+                }
+            }
+        }
+        // Generic fixed-pitch text has a separate medium size. Only
+        // keyword sizes follow a family switch, never explicit lengths.
+        if let Some(scale) = style.font_size_keyword {
+            use crate::properties::{FontFamily, GenericFamily};
+            let mono = matches!(
+                style.font_family.first(),
+                Some(FontFamily::Generic(GenericFamily::Monospace))
+            );
+            // At medium, 0.8em gives the fixed renderer's 5/8-em cell
+            // the same advance as the proportional default's 1/2-em cell.
+            style.font_size = scale * MEDIUM_FONT_SIZE * if mono { 0.8 } else { 1. };
+        }
+        style.source_x_height = None;
+        if let Some(heights) = self.source_heights
+            && !heights.is_empty()
+            && matches!(
+                style.font_size_adjust,
+                crate::properties::FontSizeAdjust::ExHeight(_)
+                    | crate::properties::FontSizeAdjust::FromFont(crate::properties::FontSizeAdjustMetric::ExHeight)
+                    | crate::properties::FontSizeAdjust::FromFontInherited(
+                        crate::properties::FontSizeAdjustMetric::ExHeight
+                    )
+            )
+            && let Some(crate::properties::FontFamily::Named(name)) = style.font_family.first()
+            && name.len() <= 256
+        {
+            style.source_x_height = heights.get(&name.to_ascii_lowercase()).copied();
+        }
+        cx.lengths.font_size = style.font_size;
+        // `lh` (CSS Values 4 §6.1.1) needs the used line height: resolve it next,
+        // against the parent's, then let every later length see this element's.
+        let mut winner = winners[LonghandId::LineHeight.index()].take();
+        if let Some(declaration) = resolve(LonghandId::LineHeight, &mut winner, &style, &cx.lengths) {
+            style.apply(&declaration, &cx);
+        }
+        cx.lengths.line_height = style.line_height_px();
+        // The element's own direction maps logical sides. Compare their
+        // cascade order before substituting variables in the winner.
+        use LonghandId as L;
+        for logical in [
+            L::MarginInlineStart,
+            L::MarginInlineEnd,
+            L::PaddingInlineStart,
+            L::PaddingInlineEnd,
+        ] {
+            let side = physical_id(logical, style.direction);
+            winners[side.index()] = winners[side.index()].max(winners[logical.index()].take());
+        }
+        for &id in LonghandId::ALL {
+            let winner = &mut winners[id.index()];
+            if winner.is_none() {
+                continue;
+            }
+            match resolve(id, winner, &style, &cx.lengths) {
+                Some(declaration) => {
+                    use PropertyDeclaration as D;
+                    let declaration = match declaration {
+                        D::MarginInlineStart(v) | D::MarginInlineEnd(v) if id == L::MarginLeft => D::MarginLeft(v),
+                        D::MarginInlineStart(v) | D::MarginInlineEnd(v) => D::MarginRight(v),
+                        D::PaddingInlineStart(v) | D::PaddingInlineEnd(v) if id == L::PaddingLeft => D::PaddingLeft(v),
+                        D::PaddingInlineStart(v) | D::PaddingInlineEnd(v) => D::PaddingRight(v),
+                        D::CssWide(_, value) => D::CssWide(id, value),
+                        other => other,
+                    };
+                    style.apply_with_metrics(&declaration, &cx, &|s| *units.get_or_init(|| metrics(s)));
+                }
+                // invalid at computed-value time: unset
+                None => {
+                    if id.inherited() {
+                        style.copy_property(parent, id);
+                    } else {
+                        style.reset_property(id);
+                    }
+                }
+            }
+        }
+        // The switch track is twice the mark's inline size. Use the resolved
+        // writing mode to put this UA default on the appropriate physical axis.
+        if let Some(node) = node
+            && self.doc.is_html_element(node, "input")
+            && self.doc.attr(node, "switch").is_some()
+            && self
+                .doc
+                .attr(node, "type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("checkbox"))
+        {
+            use crate::properties::WritingMode;
+            use crate::values::{ComputedLength, ComputedLengthOrAuto};
+            let (axis, size) = if style.writing_mode == WritingMode::HorizontalTb {
+                (L::Width, &mut style.width)
+            } else {
+                (L::Height, &mut style.height)
+            };
+            if winners[axis.index()].is_none() {
+                *size = ComputedLengthOrAuto::Length(ComputedLength::Px(26.));
+            }
+        }
+        if dropdown {
+            use crate::properties::{ComputedLineHeight, WritingMode};
+            use crate::values::{ComputedLengthOrAuto, clamp_length};
+            let block = if style.writing_mode == WritingMode::HorizontalTb {
+                L::MinHeight
+            } else {
+                L::MinWidth
+            };
+            let ua_minimum = |id: L| winners[id.index()].is_some_and(|i| applicable[i].key.rule == base_rule_index);
+            let minimum = |axis| {
+                if axis != block {
+                    return ComputedLengthOrAuto::AutoMin(24.);
+                }
+                let line = if style.line_height == ComputedLineHeight::Normal {
+                    metrics(&style)
+                        .normal_line_height
+                        .map_or(cx.lengths.line_height, |normal| normal * style.font_size)
+                } else {
+                    cx.lengths.line_height
+                };
+                ComputedLengthOrAuto::AutoMin(clamp_length(line.max(24.)))
+            };
+            let [width, height] = [L::MinWidth, L::MinHeight].map(|id| ua_minimum(id).then(|| minimum(id)));
+            if let Some(width) = width {
+                style.min_width = width;
+            }
+            if let Some(height) = height {
+                style.min_height = height;
+            }
+        }
+        // In lanes, normal only stretches across tracks. Preserve the
+        // distinction from explicit stretch until the lane axis is known.
+        use crate::properties::{Alignment, Display};
+        if matches!(style.display, Display::GridLanes | Display::InlineGridLanes) {
+            if winners[L::AlignItems.index()].is_none() {
+                style.align_items = Alignment::Normal;
+            }
+            if winners[L::JustifyItems.index()].is_none() {
+                style.justify_items = Alignment::Normal;
+            }
+        }
+        // A vertical legacy box flows its contents as a block does, which
+        // -webkit-line-clamp needs; any other is a flex container.
+        let legacy = matches!(style.display, Display::WebkitBox | Display::WebkitInlineBox);
+        if legacy && !style.webkit_box_vertical {
+            style.legacy_flex = true;
+            style.align_items = style.webkit_box_align;
+        }
+        if parent.legacy_flex {
+            style.align_self = Alignment::Auto;
+        }
+        style.display = match (style.display, style.webkit_box_vertical) {
+            (Display::WebkitBox, true) => Display::Block,
+            (Display::WebkitBox, false) => Display::Flex,
+            (Display::WebkitInlineBox, true) => Display::InlineBlock,
+            (Display::WebkitInlineBox, false) => Display::InlineFlex,
+            (other, _) => other,
+        };
+        // Layout blockifies a fieldset's rendered legend and places its
+        // direct ruby annotations in block flow. Those boxes use normal text
+        // sizing unless a font size was explicitly supplied.
+        let display = style.display;
+        if display == Display::RubyText
+            && node
+                .and_then(|node| self.doc.parent(node).map(|parent| (node, parent)))
+                .is_some_and(|(node, parent)| {
+                    (self.doc.is_html_element(node, "legend") && self.doc.is_html_element(parent, "fieldset"))
+                        || (self.doc.is_html_element(parent, "legend")
+                            && self
+                                .doc
+                                .parent(parent)
+                                .is_some_and(|node| self.doc.is_html_element(node, "fieldset")))
+                })
+        {
+            style.display = Display::Block;
+        }
+        style.finish();
+        style.display = display;
+        style.within_transform = style.is_transformed() || parent.within_transform;
+        for (i, id) in [L::BackgroundPositionX, L::BackgroundPositionY].into_iter().enumerate() {
+            if winners[id.index()] > winners[L::BackgroundPosition.index()] {
+                for pos in Arc::make_mut(&mut style.background_position.0) {
+                    pos[i] = [style.background_position_x, style.background_position_y][i];
+                }
+            }
+        }
+        style.query_size = parent.query_size;
+        for (i, size) in [parent.width, parent.height]
+            .into_iter()
+            .enumerate()
+            .take(parent.container_type as usize)
+        {
+            style.query_size[i] = size.resolve(None);
+        }
+        use crate::properties::BackgroundSource;
+        let line = style.line_height_px();
+        // Inherited layers are already resolved and charged to the parent.
+        if let Some(layers) = Arc::get_mut(&mut style.background_image.0) {
+            for layer in layers {
+                if let Some(BackgroundSource::ContextGradient(value)) = layer {
+                    use crate::values::{GradientContext, ValueParser, parse_gradient, resolve_gradient_tokens};
+                    // Charge tree walks to the document budget and share one index
+                    // among all occurrences in the same gradient.
+                    let index = std::cell::OnceCell::new();
+                    let allowance = substitutions.remaining;
+                    let visited = std::cell::Cell::new(0);
+                    let sibling = || {
+                        *index.get_or_init(|| {
+                            1 + std::iter::successors(node, |&n| self.doc.prev_sibling(n))
+                                .skip(1)
+                                .take(allowance)
+                                .inspect(|_| visited.set(visited.get() + 1))
+                                .filter(|&n| self.doc.is_element(n))
+                                .count()
+                        })
+                    };
+                    let context = GradientContext {
+                        color: style.color,
+                        line,
+                        container: [
+                            style.query_size[0].unwrap_or(self.media.width),
+                            style.query_size[1].unwrap_or(self.media.height),
+                        ],
+                        sibling: &sibling,
+                    };
+                    resolve_gradient_tokens(Arc::make_mut(value), Some(&context));
+                    substitutions.remaining -= visited.get();
+                    *layer = parse_gradient(&mut ValueParser::new(std::slice::from_ref(value.as_ref())))
+                        .map(|g| BackgroundSource::Gradient(Arc::new(g.compute(&cx.lengths))));
+                }
+                if let Some(BackgroundSource::Gradient(g)) = layer {
+                    let cost = size_of_val(g.as_ref()) + size_of_val(g.stops.as_slice());
+                    if let Some(left) = substitutions.remaining.checked_sub(cost) {
+                        substitutions.remaining = left;
+                    } else {
+                        *layer = None;
+                    }
+                }
+            }
+        }
+        (style, appearance)
+    }
+}

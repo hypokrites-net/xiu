@@ -1,0 +1,456 @@
+//! Dispatch only to the local document below the symbols while the
+//! terminal overlay is hidden. Keep a press tied to its original surface.
+mod lifecycle;
+#[cfg(test)]
+mod tests;
+mod text;
+use super::*;
+use crate::page::{
+    Shared,
+    input::{Command, LINE, Reply},
+};
+use crate::tab::scroll::Motion;
+use lhtml_engine::elements::{Input, Key};
+pub(super) use lifecycle::is_page;
+use text::Drag;
+use winit::event::{MouseButton, MouseScrollDelta, TouchPhase};
+use xiu_core::grid::margins;
+use xiu_core::menu::{Identity, MenuItem, Scope};
+
+#[derive(Default)]
+pub(super) struct Html {
+    pub source: Option<Shared>,
+    startup: Option<std::path::PathBuf>,
+    loader: crate::page::loading::Loader,
+    pending: Option<Box<crate::page::loading::Pending>>,
+    question: Option<Box<lifecycle::Question>>,
+    generation: u64,
+    active: bool,
+    mouse: Option<(MouseButton, Press)>,
+    touch: Option<(u64, Press)>,
+    link: Option<String>,
+}
+
+struct Press {
+    start: [f32; 2],
+    tab: u64,
+    generation: u64,
+    node: Option<u32>,
+    cancelled: bool,
+    drag: Drag,
+    actionable: bool,
+}
+
+impl<P: Clone + Send + Sync + 'static> Xiu<P> {
+    pub(super) fn html_visible(&self) -> bool {
+        self.html.source.is_some() && !self.shown() && !self.keyboard.page.active()
+    }
+
+    pub(super) fn html_ready(&self) -> bool {
+        self.html_visible() && self.focused && self.surfaces.owner().is_none()
+    }
+
+    fn html_redraw(&mut self) {
+        self.misses.rearm();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    pub(super) fn sync_html(&mut self) {
+        if self.html.question.is_some() && !self.file_question() {
+            self.html.forget_question();
+        }
+        let Some(source) = &self.html.source else {
+            return;
+        };
+        if source.lock().map_or(true, |p| p.failed()) {
+            self.stopped_html();
+            return;
+        }
+        let active = self.html_ready() && self.pointer.focus.current().is_none();
+        if self.html.active && !active {
+            self.cancel_html_press();
+            for owner in self.chrome_keys.values_mut() {
+                if *owner == RepeatIn::Html {
+                    *owner = RepeatIn::Never;
+                }
+            }
+            self.html_send(Command::Engine(Input::Blur));
+        }
+        self.html.active = active;
+    }
+
+    fn cancel_html_press(&mut self) {
+        if let Some((_, p)) = &mut self.html.mouse {
+            p.cancelled = true;
+            p.drag = Drag::Never;
+        }
+        if let Some((_, p)) = &mut self.html.touch {
+            p.cancelled = true;
+        }
+    }
+
+    pub(super) fn html_send(&mut self, command: Command) -> bool {
+        let Some(source) = &self.html.source else {
+            return false;
+        };
+        let now = self.started.elapsed().as_millis() as u64;
+        let (
+            Reply {
+                changed,
+                local,
+                web,
+                notice,
+            },
+            failed,
+        ) = match source.lock() {
+            Ok(mut p) => {
+                p.set_time(now);
+                (p.send(command), p.failed())
+            }
+            Err(_) => (Reply::default(), true),
+        };
+        if failed {
+            self.stopped_html();
+            return true;
+        }
+        if let Some(request) = local {
+            self.load_html(request);
+            return true;
+        }
+        let web = web.and_then(|s| match xiu_term::links::judge(&s, false, "") {
+            xiu_term::links::LinkAction::Open(uri) => Some(uri),
+            _ => None,
+        });
+        let prompt = web.is_some() || notice.is_some();
+        if prompt {
+            let mut items = vec![MenuItem::new(
+                "html.cancel",
+                "Close",
+                Scope::Window,
+                menu::Action::Cancel,
+            )];
+            self.html.link = None;
+            let title = if let Some(uri) = web {
+                items.push(MenuItem::new(
+                    "html.open",
+                    "Open link",
+                    Scope::Window,
+                    menu::Action::OpenLink,
+                ));
+                let title = vec!["Open in the browser?".into(), viewer::hover(&uri)];
+                self.html.link = Some(uri);
+                title
+            } else {
+                vec![notice.unwrap_or_default().into()]
+            };
+            self.surfaces.menu = Some(Menu::new(Identity::Menu, title, items, 0));
+            self.widget_pointer.layout = None;
+            self.cancel_html_press();
+        }
+        if changed || prompt {
+            self.update_pointer_icon();
+            self.html_redraw();
+        }
+        changed || prompt
+    }
+
+    fn html_prompt(&self) -> bool {
+        self.surfaces
+            .menu
+            .as_ref()
+            .and_then(|m| m.items.first())
+            .is_some_and(|i| i.id == "html.cancel")
+    }
+
+    pub(super) fn html_answer(&mut self, outcome: MenuOutcome) -> bool {
+        if self.page_answer(outcome) {
+            return true;
+        }
+        if self.surfaces.owner() != Some(Owner::Menu) || !self.html_prompt() {
+            return false;
+        }
+        if outcome != MenuOutcome::Stay {
+            let link = self.html.link.take();
+            self.surfaces.menu = None;
+            self.widget_pointer.layout = None;
+            if self.html_ready()
+                && outcome == MenuOutcome::Activate(menu::Action::OpenLink)
+                && let Some(uri) = link
+            {
+                let _ = self.show_action(xiu_term::ViewerAction::Open(uri));
+            }
+        }
+        true
+    }
+
+    pub(super) fn html_route(&mut self, stroke: &Stroke, ctx: KeyContext) -> Option<TabKey> {
+        if self.page_shortcut(stroke, ctx) {
+            return Some(TabKey::Consumed);
+        }
+        if !self.html_ready() || self.pointer.focus.current().is_some() {
+            return None;
+        }
+        if self.html_clipboard(stroke) {
+            return Some(TabKey::Consumed);
+        }
+        let route = route_tab_key(
+            stroke,
+            KeyContext {
+                shown: true,
+                tab_front: true,
+                ..ctx
+            },
+            || false,
+        );
+        match route {
+            TabKey::Switch | TabKey::Select(_) | TabKey::NewTab | TabKey::Close => {
+                if let Some(shell) = &mut self.shell {
+                    shell.set_overlay(true);
+                }
+                self.cancel_html_press();
+                self.chrome_keys
+                    .insert(stroke.code.clone(), RepeatIn::Never);
+                Some(route)
+            }
+            TabKey::Toggle | TabKey::ResetScene | TabKey::Font(_) => Some(route),
+            _ => {
+                self.html_key(stroke);
+                Some(TabKey::Consumed)
+            }
+        }
+    }
+
+    pub(super) fn html_key(&mut self, stroke: &Stroke) -> bool {
+        if !self.html_ready() || self.pointer.focus.current().is_some() || !stroke.pressed {
+            return false;
+        }
+        if (self.composing && self.html_composes()) || stroke.logical == "Process" {
+            return true;
+        }
+        let shift = stroke.mods.shift_key();
+        let typing = self
+            .html
+            .source
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|p| p.typing());
+        // AltGr is Ctrl and Alt on some layouts.
+        let typed = stroke
+            .text
+            .as_ref()
+            .filter(|_| {
+                typing && (stroke.altgr || (stroke.mods - ModifiersState::SHIFT).is_empty())
+            })
+            .filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
+        let command = if let Some(text) = typed {
+            Command::Engine(Input::Text(text.clone()))
+        } else if stroke.mods == ModifiersState::ALT && stroke.logical == "ArrowLeft" {
+            Command::Back
+        } else if !(stroke.mods - ModifiersState::SHIFT).is_empty() {
+            return false;
+        } else {
+            match stroke.logical.as_str() {
+                " " | "Space" if shift => Command::Scroll(Motion::PageUp),
+                k => Command::Engine(Input::Key(match k {
+                    "Tab" if shift => Key::BackTab,
+                    "Tab" => Key::Tab,
+                    "Enter" => Key::Enter,
+                    " " | "Space" => Key::Space,
+                    "Home" => Key::Home,
+                    "End" => Key::End,
+                    "ArrowUp" => Key::Up,
+                    "ArrowDown" => Key::Down,
+                    "ArrowLeft" => Key::Left,
+                    "ArrowRight" => Key::Right,
+                    "PageUp" => Key::PageUp,
+                    "PageDown" => Key::PageDown,
+                    "Backspace" if typing => Key::Backspace,
+                    "Delete" if typing => Key::Delete,
+                    "Escape" => Key::Escape,
+                    "ContextMenu" => Key::ContextMenu,
+                    "F10" if shift => Key::ContextMenu,
+                    _ => return false,
+                })),
+            }
+        };
+        if !stroke.repeat {
+            self.chrome_keys.insert(stroke.code.clone(), RepeatIn::Html);
+        }
+        self.html_send(command);
+        true
+    }
+
+    pub(super) fn html_hover(&self) -> bool {
+        let Some(at) = self.widget_pointer.point.and_then(|at| self.html_at(at)) else {
+            return false;
+        };
+        let page = self.html.source.as_ref().and_then(|s| s.lock().ok());
+        at.actionable || page.is_some_and(|p| p.over_link())
+    }
+
+    fn html_at(&self, at: (f64, f64)) -> Option<Press> {
+        let layout = self.pointer.layout();
+        if !self.html_ready() || layout.zone(at.0, at.1) != controls::Zone::Content {
+            return None;
+        }
+        let p = self.html.source.as_ref()?.lock().ok()?;
+        let v = p.viewport();
+        let [x, y] = p.point(at);
+        let [left, top] = p.origin()?;
+        if !(left..left + v.width).contains(&x) || !(top..top + v.height).contains(&y) {
+            return None;
+        }
+        let node = p.hit([x, y]);
+        let actionable = node
+            .and_then(|id| p.regions().iter().find(|r| r.node == id))
+            .and_then(|r| p.action_role(r))
+            .is_some();
+        Some(Press {
+            start: [x, y],
+            tab: self.surfaces.active_id(),
+            generation: p.generation(),
+            node,
+            actionable,
+            cancelled: false,
+            drag: Drag::Ready,
+        })
+    }
+
+    pub(super) fn html_wheel(&mut self, delta: MouseScrollDelta) -> bool {
+        let Some(at) = self.widget_pointer.point.and_then(|p| self.html_at(p)) else {
+            return false;
+        };
+        let (dx, dy) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (-x * LINE, -y * LINE),
+            MouseScrollDelta::PixelDelta(p) => {
+                let scale = self.pointer.layout().scale;
+                ((-p.x / scale) as f32, (-p.y / scale) as f32)
+            }
+        };
+        if dx != 0. || dy != 0. {
+            let selects = self.html_selects();
+            if !selects {
+                self.cancel_html_press();
+            }
+            let [x, y] = at.start;
+            self.html_send(Command::Engine(Input::Wheel { x, y, dx, dy }));
+            if selects && let Some(point) = self.widget_pointer.point {
+                self.html_drag(point);
+            }
+        }
+        true
+    }
+
+    pub(super) fn html_pointer(&mut self, event: &WindowEvent, ms: u64) -> bool {
+        if self.html.source.is_none() {
+            return false;
+        }
+        match event {
+            WindowEvent::CursorLeft { .. } => {
+                if let Some((_, p)) = &mut self.html.mouse {
+                    p.cancelled = true;
+                }
+                self.html_send(Command::Hover(None));
+                return false;
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let at = self.html_at((position.x, position.y));
+                if self.html.mouse.is_none() {
+                    self.html_send(Command::Hover(at.map(|at| at.start)));
+                    return false;
+                }
+                if let Some((_, p)) = &mut self.html.mouse
+                    && !p.matches(at.as_ref())
+                {
+                    p.cancelled = true;
+                }
+                self.html_drag((position.x, position.y));
+                return false;
+            }
+            WindowEvent::MouseInput { button, state, .. } => {
+                let at = self.widget_pointer.point.and_then(|p| self.html_at(p));
+                if state.is_pressed() {
+                    let Some(at) = at else { return false };
+                    self.cancel_composition();
+                    if self.html.mouse.is_none()
+                        && matches!(button, MouseButton::Left | MouseButton::Right)
+                    {
+                        self.html.mouse = Some((*button, at));
+                    }
+                } else {
+                    if !self.html.mouse.as_ref().is_some_and(|(b, _)| b == button) {
+                        return false;
+                    }
+                    let (_, press) = self.html.mouse.take().unwrap();
+                    if press.drag == Drag::Selecting {
+                        self.publish_html_selection();
+                    }
+                    if let Some(at) = at
+                        && press.matches(Some(&at))
+                    {
+                        let [x, y] = at.start;
+                        self.html_send(Command::Engine(Input::Pointer {
+                            x,
+                            y,
+                            secondary: *button == MouseButton::Right,
+                        }));
+                    }
+                }
+            }
+            WindowEvent::Touch(t) => {
+                let at = self.html_at((t.location.x, t.location.y));
+                if t.phase == TouchPhase::Started {
+                    let Some(at) = at else { return false };
+                    if self.html.touch.is_some() {
+                        return true;
+                    }
+                    let [x, y] = at.start;
+                    self.html.touch = Some((t.id, at));
+                    self.html_send(Command::Engine(Input::TouchStart { x, y, ms }));
+                } else {
+                    let Some((id, p)) = &mut self.html.touch else {
+                        return false;
+                    };
+                    if *id != t.id {
+                        return false;
+                    }
+                    let valid = p.matches(at.as_ref());
+                    let input = match (t.phase, at) {
+                        (TouchPhase::Moved, Some(at)) if valid => Input::TouchMove {
+                            x: at.start[0],
+                            y: at.start[1],
+                        },
+                        (TouchPhase::Ended, Some(at)) if valid => Input::TouchEnd {
+                            x: at.start[0],
+                            y: at.start[1],
+                            ms,
+                        },
+                        _ => {
+                            p.cancelled = true;
+                            Input::TouchCancel
+                        }
+                    };
+                    if t.phase != TouchPhase::Moved {
+                        self.html.touch = None;
+                    }
+                    self.html_send(Command::Engine(input));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+impl Press {
+    fn matches(&self, at: Option<&Self>) -> bool {
+        !self.cancelled
+            && at.is_some_and(|q| {
+                q.tab == self.tab
+                    && q.generation == self.generation
+                    && q.node == self.node
+                    && (q.start[0] - self.start[0]).hypot(q.start[1] - self.start[1]) <= 8.
+            })
+    }
+}

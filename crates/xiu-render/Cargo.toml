@@ -1,0 +1,30 @@
+[package]
+name = "xiu-render"
+description = "Liminal Xiu's drawing surface and its text: wgpu on Vulkan or OpenGL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+page = ["xiu-draw/display-list", "dep:lhtml-display-list"]
+
+[dependencies]
+xiu-perf.workspace = true
+lhtml-display-list = { workspace = true, optional = true }
+xiu-core.workspace = true
+# what is drawn behind the text: the scheme chosen, run by its host
+xiu-scheme.workspace = true
+log.workspace = true
+# Vulkan, with OpenGL as the fallback; the glyphs from the system's fonts (cosmic-text and swash)
+wgpu = { workspace = true, features = ["vulkan", "gles", "noop"] }
+pollster.workspace = true
+cosmic-text.workspace = true
+xiu-term = { path = "../xiu-term" }
+xiu-glyphs = { path = "../xiu-glyphs" }
+xiu-draw = { path = "../xiu-draw", default-features = false }
+
+[dev-dependencies]
+png.workspace = true
+wgpu = { workspace = true, features = ["noop"] }

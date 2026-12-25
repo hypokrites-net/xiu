@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Source once in the foreground zeta shell of a Xiu PTY. Use that shell's
+# bindkey and KEYMAP; its current mappings can include user-defined widgets.
+_xiu_keyboard_send() {
+    printf '\033]20463;xiu-keyboard;1;%s\033\\' "$1"
+}
+
+_xiu_keyboard_escape_hex() {
+    local value=$1
+    integer i
+    REPLY=''
+    [[ -n $value && $value != *[^0-9a-f]* ]] || return 1
+    (( ${#value} % 2 == 0 )) || return 1
+    for (( i=1; i<=${#value}; i+=2 )); do
+        REPLY+="\\x${value[i,i+1]}"
+    done
+}
+
+_xiu_keyboard_run() {
+    [[ -t 0 && -t 1 ]] || { print -u2 'This command needs a foreground Xiu terminal.'; return 1; }
+    _xiu_keyboard_exchange "$1"
+}
+
+_xiu_keyboard_exchange() {
+    local request=$1 map=${KEYMAP:-main}
+    local tag kind key encoded REPLY line mapping
+    integer timeout=2 scanning=0 active=0
+    if [[ $request == scan || $request == test\;* || $request == set\;* ]]; then
+        active=1
+        # Xiu gives the user 30 seconds to answer its keyboard question.
+        if [[ ${TERM_PROGRAM:-} == liminal-xiu ]]; then timeout=31; fi
+    fi
+    {
+        _xiu_keyboard_send "$request"
+        while true; do
+            if ! IFS=' ' read -r -t "$timeout" tag kind key encoded; then
+                if (( scanning )); then
+                    _xiu_keyboard_send renew
+                    scanning=0
+                    timeout=2
+                    continue
+                fi
+                print -u2 'No keyboard response from Xiu, or the layout test expired.'
+                return 1
+            fi
+            [[ $tag == '#xiu-keyboard-v1' ]] || continue
+            _xiu_keyboard_escape_hex "$encoded" || return 1
+            line=$(printf '%b' "$REPLY")
+            if [[ $key != '-' ]] && _xiu_keyboard_escape_hex "$key"; then
+                mapping=$(bindkey -M "$map" "$REPLY") || mapping=unavailable
+                line=${line/ binding=unavailable/ binding=$map:$mapping}
+            fi
+            [[ $kind == alive ]] || print -r -- "$line"
+            case $kind in
+                ok|done) return 0 ;;
+                error) return 1 ;;
+                scan|alive) active=1; scanning=1; timeout=10 ;;
+                test) active=1; timeout=11 ;;
+                event)
+                    if [[ $request == scan ]]; then
+                        _xiu_keyboard_send keep
+                    fi
+                    ;;
+                *) return 1 ;;
+            esac
+        done
+    } always {
+        if (( active )); then _xiu_keyboard_send off; fi
+    }
+}
+
+keyscan() {
+    (( $# == 0 )) || { print -u2 'Usage: keyscan'; return 2; }
+    _xiu_keyboard_run scan
+}
+
+keymap() {
+    if (( $# == 0 )); then
+        _xiu_keyboard_run get
+    elif (( $# == 1 )) && [[ $1 == list ]]; then
+        _xiu_keyboard_run list
+    elif (( $# == 2 )) && [[ $1 == set || $1 == test ]] && [[ -n $2 && $2 != *[^a-zA-Z0-9-]* ]]; then
+        _xiu_keyboard_run "$1;$2"
+    else
+        print -u2 'Usage: keymap [list | set <name> | test <name>]'
+        return 2
+    fi
+}

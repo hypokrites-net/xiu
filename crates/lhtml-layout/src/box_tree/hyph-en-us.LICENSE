@@ -1,0 +1,14 @@
+US English hyphenation patterns and exceptions (hyph-en-us.hyb)
+
+Source: Chromium hyphenation component 120.0.6050.0, derived from the
+TeX hyphenation patterns distributed by Android. The binary is unmodified.
+Git blob ID: db1469a5488088df1c3eae0ca9669db5269bb399
+
+Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken.
+Copying and distribution of this file, with or without modification,
+are permitted in any medium without royalty provided the copyright
+notice and this notice are preserved.
+
+For the ushyphex.tex exceptions:
+Copyright 2008 TeX Users Group.
+You may freely use, modify and/or distribute this file.

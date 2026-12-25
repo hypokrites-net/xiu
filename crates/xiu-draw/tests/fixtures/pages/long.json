@@ -1,0 +1,247 @@
+{
+  "version": {
+    "major": 0,
+    "minor": 2
+  },
+  "viewport": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "size": {
+    "width": 160.0,
+    "height": 4360.0
+  },
+  "background": {
+    "r": 0,
+    "g": 0,
+    "b": 0,
+    "a": 0
+  },
+  "fonts": [
+    {
+      "family": "Liminal Fixed",
+      "postscript_name": "LiminalFixed",
+      "weight": 400,
+      "style": "Normal",
+      "stretch": 100.0,
+      "face_index": 0,
+      "fingerprint": "777703b8f71c3da1329e44aa395365d4ac94ae6831b6a51dde5e935b28eaec14",
+      "source": {
+        "Builtin": "fixed"
+      },
+      "variations": [],
+      "synthesis": {
+        "bold": false,
+        "oblique_degrees": 0.0
+      }
+    }
+  ],
+  "images": [],
+  "items": [
+    {
+      "PushStackingContext": {
+        "z_index": 0,
+        "opacity": 1.0
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 8.0,
+          "y": 8.0,
+          "width": 144.0,
+          "height": 1448.0
+        },
+        "color": {
+          "r": 41,
+          "g": 118,
+          "b": 75,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 8.0,
+          "y": 1456.0,
+          "width": 144.0,
+          "height": 1448.0
+        },
+        "color": {
+          "r": 36,
+          "g": 116,
+          "b": 176,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 8.0,
+          "y": 2904.0,
+          "width": 144.0,
+          "height": 1448.0
+        },
+        "color": {
+          "r": 152,
+          "g": 57,
+          "b": 33,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 10.0,
+        "color": {
+          "r": 255,
+          "g": 255,
+          "b": 255,
+          "a": 255
+        },
+        "origin": {
+          "x": 12.0,
+          "y": 21.0
+        },
+        "glyphs": [
+          {
+            "id": 83,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 116,
+            "x": 10.0,
+            "y": 0.0
+          },
+          {
+            "id": 97,
+            "x": 20.0,
+            "y": 0.0
+          },
+          {
+            "id": 114,
+            "x": 30.0,
+            "y": 0.0
+          },
+          {
+            "id": 116,
+            "x": 40.0,
+            "y": 0.0
+          }
+        ],
+        "text": "Start",
+        "clusters": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 10.0,
+        "color": {
+          "r": 255,
+          "g": 255,
+          "b": 255,
+          "a": 255
+        },
+        "origin": {
+          "x": 12.0,
+          "y": 1469.0
+        },
+        "glyphs": [
+          {
+            "id": 77,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 105,
+            "x": 10.0,
+            "y": 0.0
+          },
+          {
+            "id": 100,
+            "x": 20.0,
+            "y": 0.0
+          },
+          {
+            "id": 100,
+            "x": 30.0,
+            "y": 0.0
+          },
+          {
+            "id": 108,
+            "x": 40.0,
+            "y": 0.0
+          },
+          {
+            "id": 101,
+            "x": 50.0,
+            "y": 0.0
+          }
+        ],
+        "text": "Middle",
+        "clusters": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 10.0,
+        "color": {
+          "r": 255,
+          "g": 255,
+          "b": 255,
+          "a": 255
+        },
+        "origin": {
+          "x": 12.0,
+          "y": 2917.0
+        },
+        "glyphs": [
+          {
+            "id": 69,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 110,
+            "x": 10.0,
+            "y": 0.0
+          },
+          {
+            "id": 100,
+            "x": 20.0,
+            "y": 0.0
+          }
+        ],
+        "text": "End",
+        "clusters": [
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    "PopStackingContext"
+  ]
+}

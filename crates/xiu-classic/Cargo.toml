@@ -1,0 +1,24 @@
+[package]
+name = "xiu-classic"
+description = "Liminal Xiu's Classic mode: the terminal drawn as ANSI/VT text inside another terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The renderer (frame, caps, render, input) is pure: bytes out, no I/O. Only `host` touches the host terminal.
+[dependencies]
+xiu-term = { path = "../xiu-term" }
+
+# raw mode, the size and SIGWINCH (MIT OR Apache-2.0, MIT taken)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }

@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/xiu-perf",
+    "crates/xiu-core",
+    "crates/xiu-scheme",
+    "crates/xiu-render",
+    "crates/xiu-glyphs",
+    "crates/xiu-draw",
+    "crates/xiu-app",
+    # the pseudo-terminals
+    "crates/xiu-pty",
+    # the emulator: no I/O and no threads
+    "crates/xiu-term",
+    # Classic mode: the emulator's screen drawn as ANSI text inside another terminal
+    "crates/xiu-classic",
+    "crates/xiu-command",
+    "crates/xiu-cli",
+    # the release tool: manifest, notices, staged tree and install steps; nothing in Xiu links it
+    "crates/xiu-package",
+    # the page renderer and the moving backgrounds, copied in by tools/copy_renderer.py
+    "crates/lhtml-*",
+    "crates/xiu-demos",
+]
+
+[workspace.package]
+version = "1.0.0-alpha"
+edition = "2024"
+# the newest floor in the locked graph: cosmic-text 0.19 needs 1.89 (CI's job "The lowest Rust")
+rust-version = "1.89"
+license = "BSD-3-Clause"
+repository = "https://github.com/hypokrites-net/xiu"
+
+[workspace.dependencies]
+xiu-perf = { path = "crates/xiu-perf" }
+xiu-core = { path = "crates/xiu-core" }
+xiu-render = { path = "crates/xiu-render" }
+xiu-scheme = { path = "crates/xiu-scheme" }
+lhtml-display-list = { path = "crates/lhtml-display-list" }
+lhtml-engine = { path = "crates/lhtml-engine" }
+lhtml-text = { path = "crates/lhtml-text" }
+lhtml-resource = { path = "crates/lhtml-resource" }
+lhtml-image = { path = "crates/lhtml-image" }
+url = "2.5.9"
+# The moving backgrounds, `ball` and `mystify`: xiu-app's src/schemes.rs adds them to the registry of xiu-scheme
+xiu-demos = { path = "crates/xiu-demos" }
+log = "0.4"
+# its own timestamp is not used: every line starts with xiu_core::stamp's local time, microseconds and offset
+env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
+pollster = "0.4"
+# Without its default feature `wayland-csd-adwaita`: that would put a font under the OFL into the Linux program, for a
+# title bar that Xiu never shows (it draws its own)
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+# The backends are named in xiu-render's Cargo.toml: Vulkan first and OpenGL (GLES/WGL/EGL) as the fallback; no DX12 or
+# Metal anywhere
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+cosmic-text = "0.19"
+unicode-width = "0.2"
+unicode-segmentation = "1.13"
+png = "0.18"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

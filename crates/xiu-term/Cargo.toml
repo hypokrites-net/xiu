@@ -1,0 +1,37 @@
+[package]
+name = "xiu-term"
+description = "Liminal Xiu's terminal emulator: bytes in, a screen out; no I/O, no threads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Nothing here may need a thread, a file or a clock.
+[dependencies]
+xiu-perf.workspace = true
+# the parser: default features only (std); not its `ansi` feature, our own code decodes CSI, OSC and
+# SGR. MIT taken of its Apache-2.0 OR MIT; it brings arrayvec and memchr
+vte = { version = "0.15", default-features = false, features = ["std"] }
+memchr = "2.8"
+# UAX #29 for DEC mode 2027; shared with xiu-core, MIT taken.
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+# malloc_trim, for a closed tab's memory: xiu-core and wgpu use libc too
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2.191"
+
+# tests only, never shipped: a second emulator to compare against. vt100 is MIT; it brings itoa (MIT
+# OR Apache-2.0, MIT taken) and shares our vte and unicode-width
+[dev-dependencies]
+vt100 = { version = "0.18", default-features = false, features = ["std"] }
+
+# the emulator's measures, in-process on generated buffers (`cargo bench -p xiu-term`); starts nothing
+[[bench]]
+name = "term"
+harness = false
+
+[[bench]]
+name = "perf"
+harness = false

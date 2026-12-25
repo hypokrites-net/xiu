@@ -1,0 +1,131 @@
+{
+  "version": {
+    "major": 0,
+    "minor": 2
+  },
+  "viewport": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "size": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "background": {
+    "r": 0,
+    "g": 0,
+    "b": 0,
+    "a": 0
+  },
+  "fonts": [],
+  "images": [],
+  "items": [
+    {
+      "PushStackingContext": {
+        "z_index": 0,
+        "opacity": 1.0
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 8.0,
+          "y": 8.0,
+          "width": 72.0,
+          "height": 44.0
+        },
+        "color": {
+          "r": 239,
+          "g": 235,
+          "b": 218,
+          "a": 255
+        },
+        "radii": {
+          "top_left": {
+            "width": 14.0,
+            "height": 14.0
+          },
+          "top_right": {
+            "width": 8.0,
+            "height": 8.0
+          },
+          "bottom_right": {
+            "width": 14.0,
+            "height": 14.0
+          },
+          "bottom_left": {
+            "width": 8.0,
+            "height": 8.0
+          }
+        }
+      }
+    },
+    {
+      "Border": {
+        "rect": {
+          "x": 8.0,
+          "y": 8.0,
+          "width": 72.0,
+          "height": 44.0
+        },
+        "widths": {
+          "top": 4.0,
+          "right": 4.0,
+          "bottom": 4.0,
+          "left": 4.0
+        },
+        "styles": {
+          "top": "Solid",
+          "right": "Solid",
+          "bottom": "Solid",
+          "left": "Solid"
+        },
+        "colors": {
+          "top": {
+            "r": 36,
+            "g": 116,
+            "b": 176,
+            "a": 255
+          },
+          "right": {
+            "r": 36,
+            "g": 116,
+            "b": 176,
+            "a": 255
+          },
+          "bottom": {
+            "r": 36,
+            "g": 116,
+            "b": 176,
+            "a": 255
+          },
+          "left": {
+            "r": 36,
+            "g": 116,
+            "b": 176,
+            "a": 255
+          }
+        },
+        "radii": {
+          "top_left": {
+            "width": 14.0,
+            "height": 14.0
+          },
+          "top_right": {
+            "width": 8.0,
+            "height": 8.0
+          },
+          "bottom_right": {
+            "width": 14.0,
+            "height": 14.0
+          },
+          "bottom_left": {
+            "width": 8.0,
+            "height": 8.0
+          }
+        }
+      }
+    },
+    "PopStackingContext"
+  ]
+}

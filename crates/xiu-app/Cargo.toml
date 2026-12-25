@@ -1,0 +1,93 @@
+[package]
+name = "xiu-app"
+description = "Liminal Xiu, the executable: its local window and its text shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "liminal-xiu"
+path = "src/main.rs"
+
+[features]
+default = ["page"]
+# local HTML pages: `--page`, the address bar and a file dropped on the window. Without it the lhtml crates are not
+# built, and Xiu is the terminal alone
+page = ["dep:lhtml-engine", "dep:lhtml-image", "dep:lhtml-resource", "dep:lhtml-text", "dep:read-fonts", "dep:swash", "xiu-render/page"]
+
+[dependencies]
+xiu-perf.workspace = true
+xiu-core.workspace = true
+xiu-term = { path = "../xiu-term" }
+# the schemes this Xiu draws behind its text (src/schemes.rs): xiu-demos's, in xiu-scheme's registry
+xiu-scheme.workspace = true
+xiu-demos.workspace = true
+log.workspace = true
+winit.workspace = true
+xiu-command = { path = "../xiu-command" }
+xiu-pty = { path = "../xiu-pty" }
+xiu-render.workspace = true
+# Classic mode: the screen as ANSI text in the terminal Xiu was started from, and the adapter probe of its automatic
+# fallback
+xiu-classic = { path = "../xiu-classic" }
+xiu-draw = { path = "../xiu-draw", default-features = false }
+lhtml-engine = { workspace = true, optional = true }
+lhtml-text = { workspace = true, optional = true }
+lhtml-resource = { workspace = true, optional = true }
+lhtml-image = { workspace = true, optional = true }
+url.workspace = true
+# Normalize cache coordinates with the page rasterizer's fvar/avar implementation.
+swash = { version = "0.2.10", optional = true }
+# Swash's colour outline and bitmap strikes use different alpha representations.
+read-fonts = { version = "0.37", optional = true }
+env_logger.workspace = true
+png.workspace = true
+# pasting text (Ctrl+V, Shift+Insert): the clipboard's text only, no images
+arboard = { version = "3", default-features = false }
+
+[build-dependencies]
+# the icon that build.rs puts into the program
+png.workspace = true
+
+[dev-dependencies]
+# Discover installed variable fonts without shipping a font fixture.
+fontdb = "0.23"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+x11rb = "0.13"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

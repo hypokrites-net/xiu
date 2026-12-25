@@ -1,0 +1,581 @@
+//! The native terminal's own keys. The emulator resolves every program edge; shortcut
+//! classification must never advance its key composer.
+
+use crate::keyboard::Stroke;
+use crate::tab::scroll::Motion;
+use winit::keyboard::ModifiersState;
+use xiu_core::grid::FontKey;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Unix,
+}
+
+impl Platform {
+    pub fn native() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Unix
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct KeyContext {
+    pub platform: Platform,
+    pub shown: bool,
+    pub tab_exists: bool,
+    pub tab_front: bool,
+    pub page: bool,
+    pub exclusive: bool,
+    pub alternate: bool,
+    pub confirm_close: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabKey {
+    Root,
+    Page,
+    Program,
+    ResetScene,
+    Font(FontKey),
+    Toggle,
+    Switch,
+    Select(usize),
+    NewTab,
+    Address,
+    Paste,
+    Copy,
+    /// Enter or drive keyboard mark mode.
+    Mark,
+    /// The menu that a right click opens.
+    Menu,
+    Find,
+    Close,
+    Widget,
+    InterruptPaste,
+    Scroll(Motion),
+    Consumed,
+}
+
+enum Position {
+    Letter(&'static str, &'static str),
+    Logical(&'static str),
+    Physical(&'static str),
+}
+
+impl Position {
+    fn matches(&self, key: &Stroke) -> bool {
+        match self {
+            Self::Letter(letter, code) => super::shortcut_letter(
+                (key.logical.chars().count() == 1).then_some(key.logical.as_str()),
+                key.code == *code,
+                letter,
+            ),
+            Self::Logical(logical) => key.logical == *logical,
+            Self::Physical(code) => key.code == *code,
+        }
+    }
+}
+
+impl Stroke {
+    /// Use the same Latin-layout and physical-key fallback inside the find bar.
+    pub(crate) fn shortcut_letter(&self, letter: &'static str, code: &'static str) -> bool {
+        Position::Letter(letter, code).matches(self)
+    }
+}
+
+enum Scope {
+    Always,
+    OnWindows,
+    SelectionOnWindows,
+    PrimaryScreen,
+}
+
+use Position::{Letter, Logical, Physical};
+use Scope::{Always, OnWindows, PrimaryScreen, SelectionOnWindows};
+use TabKey::{Close, Consumed, Copy as CopySelection, Paste, Switch, Toggle};
+
+const CTRL: ModifiersState = ModifiersState::CONTROL;
+const SHIFT: ModifiersState = ModifiersState::SHIFT;
+const BOTH: ModifiersState = CTRL.union(SHIFT);
+
+const OWN_KEYS: &[(ModifiersState, Position, TabKey, Scope)] = &[
+    (
+        BOTH,
+        Physical(xiu_core::overlay::SHORTCUT_CODE),
+        Toggle,
+        Always,
+    ),
+    (CTRL, Logical("Tab"), Switch, Always),
+    (BOTH, Logical("Tab"), Switch, Always),
+    (CTRL, Physical("Digit1"), TabKey::Select(1), Always),
+    (CTRL, Physical("Digit2"), TabKey::Select(2), Always),
+    (CTRL, Physical("Digit3"), TabKey::Select(3), Always),
+    (CTRL, Physical("Digit4"), TabKey::Select(4), Always),
+    (CTRL, Physical("Digit5"), TabKey::Select(5), Always),
+    (CTRL, Physical("Digit6"), TabKey::Select(6), Always),
+    (CTRL, Physical("Digit7"), TabKey::Select(7), Always),
+    (CTRL, Physical("Digit8"), TabKey::Select(8), Always),
+    (CTRL, Physical("Digit9"), TabKey::Select(9), Always),
+    (BOTH, Physical("Digit0"), TabKey::ResetScene, Always),
+    (BOTH, Letter("w", "KeyW"), Close, Always),
+    (BOTH, Letter("v", "KeyV"), Paste, Always),
+    (SHIFT, Logical("Insert"), Paste, Always),
+    (CTRL, Letter("v", "KeyV"), Paste, OnWindows),
+    (BOTH, Letter("c", "KeyC"), CopySelection, Always),
+    (CTRL, Logical("Insert"), CopySelection, Always),
+    (CTRL, Letter("c", "KeyC"), CopySelection, SelectionOnWindows),
+    (BOTH, Letter("m", "KeyM"), TabKey::Mark, Always),
+    // A full-screen program has a menu of its own under these.
+    (SHIFT, Logical("F10"), TabKey::Menu, PrimaryScreen),
+    (
+        ModifiersState::empty(),
+        Logical("ContextMenu"),
+        TabKey::Menu,
+        PrimaryScreen,
+    ),
+    (
+        SHIFT,
+        Logical("PageUp"),
+        TabKey::Scroll(Motion::PageUp),
+        PrimaryScreen,
+    ),
+    (
+        SHIFT,
+        Logical("PageDown"),
+        TabKey::Scroll(Motion::PageDown),
+        PrimaryScreen,
+    ),
+    (
+        BOTH,
+        Logical("ArrowUp"),
+        TabKey::Scroll(Motion::Lines(1)),
+        PrimaryScreen,
+    ),
+    (
+        BOTH,
+        Logical("ArrowDown"),
+        TabKey::Scroll(Motion::Lines(-1)),
+        PrimaryScreen,
+    ),
+    (
+        BOTH,
+        Logical("Home"),
+        TabKey::Scroll(Motion::Top),
+        PrimaryScreen,
+    ),
+    (
+        BOTH,
+        Logical("End"),
+        TabKey::Scroll(Motion::Bottom),
+        PrimaryScreen,
+    ),
+    (BOTH, Letter("f", "KeyF"), TabKey::Find, Always),
+    (BOTH, Letter("t", "KeyT"), TabKey::NewTab, Always),
+    (CTRL, Logical("="), TabKey::Font(FontKey::Larger), Always),
+    (CTRL, Logical("-"), TabKey::Font(FontKey::Smaller), Always),
+    (CTRL, Logical("0"), TabKey::Font(FontKey::Reset), Always),
+];
+
+/// Only Windows Ctrl+C needs to query the live selection. Other shortcuts
+/// need neither a terminal lock nor the contents of the selection.
+pub fn route_tab_key(key: &Stroke, ctx: KeyContext, has_selection: impl Fn() -> bool) -> TabKey {
+    if ctx.shown && ctx.page {
+        return TabKey::Page;
+    }
+    if ctx.shown && ctx.tab_front && ctx.exclusive {
+        return TabKey::Program;
+    }
+    let own = OWN_KEYS.iter().find_map(|(mods, position, action, scope)| {
+        if key.mods != *mods || key.logical == "Process" || !position.matches(key) {
+            return None;
+        }
+        let matches = match scope {
+            Always => true,
+            OnWindows => ctx.platform == Platform::Windows,
+            SelectionOnWindows => ctx.platform == Platform::Windows && has_selection(),
+            PrimaryScreen => !ctx.alternate,
+        };
+        matches.then_some(*action)
+    });
+    let once = |action| {
+        if key.pressed && !key.repeat {
+            action
+        } else {
+            Consumed
+        }
+    };
+    if own == Some(Toggle) && (!ctx.shown || ctx.tab_exists || !ctx.exclusive) {
+        return once(Toggle);
+    }
+    if !ctx.shown {
+        return Consumed;
+    }
+    if !ctx.exclusive
+        && let Some(action @ (TabKey::Select(_) | TabKey::NewTab)) = own
+    {
+        return once(action);
+    }
+    if ctx.tab_exists && own == Some(Switch) {
+        return once(Switch);
+    }
+    if ctx.confirm_close && !ctx.exclusive && own == Some(Close) {
+        return once(Close);
+    }
+    if !ctx.exclusive && own == Some(TabKey::ResetScene) {
+        return once(TabKey::ResetScene);
+    }
+    if !ctx.tab_front {
+        return TabKey::Root;
+    }
+    own.map_or(TabKey::Program, once)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xiu_term::{Config, Term};
+
+    fn key(code: &str, logical: &str, mods: ModifiersState) -> Stroke {
+        Stroke {
+            unshifted: None,
+            code: code.into(),
+            logical: logical.into(),
+            text: (logical.chars().count() == 1).then(|| logical.into()),
+            scan: None,
+            pressed: true,
+            repeat: false,
+            mods,
+            altgr: false,
+            caps: false,
+            numlock: None,
+        }
+    }
+
+    fn tab(platform: Platform) -> KeyContext {
+        KeyContext {
+            platform,
+            shown: true,
+            tab_exists: true,
+            tab_front: true,
+            page: false,
+            exclusive: false,
+            alternate: false,
+            confirm_close: false,
+        }
+    }
+
+    #[test]
+    fn owned_shortcuts_have_named_commands() {
+        use xiu_core::shell::commands;
+        let names = commands();
+        let mut missing = Vec::new();
+        for (_, _, key, _) in OWN_KEYS {
+            let name = match key {
+                TabKey::ResetScene => "scene",
+                TabKey::Font(_) => "zoom",
+                Toggle => "overlay",
+                Switch | TabKey::Select(_) | Close => "tab",
+                TabKey::NewTab => "new-tab",
+                Paste => "paste",
+                CopySelection => "copy",
+                TabKey::Mark => "mark",
+                // Each of its rows has a command of its own.
+                TabKey::Menu => continue,
+                TabKey::Find => "find",
+                TabKey::Scroll(_) => "scroll",
+                _ => "",
+            };
+            if !names.iter().any(|(path, _)| *path == name) {
+                missing.push(key);
+            }
+        }
+        assert!(missing.is_empty(), "missing shortcut commands: {missing:?}");
+    }
+
+    #[test]
+    fn ctrl_shift_and_the_key_left_of_1_is_the_overlay_s_shortcut_on_any_layout() {
+        let ctx = tab(Platform::native());
+        let route = |code, logical, mods| route_tab_key(&key(code, logical, mods), ctx, || false);
+        // German: the key left of 1 is a dead key (^)
+        for logical in ["~", "dead ^"] {
+            assert_eq!(route("Backquote", logical, BOTH), Toggle);
+        }
+        let more = [ModifiersState::ALT, ModifiersState::SUPER].map(|held| BOTH | held);
+        for mods in [CTRL, SHIFT].into_iter().chain(more) {
+            assert_ne!(route("Backquote", "~", mods), Toggle, "{mods:?}");
+        }
+        assert_ne!(route("KeyO", "O", BOTH), Toggle);
+        // a key the input method has (on a JIS keyboard that key is 半角/全角) is not it
+        assert_ne!(route("Backquote", "Process", BOTH), Toggle);
+    }
+
+    #[test]
+    fn scene_reset_cannot_repeat_or_steal_ctrl_zero_process_or_exclusive_keys() {
+        let tab = tab(Platform::Windows);
+        for ctx in [
+            tab,
+            KeyContext {
+                tab_front: false,
+                ..tab
+            },
+        ] {
+            let route = |k: &Stroke, context| route_tab_key(k, context, || false);
+            let mut reset = key("Digit0", ")", BOTH);
+            let fallback = if ctx.tab_front {
+                TabKey::Program
+            } else {
+                TabKey::Root
+            };
+            assert_eq!(route(&reset, ctx), TabKey::ResetScene);
+            assert_eq!(
+                route(
+                    &reset,
+                    KeyContext {
+                        exclusive: true,
+                        ..ctx
+                    }
+                ),
+                fallback
+            );
+            assert_eq!(
+                route(&reset, KeyContext { page: true, ..ctx }),
+                TabKey::Page
+            );
+            assert_eq!(route(&key("Digit0", "Process", BOTH), ctx), fallback);
+            assert_ne!(route(&key("Digit0", "0", CTRL), ctx), TabKey::ResetScene);
+            reset.repeat = true;
+            assert_eq!(route(&reset, ctx), Consumed);
+            reset.repeat = false;
+            reset.pressed = false;
+            assert_eq!(route(&reset, ctx), Consumed);
+        }
+    }
+
+    #[test]
+    fn paste_copy_and_reserved_keys_follow_the_layout_and_platform() {
+        for platform in [Platform::Unix, Platform::Windows] {
+            let ctx = tab(platform);
+            let route =
+                |code, logical, mods| route_tab_key(&key(code, logical, mods), ctx, || false);
+            for (code, logical, mods, action) in [
+                ("KeyV", "V", BOTH, Paste),
+                ("KeyV", "м", BOTH, Paste),
+                ("Period", "v", BOTH, Paste),
+                ("KeyV", "k", BOTH, TabKey::Program),
+                ("Insert", "Insert", SHIFT, Paste),
+                ("KeyC", "C", BOTH, CopySelection),
+                ("Insert", "Insert", CTRL, CopySelection),
+                ("KeyC", "c", CTRL, TabKey::Program),
+                ("KeyW", "W", BOTH, Close),
+                ("KeyT", "T", BOTH, TabKey::NewTab),
+                ("KeyF", "F", BOTH, TabKey::Find),
+                ("KeyF", "а", BOTH, TabKey::Find),
+                ("Period", "f", BOTH, TabKey::Find),
+                ("KeyF", "k", BOTH, TabKey::Program),
+                ("Equal", "=", CTRL, TabKey::Font(FontKey::Larger)),
+                ("Minus", "-", CTRL, TabKey::Font(FontKey::Smaller)),
+                ("Digit0", "0", CTRL, TabKey::Font(FontKey::Reset)),
+                ("Minus", "_", BOTH, TabKey::Program),
+            ] {
+                assert_eq!(route(code, logical, mods), action);
+            }
+            let (paste, copy) = if platform == Platform::Windows {
+                (Paste, CopySelection)
+            } else {
+                (TabKey::Program, TabKey::Program)
+            };
+            assert_eq!(route("KeyV", "v", CTRL), paste);
+            assert_eq!(route_tab_key(&key("KeyC", "с", CTRL), ctx, || true), copy);
+            for (name, mods, motion) in [
+                ("PageUp", SHIFT, Motion::PageUp),
+                ("PageDown", SHIFT, Motion::PageDown),
+                ("ArrowUp", BOTH, Motion::Lines(1)),
+                ("ArrowDown", BOTH, Motion::Lines(-1)),
+                ("Home", BOTH, Motion::Top),
+                ("End", BOTH, Motion::Bottom),
+            ]
+            .map(|(name, mods, motion)| (name, mods, TabKey::Scroll(motion)))
+            .into_iter()
+            .chain([
+                ("F10", SHIFT, TabKey::Menu),
+                ("ContextMenu", ModifiersState::empty(), TabKey::Menu),
+            ]) {
+                let k = key(name, name, mods);
+                assert_eq!(route_tab_key(&k, ctx, || false), motion);
+                assert_eq!(
+                    route_tab_key(
+                        &k,
+                        KeyContext {
+                            alternate: true,
+                            ..ctx
+                        },
+                        || false
+                    ),
+                    TabKey::Program
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn font_keys_only_fire_once_for_the_visible_nonexclusive_child() {
+        let ctx = tab(Platform::Windows);
+        for (code, logical) in [("Equal", "="), ("Minus", "-"), ("Digit0", "0")] {
+            let mut k = key(code, logical, CTRL);
+            let route = |k: &Stroke, ctx| route_tab_key(k, ctx, || false);
+            assert_eq!(
+                route(
+                    &k,
+                    KeyContext {
+                        tab_front: false,
+                        ..ctx
+                    }
+                ),
+                TabKey::Root
+            );
+            assert_eq!(route(&k, KeyContext { page: true, ..ctx }), TabKey::Page);
+            assert_eq!(
+                route(
+                    &k,
+                    KeyContext {
+                        exclusive: true,
+                        ..ctx
+                    }
+                ),
+                TabKey::Program
+            );
+            assert_eq!(
+                route(
+                    &k,
+                    KeyContext {
+                        shown: false,
+                        ..ctx
+                    }
+                ),
+                Consumed
+            );
+            assert_eq!(route(&key(code, "Process", CTRL), ctx), TabKey::Program);
+            k.repeat = true;
+            assert_eq!(route(&k, ctx), Consumed);
+            k.repeat = false;
+            k.pressed = false;
+            assert_eq!(route(&k, ctx), Consumed);
+        }
+    }
+
+    #[test]
+    fn visibility_capture_and_front_choose_the_recipient_before_the_editor() {
+        let tab = tab(Platform::Windows);
+        let root = KeyContext {
+            tab_front: false,
+            ..tab
+        };
+        let hidden = KeyContext {
+            shown: false,
+            ..tab
+        };
+        let route = |ctx, key: &Stroke| route_tab_key(key, ctx, || false);
+        let mut toggle = key("Backquote", "dead ^", BOTH);
+        let plain = key("KeyQ", "q", ModifiersState::empty());
+        for ctx in [tab, root, hidden] {
+            assert_eq!(route(ctx, &toggle), Toggle);
+        }
+        toggle.repeat = true;
+        assert_eq!(route(tab, &toggle), Consumed);
+        toggle.repeat = false;
+        toggle.logical = "Process".into();
+        assert_eq!(route(hidden, &toggle), Consumed);
+        assert_eq!(route(hidden, &plain), Consumed);
+        assert_eq!(route(root, &plain), TabKey::Root);
+        assert_eq!(
+            route(KeyContext { page: true, ..tab }, &plain),
+            TabKey::Page
+        );
+        for mods in [CTRL, BOTH] {
+            let mut switch = key("Tab", "Tab", mods);
+            assert_eq!(route(root, &switch), Switch);
+            assert_eq!(route(tab, &switch), Switch);
+            assert_eq!(route(hidden, &switch), Consumed);
+            assert_eq!(
+                route(
+                    KeyContext {
+                        exclusive: true,
+                        ..tab
+                    },
+                    &switch
+                ),
+                TabKey::Program
+            );
+            assert_eq!(
+                route(KeyContext { page: true, ..root }, &switch),
+                TabKey::Page
+            );
+            assert_eq!(
+                route(
+                    KeyContext {
+                        tab_exists: false,
+                        ..root
+                    },
+                    &switch
+                ),
+                TabKey::Root
+            );
+            switch.pressed = false;
+            assert_eq!(route(root, &switch), Consumed);
+        }
+        let close = key("KeyW", "w", BOTH);
+        assert_eq!(route(root, &close), TabKey::Root);
+        assert_eq!(
+            route(
+                KeyContext {
+                    confirm_close: true,
+                    ..root
+                },
+                &close
+            ),
+            Close
+        );
+    }
+
+    #[test]
+    fn program_edges_use_the_emulators_single_encoder() {
+        let ctx = tab(Platform::Unix);
+        let mods = ModifiersState::empty();
+        let mut term = Term::new(Config::default());
+        term.keyboard_owner(true);
+        term.advance(b"\x1b=");
+        let mut program = |key: Stroke| {
+            assert_eq!(route_tab_key(&key, ctx, || false), TabKey::Program);
+            term.pty_key(1, &key.raw())
+        };
+        assert_eq!(program(key("KeyV", "v", CTRL)), [0x16]);
+        assert_eq!(program(key("KeyC", "c", CTRL)), [0x03]);
+        assert_eq!(program(key("KeyZ", "я", CTRL)), [0x1a]);
+        assert_eq!(program(key("F10", "F10", mods)), b"\x1b[21~");
+        let mut alt = key("AltLeft", "Alt", ModifiersState::ALT);
+        assert!(program(alt).is_empty());
+        alt = key("AltLeft", "Alt", mods);
+        alt.pressed = false;
+        assert!(program(alt).is_empty());
+        assert_eq!(program(key("KeyA", "a", mods)), b"a");
+        let mut altgr = key("KeyQ", "@", CTRL | ModifiersState::ALT);
+        altgr.altgr = true;
+        assert_eq!(program(altgr), b"@");
+        let mut digit = key("Numpad1", "1", mods);
+        digit.numlock = Some(true);
+        assert_eq!(program(digit), b"1");
+        let mut end = key("Numpad1", "End", mods);
+        end.numlock = Some(false);
+        assert_eq!(program(end), b"\x1b[F");
+        let mut repeat = key("KeyA", "a", mods);
+        repeat.repeat = true;
+        assert_eq!(program(repeat), b"a");
+        let mut up = key("KeyA", "a", mods);
+        up.pressed = false;
+        assert!(program(up).is_empty());
+    }
+}

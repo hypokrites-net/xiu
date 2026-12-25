@@ -1,0 +1,72 @@
+# vttest menu 6: terminal reports (DA, DSR, CPR, DECXCPR, DECRQSS, DECRQM, DECREQTPARM).
+
+== da1
+in: \e[c
+reply: \e[?62;22c
+
+== da1 with zero
+in: \e[0c
+reply: \e[?62;22c
+
+== da1 with another parameter is not answered
+in: \e[1c
+
+== da2
+in: \e[>c
+reply: \e[>1;277;0c
+
+== dsr status
+in: \e[5n
+reply: \e[0n
+
+== cpr
+in: \e[3;4H\e[6n
+reply: \e[3;4R
+
+== decxcpr
+in: \e[3;4H\e[?6n
+reply: \e[?3;4;1R
+
+== cpr at the pending wrap
+in: abcdefghij\e[6n
+reply: \e[1;10R
+
+== decrqss sgr
+in: \e[1;4m\eP$qm\e\\
+reply: \eP1$r0;1;4m\e\\
+
+== decrqss decstbm default
+in: \eP$qr\e\\
+reply: \eP1$r1;5r\e\\
+
+== decrqss decscusr
+in: \e[3 q\eP$q q\e\\
+reply: \eP1$r3 q\e\\
+
+== decrqss unknown
+in: \eP$qz\e\\
+reply: \eP0$r\e\\
+
+== decrqm irm set and reset
+in: \e[4h\e[4$p\e[4l\e[4$p
+reply: \e[4;1$y\e[4;2$y
+
+== decrqm decawm
+in: \e[?7$p
+reply: \e[?7;1$y
+
+== decrqm decom
+in: \e[?6h\e[?6$p
+reply: \e[?6;1$y
+
+== decrqm unknown
+in: \e[?9999$p
+reply: \e[?9999;0$y
+
+== enq has no answerback
+in: \x05
+
+== decreqtparm
+diverge: DECREQTPARM is a VT100-only report Xiu does not answer
+in: \e[x
+reply: \e[2;1;1;128;128;1;0x

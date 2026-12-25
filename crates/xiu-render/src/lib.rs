@@ -1,0 +1,724 @@
+//! Xiu's drawing surface and the shell drawn on it: wgpu on Vulkan, with wgpu's OpenGL as the
+//! fallback. No other wgpu backend is compiled in (xiu-render's Cargo.toml turns wgpu's default
+//! features off and names the backends), and each attempt's instance is limited to the one backend
+//! it tries.
+//!
+//! Every frame clears the surface black and draws the shell's view on it ([`paint`]); a resize
+//! reconfigures the surface before the next frame, so nothing is stretched. The same painter
+//! draws a snapshot off-screen, without a window ([`snapshot`]).
+//!
+//! Behind the text, in the frame's first pass, the background scheme chosen is drawn: the app hands
+//! the renderer its schemes ([`Renderer::set_schemes`], an `xiu_scheme::Registry`), the shell
+//! chooses among them (`scheme set`: [`Renderer::set_scheme`]), and xiu-scheme's host runs the one
+//! chosen ([`paint`]).
+
+mod builtin;
+pub mod cells;
+pub use cells::CellLook;
+mod contrast;
+pub mod fonts;
+pub mod glyphs;
+pub mod viewport;
+pub use viewport::TermExtras;
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use xiu_draw::device_descriptor;
+pub use xiu_draw::wgpu_backends;
+use xiu_glyphs::GlyphCache;
+mod persistence;
+
+use xiu_core::RenderBackend;
+use xiu_core::controls::Chrome;
+use xiu_core::frame::{Acquired, FrameOutcome, FrameSurface, present};
+use xiu_core::grid::{CellSize, Margins, fit_surface};
+use xiu_core::scene::{Camera, Grid, Pose};
+use xiu_core::shell::View;
+
+pub mod backdrop;
+mod console;
+pub mod headless;
+#[cfg(feature = "page")]
+pub mod page;
+pub mod paint;
+pub use paint::Prepared;
+pub use paint::chrome::{
+    Caret, TabBars, TabHits, TabLabel, Widgets, find_band, menu_layout, status_band,
+};
+pub mod scene;
+pub mod snapshot;
+pub mod toggle;
+mod view_term;
+
+use paint::Painter;
+
+/// Why no renderer could start: each one tried, and what failed.
+#[derive(Debug)]
+pub struct StartError {
+    pub failures: Vec<(RenderBackend, String)>,
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let parts: Vec<String> = self
+            .failures
+            .iter()
+            .map(|(b, why)| format!("{b}: {why}"))
+            .collect();
+        write!(f, "no renderer started ({})", parts.join("; "))
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// A running renderer: the surface on the window, the device and the
+/// painter that draws the shell on it.
+pub struct Renderer {
+    surface: wgpu::Surface<'static>,
+    device: xiu_glyphs::SharedDevice,
+    lost: Arc<AtomicBool>,
+    glyph_cache: GlyphCache,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    backend: RenderBackend,
+    adapter: wgpu::AdapterInfo,
+    painter: Painter,
+    presented: Presented,
+    #[cfg(feature = "page")]
+    page: Option<page::Page>,
+}
+
+/// Publish the panel and both bars together, only after queue.present.
+#[derive(Default)]
+struct Presented {
+    panel: Option<(Camera, Grid)>,
+    tabs: TabHits,
+    caret: Option<xiu_core::menu::Rect>,
+}
+
+impl Presented {
+    fn update(&mut self, painter: &mut Painter) {
+        self.panel = painter.submitted;
+        self.caret = painter.caret;
+        // Return the old button allocation to the next layout pass.
+        std::mem::swap(&mut self.tabs, &mut painter.tab_hits);
+    }
+}
+
+/// What one renderer attempt gave before its painter is made.
+struct Started {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    backend: RenderBackend,
+    adapter: wgpu::AdapterInfo,
+    anisotropy: u16,
+}
+
+/// Set once `device` is lost.
+fn watch_loss(device: &wgpu::Device) -> Arc<AtomicBool> {
+    let lost = Arc::new(AtomicBool::new(false));
+    let told = lost.clone();
+    device.set_device_lost_callback(move |reason, _| {
+        log::debug!("the graphics device is gone: {reason:?}");
+        told.store(true, Ordering::Release);
+    });
+    lost
+}
+
+/// Configures `surface` for `adapter` and `device` at `size` (within the device's largest
+/// texture), in a format that is not sRGB when the surface offers one, else its first.
+fn configure(
+    surface: &wgpu::Surface<'static>,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    size: (u32, u32),
+) -> Result<wgpu::SurfaceConfiguration, String> {
+    let (w, h) = fit_surface(size, device.limits().max_texture_dimension_2d);
+    let mut config = surface
+        .get_default_config(adapter, w, h)
+        .ok_or_else(|| "the adapter cannot present to this window".to_string())?;
+    let formats = surface.get_capabilities(adapter).formats;
+    config.format = pick_format(&formats, config.format);
+    // Fifo is always there; it paces frames to the display and does not tear
+    config.present_mode = wgpu::PresentMode::AutoVsync;
+    surface.configure(device, &config);
+    Ok(config)
+}
+
+/// The surface's format: the first the surface offers that is not sRGB, so the text is blended
+/// as other terminals blend it (in sRGB, not linear light, which thickens light text
+/// on black); else the default.
+pub fn pick_format(
+    offered: &[wgpu::TextureFormat],
+    default: wgpu::TextureFormat,
+) -> wgpu::TextureFormat {
+    offered
+        .iter()
+        .copied()
+        .find(|f| {
+            matches!(
+                f,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            )
+        })
+        .unwrap_or(default)
+}
+
+impl Renderer {
+    /// Use the high contrast palette for window widgets.
+    pub fn set_high_contrast(&mut self, enabled: bool) {
+        self.painter.high_contrast = enabled;
+    }
+    /// Tries each backend in `order` on the window `target` until one gives a surface, an
+    /// adapter that can present to it, and a device; the shell is drawn with `glyphs` at `scale`.
+    /// `display` gives the platform's display handle for each attempt (winit's
+    /// `OwnedDisplayHandle`); `size` is the surface's size in physical pixels.
+    pub fn start<T, D>(
+        target: T,
+        display: impl Fn() -> D,
+        size: (u32, u32),
+        order: &[RenderBackend],
+        glyphs: Box<dyn glyphs::GlyphSource>,
+        scale: f64,
+    ) -> Result<Renderer, StartError>
+    where
+        T: Into<wgpu::SurfaceTarget<'static>> + Clone,
+        D: wgpu::rwh::HasDisplayHandle + fmt::Debug + Send + Sync + 'static,
+    {
+        let preload = persistence::Preload::start(glyphs::strike(glyphs.as_ref(), scale));
+        let mut failures = Vec::new();
+        for &backend in order {
+            match Self::try_backend(target.clone(), display(), size, backend) {
+                Ok(started) => return Ok(Self::finish(started, glyphs, scale, preload)),
+                Err(why) => {
+                    log::warn!("{backend} could not draw: {why}");
+                    failures.push((backend, why));
+                }
+            }
+        }
+        Err(StartError { failures })
+    }
+
+    fn try_backend<T, D>(
+        target: T,
+        display: D,
+        size: (u32, u32),
+        backend: RenderBackend,
+    ) -> Result<Started, String>
+    where
+        T: Into<wgpu::SurfaceTarget<'static>>,
+        D: wgpu::rwh::HasDisplayHandle + fmt::Debug + Send + Sync + 'static,
+    {
+        let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+        desc.backends = wgpu_backends(backend);
+        let instance = wgpu::Instance::new(desc);
+        let surface = instance
+            .create_surface(target)
+            .map_err(|e| format!("no surface: {e}"))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("no adapter: {e}"))?;
+        let info = adapter.get_info();
+        if !wgpu_backends(backend).contains(info.backend.into()) {
+            return Err(format!("the adapter is {:?}, not {backend}", info.backend));
+        }
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&device_descriptor(&adapter)))
+                .map_err(|e| format!("no device: {e}"))?;
+        let config = configure(&surface, &adapter, &device, size)?;
+        Ok(Started {
+            surface,
+            device,
+            queue,
+            config,
+            backend,
+            adapter: info,
+            anisotropy: xiu_draw::anisotropy(&adapter),
+        })
+    }
+
+    fn finish(
+        started: Started,
+        #[allow(unused_mut)] mut glyphs: Box<dyn glyphs::GlyphSource>,
+        scale: f64,
+        preload: persistence::Preload,
+    ) -> Renderer {
+        let Started {
+            surface,
+            device,
+            queue,
+            config,
+            backend,
+            adapter,
+            anisotropy,
+        } = started;
+        log::info!(
+            "drawing with {backend} on {} ({:?}, driver {} {}), {:?} at {}x{}",
+            adapter.name,
+            adapter.device_type,
+            adapter.driver,
+            adapter.driver_info,
+            config.format,
+            config.width,
+            config.height
+        );
+        let lost = watch_loss(&device);
+        let device = xiu_glyphs::SharedDevice::new(device);
+        #[allow(unused_mut)]
+        let mut glyph_cache = GlyphCache::for_renderer(&device, &queue);
+        #[cfg(feature = "page")]
+        #[allow(unused_mut)]
+        let mut page =
+            page::take_at_start().map(|source| page::Page::shared(source, 0., &device, &queue));
+        #[cfg(feature = "page")]
+        let preload = preload.with_page(
+            page.as_mut(),
+            (config.width, config.height),
+            scale,
+            config.format,
+        );
+        preload.finish(&device, &mut glyph_cache, glyphs.as_mut());
+        let mut painter = Painter::new(&device, &queue, &glyph_cache, config.format, glyphs, scale);
+        painter.set_anisotropy(anisotropy);
+        Renderer {
+            presented: Presented::default(),
+            #[cfg(feature = "page")]
+            page,
+            glyph_cache,
+            surface,
+            device,
+            lost,
+            queue,
+            config,
+            backend,
+            adapter,
+            painter,
+        }
+    }
+
+    /// Pass the window's transient pose before preparing either shell or tab.
+    pub fn set_scene(&mut self, pose: Pose, refresh: bool) {
+        self.painter.set_scene(pose, refresh);
+    }
+
+    /// A missed frame leaves pointing tied to the image still on screen.
+    pub fn last_presented(&self) -> Option<(Camera, Grid)> {
+        self.presented.panel
+    }
+
+    /// The caret of the search field or the address prompt in the presented frame, in surface
+    /// pixels, while one is open.
+    pub fn field_caret(&self) -> Option<xiu_core::menu::Rect> {
+        self.presented.caret
+    }
+
+    /// Reserve one row above and one below the native grid, including on root.
+    pub fn set_tab_bars(&mut self, shown: bool) {
+        self.painter.set_tab_bars(shown);
+    }
+
+    /// The two bars of the presented frame.
+    pub fn tab_hits(&self) -> &TabHits {
+        &self.presented.tabs
+    }
+
+    /// The scale the window is drawn at.
+    pub fn scale(&self) -> f64 {
+        self.painter.scale()
+    }
+
+    /// The height of the title strip, above the tabs.
+    pub fn title_height(&self) -> u32 {
+        self.painter.header_margins().top.min(self.size().1)
+    }
+
+    pub fn set_post_pass(&mut self, post: Option<Box<dyn scene::PostPass>>) {
+        self.painter.set_post_pass(post);
+    }
+
+    /// Whether the device is gone (the driver reset, was updated, or ran out of memory). Every
+    /// frame is missed from then on, without an error of its own: only a new renderer draws.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    pub fn backend(&self) -> RenderBackend {
+        self.backend
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter.name
+    }
+
+    /// The surface's size now, in physical pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// The size of one cell of the grid, in physical pixels.
+    pub fn cell(&self) -> CellSize {
+        self.painter.cell()
+    }
+
+    /// The margins around the grid, in physical pixels (the top one below the overlay's circle).
+    pub fn margins(&self) -> Margins {
+        self.painter.margins()
+    }
+
+    /// The grid's columns and rows on the surface as it is now.
+    pub fn grid(&self) -> (usize, usize) {
+        self.painter.grid(self.size())
+    }
+
+    /// The text at the monitor's new scale factor.
+    pub fn set_scale(&mut self, scale: f64) {
+        self.painter.set_scale(scale);
+    }
+
+    /// Rebuild the active grid at the current monitor scale. Hit targets
+    /// continue to refer to the previous frame until the new one presents.
+    pub fn set_console(&mut self, console: &xiu_core::grid::Console) -> bool {
+        self.painter.set_console(console)
+    }
+
+    /// Installs the schemes for a live surface. Their clocks start on the first visible frame.
+    pub fn set_schemes(&mut self, schemes: paint::Schemes) {
+        self.painter.set_schemes(&self.device, &self.queue, schemes);
+        self.painter.live_schemes(None);
+    }
+
+    /// Selects a registered scheme or `none`. GPU work waits for a visible animated frame.
+    pub fn set_scheme(&mut self, name: &str) -> bool {
+        self.painter.set_scheme(name)
+    }
+
+    pub fn scheme_refresh(&mut self, seconds: Option<f64>) {
+        self.painter.live_schemes(seconds);
+    }
+
+    pub fn pause_scheme(&mut self) {
+        self.painter.pause_scheme();
+    }
+
+    pub fn scheme_active(&self) -> bool {
+        self.painter.scheme_active()
+    }
+
+    pub fn take_scheme_notices(&mut self) -> Vec<String> {
+        self.painter.take_scheme_notices()
+    }
+
+    /// Fits the surface to the window's new inner size (a minimised window, 0x0, is skipped),
+    /// within the largest texture the device holds.
+    pub fn resize(&mut self, size: (u32, u32)) {
+        if size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        let size = fit_surface(size, self.device.limits().max_texture_dimension_2d);
+        if size == self.size() {
+            return;
+        }
+        self.config.width = size.0;
+        self.config.height = size.1;
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    /// Draws a frame of `view` and says whether it was presented: a surface out of date or lost
+    /// is reconfigured and asked once more, a timeout asked once more
+    /// (`xiu_core::frame::present`); when no frame was presented the caller asks for a redraw
+    /// now, or once the window can be seen again.
+    /// Behind the text, the animation as it is `animation` seconds in, or none; in the upper-left
+    /// corner the four symbols (the overlay's circle, then the window's controls: the triangle,
+    /// the square, the X), coloured or grey as `chrome` has them (`xiu_core::controls`).
+    pub fn render(&mut self, view: &View, animation: Option<f64>, chrome: Chrome) -> FrameOutcome {
+        self.render_with_widgets(view, animation, chrome, Widgets::default())
+    }
+
+    pub fn menu_layout(&self, menu: &xiu_core::menu::Menu) -> xiu_core::menu::Layout {
+        paint::chrome::menu_layout(menu, self.size(), self.cell(), self.painter.scale())
+    }
+
+    /// Root and the hidden-text view can both own a question.
+    pub fn render_with_widgets(
+        &mut self,
+        view: &View,
+        animation: Option<f64>,
+        chrome: Chrome,
+        widgets: Widgets<'_>,
+    ) -> FrameOutcome {
+        present(&mut WgpuSurface {
+            renderer: self,
+            input: SurfaceInput::View(view),
+            animation,
+            chrome,
+            widgets,
+        })
+    }
+
+    /// Record console texture updates while the caller holds the terminal lock.
+    pub fn prepare_term(
+        &mut self,
+        term: &xiu_term::Term,
+        look: CellLook,
+        extras: &TermExtras,
+    ) -> Prepared {
+        let size = self.size();
+        self.glyph_cache.begin_frame();
+        self.painter.prepare_viewport(
+            &self.device,
+            &self.queue,
+            &mut self.glyph_cache,
+            size,
+            term,
+            look,
+            extras,
+        )
+    }
+
+    /// Acquire and present after unlocking. Surface retries reuse the recorded repaint.
+    pub fn present_prepared(
+        &mut self,
+        prepared: Prepared,
+        animation: Option<f64>,
+        chrome: Chrome,
+        widgets: Widgets<'_>,
+    ) -> FrameOutcome {
+        present(&mut WgpuSurface {
+            renderer: self,
+            input: SurfaceInput::Prepared(&mut Some(prepared)),
+            animation,
+            chrome,
+            widgets,
+        })
+    }
+
+    fn draw(
+        &mut self,
+        frame: wgpu::SurfaceTexture,
+        input: &mut SurfaceInput<'_>,
+        animation: Option<f64>,
+        chrome: Chrome,
+        widgets: Widgets<'_>,
+    ) {
+        let target = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let size = self.size();
+        #[cfg(feature = "page")]
+        {
+            self.painter.defer_symbols = self.page.is_some();
+        }
+        match input {
+            SurfaceInput::View(view) => {
+                self.glyph_cache.begin_frame();
+                self.painter.paint(
+                    &self.device,
+                    &self.queue,
+                    &mut self.glyph_cache,
+                    &target,
+                    size,
+                    *view,
+                    animation,
+                    chrome,
+                );
+            }
+            SurfaceInput::Prepared(slot) => {
+                self.painter.paint_prepared(
+                    &self.device,
+                    &self.queue,
+                    &target,
+                    size,
+                    slot.take().expect("one draw per acquired frame"),
+                    animation,
+                    chrome,
+                );
+            }
+        }
+        #[cfg(feature = "page")]
+        if let Some(page) = &mut self.page {
+            page.draw(
+                &self.device,
+                &self.queue,
+                &mut self.glyph_cache,
+                &target,
+                self.config.format,
+                size,
+                // Pages replace the overlay, including both session bars.
+                xiu_core::grid::margins(self.painter.scale()).top,
+                self.painter.scale() as f32,
+                chrome.overlay,
+            );
+            if page.failed() {
+                self.page = None;
+            }
+            self.painter
+                .symbols_after_page(&self.device, &self.queue, &target);
+        }
+        self.painter.paint_widgets(
+            &self.device,
+            &self.queue,
+            &mut self.glyph_cache,
+            &target,
+            size,
+            widgets,
+        );
+        present_frame(|| {
+            self.queue.present(frame);
+            self.presented.update(&mut self.painter);
+        });
+    }
+}
+
+fn acquire_frame<T>(acquire: impl FnOnce() -> T) -> T {
+    let _wait = xiu_perf::span("gpu.acquire_wait");
+    acquire()
+}
+
+fn present_frame(present: impl FnOnce()) {
+    {
+        let _wait = xiu_perf::span("gpu.present");
+        present();
+    }
+    xiu_perf::input::presented();
+}
+
+enum SurfaceInput<'a> {
+    View(&'a View),
+    Prepared(&'a mut Option<Prepared>),
+}
+
+/// The renderer's wgpu surface as `xiu_core::frame` asks for one, with the view to draw.
+struct WgpuSurface<'a> {
+    renderer: &'a mut Renderer,
+    input: SurfaceInput<'a>,
+    animation: Option<f64>,
+    chrome: Chrome,
+    widgets: Widgets<'a>,
+}
+
+impl FrameSurface for WgpuSurface<'_> {
+    type Texture = wgpu::SurfaceTexture;
+
+    fn acquire(&mut self) -> Acquired<wgpu::SurfaceTexture> {
+        match acquire_frame(|| self.renderer.surface.get_current_texture()) {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Acquired::Ready(frame),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Acquired::Suboptimal(frame),
+            wgpu::CurrentSurfaceTexture::Outdated => Acquired::Outdated,
+            wgpu::CurrentSurfaceTexture::Lost => Acquired::Lost,
+            wgpu::CurrentSurfaceTexture::Timeout => Acquired::Timeout,
+            wgpu::CurrentSurfaceTexture::Occluded => Acquired::Occluded,
+            wgpu::CurrentSurfaceTexture::Validation => Acquired::Validation,
+        }
+    }
+
+    fn reconfigure(&mut self) {
+        let r = &mut self.renderer;
+        r.surface.configure(&r.device, &r.config);
+    }
+
+    fn draw(&mut self, texture: wgpu::SurfaceTexture) {
+        self.renderer.draw(
+            texture,
+            &mut self.input,
+            self.animation,
+            self.chrome,
+            self.widgets,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_renderer_asks_wgpu_for_exactly_its_own_backend() {
+        assert_eq!(wgpu_backends(RenderBackend::Vulkan), wgpu::Backends::VULKAN);
+        assert_eq!(wgpu_backends(RenderBackend::Gl), wgpu::Backends::GL);
+    }
+
+    #[test]
+    fn the_default_order_asks_wgpu_for_vulkan_then_opengl_and_nothing_else() {
+        let asked: Vec<wgpu::Backends> = xiu_core::backend::attempt_order(None)
+            .into_iter()
+            .map(wgpu_backends)
+            .collect();
+        assert_eq!(asked, vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+        let never = wgpu::Backends::DX12 | wgpu::Backends::METAL | wgpu::Backends::BROWSER_WEBGPU;
+        for b in asked {
+            assert!(!b.intersects(never), "{b:?}");
+        }
+    }
+
+    #[test]
+    fn wgpu_is_built_with_vulkan_and_opengl_only() {
+        let built = wgpu::Instance::enabled_backend_features();
+        assert!(
+            !built.intersects(
+                wgpu::Backends::DX12 | wgpu::Backends::METAL | wgpu::Backends::BROWSER_WEBGPU
+            ),
+            "wgpu was built with {built:?}"
+        );
+        if cfg!(any(windows, target_os = "linux")) {
+            assert!(
+                built.contains(wgpu::Backends::VULKAN | wgpu::Backends::GL),
+                "{built:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_surface_is_given_an_8_bit_format_that_is_not_srgb_when_there_is_one() {
+        use wgpu::TextureFormat as F;
+        let srgb_first = [F::Bgra8UnormSrgb, F::Bgra8Unorm, F::Rgba8UnormSrgb];
+        assert_eq!(pick_format(&srgb_first, F::Bgra8UnormSrgb), F::Bgra8Unorm);
+        assert_eq!(
+            pick_format(&[F::Rgba8UnormSrgb, F::Rgba8Unorm], F::Rgba8UnormSrgb),
+            F::Rgba8Unorm
+        );
+        // only sRGB, or only a wider format: the default
+        assert_eq!(
+            pick_format(&[F::Bgra8UnormSrgb], F::Bgra8UnormSrgb),
+            F::Bgra8UnormSrgb
+        );
+        assert_eq!(
+            pick_format(&[F::Rgba16Float, F::Rgb10a2Unorm], F::Rgba16Float),
+            F::Rgba16Float
+        );
+        assert_eq!(pick_format(&[], F::Bgra8UnormSrgb), F::Bgra8UnormSrgb);
+    }
+
+    #[test]
+    fn a_lost_device_is_told() {
+        let Some(gpu) = xiu_draw::headless_device() else {
+            return;
+        };
+        let lost = watch_loss(&gpu.device);
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        assert!(!lost.load(Ordering::Acquire));
+        gpu.device.destroy();
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        assert!(lost.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn the_start_error_names_each_renderer_tried() {
+        let e = StartError {
+            failures: vec![
+                (RenderBackend::Vulkan, "no adapter".into()),
+                (RenderBackend::Gl, "no surface".into()),
+            ],
+        };
+        assert_eq!(
+            e.to_string(),
+            "no renderer started (Vulkan: no adapter; OpenGL: no surface)"
+        );
+    }
+}

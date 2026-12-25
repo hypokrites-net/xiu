@@ -1,0 +1,293 @@
+# vttest menu 2: scroll regions, origin mode, erase, tab stops, DECSC/DECRC, SGR rendition.
+
+== lf at the region bottom scrolls the region
+in: 1\r\n2\r\n3\r\n4\r\n5\e[2;4r\e[4;1H\nX
+screen:
+|1
+|3
+|4
+|X
+|5
+cursor: 3,1
+
+== ri at the region top scrolls the region down
+in: 1\r\n2\r\n3\r\n4\r\n5\e[2;4r\e[2;1H\eMX
+screen:
+|1
+|X
+|2
+|3
+|5
+
+== decstbm homes the cursor
+in: \e[3;3H\e[2;4r
+cursor: 0,0
+
+== decstbm with top not above bottom is ignored
+in: \e[2;4r\e[4;4r\eP$qr\e\\
+reply: \eP1$r2;4r\e\\
+
+== lf below the region at the screen bottom does not scroll
+in: \e[1;3r\e[5;1HA\nB
+screen:
+|
+|
+|
+|
+|AB
+cursor: 4,2
+
+== origin mode counts from the region top
+in: \e[2;4r\e[?6h\e[1;1HX
+screen:
+|
+|X
+|
+|
+|
+cursor: 1,1
+
+== origin mode clamps to the region
+in: \e[2;4r\e[?6h\e[9;1HX
+screen:
+|
+|
+|
+|X
+|
+
+== origin mode cuu stops at the region top
+in: \e[2;4r\e[?6h\e[3;1H\e[9AX
+screen:
+|
+|X
+|
+|
+|
+
+== leaving origin mode homes
+in: \e[2;4r\e[?6h\e[2;3H\e[?6l
+cursor: 0,0
+
+== cpr in origin mode is relative
+in: \e[2;4r\e[?6h\e[2;3H\e[6n
+reply: \e[2;3R
+
+== ed 0
+in: \e#8\e[3;5H\e[J
+screen:
+|EEEEEEEEEE
+|EEEEEEEEEE
+|EEEE
+|
+|
+cursor: 2,4
+
+== ed 1
+in: \e#8\e[3;5H\e[1J
+screen:
+|
+|
+|     EEEEE
+|EEEEEEEEEE
+|EEEEEEEEEE
+
+== ed 2
+in: \e#8\e[3;5H\e[2J
+screen:
+|
+|
+|
+|
+|
+cursor: 2,4
+
+== el 0
+in: \e#8\e[3;5H\e[K
+screen:
+|EEEEEEEEEE
+|EEEEEEEEEE
+|EEEE
+|EEEEEEEEEE
+|EEEEEEEEEE
+
+== el 1
+in: \e#8\e[3;5H\e[1K
+screen:
+|EEEEEEEEEE
+|EEEEEEEEEE
+|     EEEEE
+|EEEEEEEEEE
+|EEEEEEEEEE
+
+== el 2
+in: \e#8\e[3;5H\e[2K
+screen:
+|EEEEEEEEEE
+|EEEEEEEEEE
+|
+|EEEEEEEEEE
+|EEEEEEEEEE
+cursor: 2,4
+
+== default tab stops every eight
+in: \tX
+screen:
+|        X
+|
+|
+|
+|
+cursor: 0,9
+
+== tab past the last stop goes to the last column
+in: \t\tX
+screen:
+|         X
+|
+|
+|
+|
+
+== hts and tbc 3
+in: \e[3g\e[1;3H\eH\e[1;6H\eH\r\tA\tB
+screen:
+|  A  B
+|
+|
+|
+|
+
+== tbc 0 clears the stop under the cursor
+in: \e[1;9H\e[g\r\tX
+screen:
+|         X
+|
+|
+|
+|
+
+== cbt
+in: \e[1;10H\e[ZX
+screen:
+|        X
+|
+|
+|
+|
+
+== cht
+size: 20x3
+in: \e[2IX
+screen:
+|                X
+|
+|
+
+== decsc decrc keep the position and the pen
+in: \e[2;3H\e[1m\e7\e[0m\e[5;5H\e8X
+screen:
+|
+|  X
+|
+|
+|
+cursor: 1,3
+attr: 1,2,bold
+
+== decsc keeps the character set
+in: \e(0\e7\e(B\e8q
+screen:
+|─
+|
+|
+|
+|
+
+== scosc scorc
+in: \e[2;3H\e[s\e[5;5H\e[uX
+screen:
+|
+|  X
+|
+|
+|
+
+== decrc without a save homes
+in: \e[3;3H\e8X
+screen:
+|X
+|
+|
+|
+|
+
+== sgr renditions add up
+in: \e[1mA\e[4mB\e[5mC\e[7mD\e[0mE
+attr: 0,0,bold
+attr: 0,1,bold+underline
+attr: 0,2,bold+underline+blink
+attr: 0,3,bold+underline+blink+inverse
+attr: 0,4,none
+
+== sgr 22 24 25 27 take them off
+in: \e[1;4;5;7m\e[22;24;25;27mA
+attr: 0,0,none
+
+== an empty sgr is sgr 0
+in: \e[1;7m\e[mA
+attr: 0,0,none
+
+== cuu from below the region stops at its top
+in: \e[2;3r\e[5;1H\e[9AX
+screen:
+|
+|X
+|
+|
+|
+
+== cud from above the region stops at its bottom
+in: \e[2;3r\e[1;1H\e[9BX
+screen:
+|
+|
+|X
+|
+|
+
+== cud from below the region goes to the screen bottom
+in: \e[2;3r\e[4;1H\e[9BX
+screen:
+|
+|
+|
+|
+|X
+
+== ri above the region does not scroll
+in: a\e[2;4r\e[1;1H\eMX
+screen:
+|X
+|
+|
+|
+|
+
+== decsc keeps origin mode
+in: \e[2;4r\e[?6h\e7\e[?6l\e8\e[1;1HX
+screen:
+|
+|X
+|
+|
+|
+
+== decrc restores the pending wrap
+in: abcdefghij\e7\e[3;3H\e8X
+screen:
+|abcdefghij
+|X
+|
+|
+|

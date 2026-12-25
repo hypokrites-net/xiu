@@ -1,0 +1,117 @@
+{
+  "version": {
+    "major": 0,
+    "minor": 2
+  },
+  "viewport": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "size": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "background": {
+    "r": 0,
+    "g": 0,
+    "b": 0,
+    "a": 0
+  },
+  "fonts": [
+    {
+      "family": "Liminal Fixed",
+      "postscript_name": "LiminalFixed",
+      "weight": 400,
+      "style": "Normal",
+      "stretch": 100.0,
+      "face_index": 0,
+      "fingerprint": "777703b8f71c3da1329e44aa395365d4ac94ae6831b6a51dde5e935b28eaec14",
+      "source": {
+        "Builtin": "fixed"
+      },
+      "variations": [],
+      "synthesis": {
+        "bold": false,
+        "oblique_degrees": 0.0
+      }
+    }
+  ],
+  "images": [],
+  "items": [
+    {
+      "PushStackingContext": {
+        "z_index": 0,
+        "opacity": 1.0
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 10.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 0.0,
+          "y": 39.0
+        },
+        "glyphs": [
+          {
+            "id": 78,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 101,
+            "x": 10.0,
+            "y": 0.0
+          },
+          {
+            "id": 120,
+            "x": 20.0,
+            "y": 0.0
+          },
+          {
+            "id": 116,
+            "x": 30.0,
+            "y": 0.0
+          },
+          {
+            "id": 46,
+            "x": 40.0,
+            "y": 0.0
+          }
+        ],
+        "text": "Next.",
+        "clusters": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 24.0,
+          "y": 0.0,
+          "width": 20.0,
+          "height": 20.0
+        },
+        "color": {
+          "r": 238,
+          "g": 136,
+          "b": 68,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    "PopStackingContext"
+  ]
+}

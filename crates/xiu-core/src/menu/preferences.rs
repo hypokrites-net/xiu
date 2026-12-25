@@ -1,0 +1,707 @@
+//! Sessions & Preferences uses the same rows, navigation and hit testing as
+//! questions. Titles and editor text are data, never parsed as commands.
+use super::{Action, Identity, Menu, MenuItem, MenuOutcome, Reserved, Scope};
+use crate::grid::DEFAULT_SIZE;
+use crate::line::LineEditor;
+use crate::profiles::{Offer, PALETTES, Profiles};
+use crate::shell::Shell;
+use crate::text::{cells, str_width};
+use xiu_command::Context;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Details,
+    Profile,
+    Font,
+    Size,
+    LineHeight,
+    LetterSpacing,
+    Padding,
+    Back,
+    Name,
+    Url,
+    Program,
+    /// One of the programs found on this computer.
+    Offer(u8),
+    Args,
+    Folder,
+    Layout,
+    Scheme,
+    Scrollback,
+    Bell,
+    Default,
+    Startup,
+    Keyboard,
+    New,
+    Delete,
+    Done,
+    Save,
+    Append,
+    Remove,
+    Confirm,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Stay,
+    Keyboard,
+    Close,
+}
+
+/// See [`Preferences::stage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Stage {
+    editor: Option<u64>,
+    details: bool,
+}
+
+pub struct Preferences {
+    pub menu: Menu,
+    snapshot: Profiles,
+    selected: String,
+    focus: usize,
+    /// While inside the selected profile, remember both levels of focus.
+    details: Option<usize>,
+    edit: Option<(Field, LineEditor)>,
+    /// How many editors and questions were opened.
+    opened: u64,
+    error: Option<&'static str>,
+    /// The offers in the rows, while the program is edited.
+    offers: Option<Vec<Offer>>,
+}
+
+/// The rows of the offers. No more are shown: a name or a path can be typed.
+const OFFERS: [&str; 24] = [
+    "profile.offer.1",
+    "profile.offer.2",
+    "profile.offer.3",
+    "profile.offer.4",
+    "profile.offer.5",
+    "profile.offer.6",
+    "profile.offer.7",
+    "profile.offer.8",
+    "profile.offer.9",
+    "profile.offer.10",
+    "profile.offer.11",
+    "profile.offer.12",
+    "profile.offer.13",
+    "profile.offer.14",
+    "profile.offer.15",
+    "profile.offer.16",
+    "profile.offer.17",
+    "profile.offer.18",
+    "profile.offer.19",
+    "profile.offer.20",
+    "profile.offer.21",
+    "profile.offer.22",
+    "profile.offer.23",
+    "profile.offer.24",
+];
+
+fn row(id: &'static str, text: impl Into<String>, field: Field) -> MenuItem {
+    MenuItem::new(id, text, Scope::Window, Action::Preference(field))
+}
+
+/// A setting: its name in a column of its own, and its value as shown after it and as read.
+fn setting(
+    id: &'static str,
+    name: &'static str,
+    shown: impl Into<String>,
+    value: impl Into<String>,
+    field: Field,
+) -> MenuItem {
+    let mut item = row(id, format!("{name:<16}{}", shown.into()), field);
+    item.spoken.name = Some(name.into());
+    item.spoken.value = Some(value.into());
+    item
+}
+
+/// A setting whose value is shown as it is read.
+fn plain(id: &'static str, name: &'static str, value: impl Into<String>, field: Field) -> MenuItem {
+    let value = value.into();
+    setting(id, name, value.clone(), value, field)
+}
+
+/// A setting that Left and Right go through.
+fn cycle(id: &'static str, name: &'static str, value: &str, field: Field) -> MenuItem {
+    setting(id, name, format!("‹ {value} ›"), value, field)
+}
+
+fn panel(lines: Vec<String>, rows: Vec<MenuItem>, focus: usize) -> Menu {
+    Menu::new(Identity::Reserved(Reserved::Root), lines, rows, focus)
+}
+
+fn picker(id: &'static str, profiles: &Profiles, selected: &str, field: Field) -> MenuItem {
+    let shown = format!("‹ {selected} ›   ({} available)", profiles.all().len());
+    setting(id, "Profile", shown, selected, field)
+}
+
+fn details(profiles: &Profiles, selected: &str, focus: usize, error: Option<&str>) -> Menu {
+    use Field::*;
+    let p = profiles.get(selected).unwrap();
+    let font = p.font.as_deref().unwrap_or("Automatic");
+    let size = p.size.map_or_else(
+        || format!("{DEFAULT_SIZE} px (default)"),
+        |n| format!("{n} px"),
+    );
+    panel(
+        vec![
+            "Font & size".into(),
+            error
+                .unwrap_or("Enter changes a setting   ·   Esc goes back")
+                .into(),
+        ],
+        vec![
+            picker("profile.cycle", profiles, selected, Profile),
+            plain("profile.font", "Font", font, Font),
+            plain("profile.size", "Size", size, Size),
+            plain(
+                "profile.line-height",
+                "Line height",
+                format!("{}%", p.style.line_height),
+                LineHeight,
+            ),
+            plain(
+                "profile.letter-spacing",
+                "Letter spacing",
+                format!("{} px", p.style.letter_spacing),
+                LetterSpacing,
+            ),
+            plain(
+                "profile.padding",
+                "Padding",
+                format!("{} px", p.style.padding),
+                Padding,
+            ),
+            row("profile.back", "Back", Back),
+        ],
+        focus,
+    )
+}
+
+fn main(profiles: &Profiles, selected: &str, focus: usize, error: Option<&str>) -> Menu {
+    use Field::*;
+    let p = profiles.get(selected).unwrap();
+    let startup = if profiles.startup().is_empty() {
+        format!("Default ({})", profiles.default_name())
+    } else {
+        profiles.startup().join(", ")
+    };
+    let standard = |s: &str, fallback: &str| {
+        if s.is_empty() {
+            fallback.to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let mut title = vec!["Sessions & Preferences".into()];
+    title.push(
+        error
+            .unwrap_or("Enter changes a setting   ·   Esc closes")
+            .into(),
+    );
+    panel(
+        title,
+        vec![
+            picker("profile.pick", profiles, selected, Details),
+            plain("profile.name", "Name", p.name.as_str(), Name),
+            plain("profile.url", "Session URL", p.url.as_str(), Url),
+            plain(
+                "profile.program",
+                "Program",
+                p.command().unwrap_or_else(|| match p.url.as_str() {
+                    "shell://" => "Standard shell".into(),
+                    _ => "By the session URL".into(),
+                }),
+                Program,
+            ),
+            plain(
+                "profile.folder",
+                "Starting folder",
+                standard(&p.folder, "Home"),
+                Folder,
+            ),
+            cycle(
+                "profile.layout",
+                "Keyboard layout",
+                p.layout.label(),
+                Layout,
+            ),
+            cycle(
+                "profile.scheme",
+                "Colour scheme",
+                &standard(&p.scheme, "Window"),
+                Scheme,
+            ),
+            plain(
+                "profile.scroll",
+                "Scrollback",
+                format!("{} rows", p.scrollback),
+                Scrollback,
+            ),
+            plain(
+                "profile.bell",
+                "Bell",
+                if p.bell { "On" } else { "Off" },
+                Bell,
+            )
+            .switches("Bell", p.bell),
+            plain(
+                "profile.default",
+                "Default profile",
+                if p.name == profiles.default_name() {
+                    p.name.clone()
+                } else {
+                    format!("{}   ·   Set to {}", profiles.default_name(), p.name)
+                },
+                Default,
+            ),
+            plain("profile.startup", "Startup tabs", startup, Startup),
+            plain(
+                "profile.keyboard",
+                "Keyboard",
+                "Layout chart and key scanner",
+                Keyboard,
+            ),
+            row("profile.new", "New profile…", New),
+            row("profile.delete", format!("Delete {}…", p.name), Delete),
+            row("profile.done", "Done", Done),
+        ],
+        focus,
+    )
+}
+
+impl Preferences {
+    pub fn new(shell: &Shell) -> Self {
+        let profiles = shell.profiles();
+        let selected = profiles.default_name().to_owned();
+        Self {
+            menu: main(profiles, &selected, 0, None),
+            snapshot: profiles.clone(),
+            selected,
+            focus: 0,
+            details: None,
+            edit: None,
+            opened: 0,
+            error: None,
+            offers: None,
+        }
+    }
+
+    /// A read of the kept profiles or another command may have replaced the selection
+    /// since this frame was drawn. Never apply a stale confirmation.
+    pub fn refresh(&mut self, shell: &Shell) -> bool {
+        if &self.snapshot == shell.profiles() {
+            self.show_offers(shell);
+            return false;
+        }
+        self.error = Some("Profiles changed. Review before editing.");
+        self.details = None;
+        self.reset(shell);
+        true
+    }
+
+    /// The programs may be found only while the panel is open. What is typed stays.
+    fn show_offers(&mut self, shell: &Shell) {
+        if !matches!(self.edit, Some((Field::Program, _)))
+            || self.offers.as_deref() == shell.offers()
+        {
+            return;
+        }
+        let Some(offers) = shell.offers() else { return };
+        self.offers = Some(offers.to_vec());
+        let focus = self.menu.items[self.menu.focus].id;
+        self.menu.items = self.program_rows();
+        let at = self.menu.items.iter().position(|i| i.id == focus);
+        self.menu.focus = at.unwrap_or(0);
+    }
+
+    fn program_rows(&self) -> Vec<MenuItem> {
+        use Field::*;
+        let mut rows = vec![row("profile.save", "", Save)];
+        match &self.offers {
+            None => {
+                let mut wait = row("profile.offer.1", "Looking for programs", Offer(0));
+                wait.enabled = Err("one moment");
+                rows.push(wait);
+            }
+            Some(offers) => {
+                let p = self.snapshot.get(&self.selected);
+                for (i, (offer, id)) in offers.iter().zip(OFFERS).enumerate() {
+                    let on = p.is_some_and(|p| offer.is_of(p));
+                    let now = if on { "   ·   now" } else { "" };
+                    let label = format!("{}{now}", offer.label);
+                    rows.push(row(id, label, Offer(i as u8)));
+                }
+            }
+        }
+        rows.push(row("profile.args", "Edit arguments…", Args));
+        rows.push(row("profile.apply", "Save", Save));
+        rows.push(row("profile.cancel", "Cancel", Cancel));
+        rows
+    }
+
+    fn reset(&mut self, shell: &Shell) {
+        self.snapshot.clone_from(shell.profiles());
+        if self.snapshot.get(&self.selected).is_none() {
+            self.selected = self.snapshot.default_name().into();
+        }
+        self.edit = None;
+        self.menu = match self.details {
+            Some(focus) => details(&self.snapshot, &self.selected, focus, self.error.take()),
+            None => main(
+                &self.snapshot,
+                &self.selected,
+                self.focus,
+                self.error.take(),
+            ),
+        };
+    }
+
+    /// Arrow keys cycle the picker in either panel. Enter or touch on the
+    /// main row opens the profile, where the picker also works by touch.
+    pub fn cycle_profile(&mut self, shell: &Shell, reverse: bool) {
+        if self.refresh(shell) || self.edit.is_some() {
+            return;
+        }
+        let all = self.snapshot.all();
+        let at = all.iter().position(|p| p.name == self.selected).unwrap();
+        let step = if reverse { all.len() - 1 } else { 1 };
+        self.selected.clone_from(&all[(at + step) % all.len()].name);
+        self.focus = 0;
+        self.reset(shell);
+    }
+
+    pub fn editing(&self) -> bool {
+        matches!(self.edit, Some((field, _)) if field != Field::Delete)
+    }
+
+    /// The line being edited, for reading.
+    pub fn line(&self) -> Option<&LineEditor> {
+        self.edit
+            .as_ref()
+            .filter(|(field, _)| *field != Field::Delete)
+            .map(|(_, edit)| edit)
+    }
+
+    /// Which of the panels is open. The same row id means another thing in each, and each
+    /// editor and question is a new one.
+    pub fn stage(&self) -> Stage {
+        Stage {
+            editor: self.edit.as_ref().map(|_| self.opened),
+            details: self.details.is_some(),
+        }
+    }
+
+    pub fn editor(&mut self) -> Option<&mut LineEditor> {
+        self.edit
+            .as_mut()
+            .filter(|(field, _)| *field != Field::Delete)
+            .map(|(_, edit)| edit)
+    }
+
+    pub fn insert(&mut self, text: &str) {
+        if let Some(edit) = self.editor() {
+            if text.chars().any(char::is_control)
+                || edit.text().len() - edit.selection().len() + text.len() > 16384
+            {
+                self.error = Some("Enter one line within the length limit");
+                return;
+            }
+            edit.insert(text);
+            self.error = None;
+        }
+    }
+
+    /// Keep the caret visible when a path is wider than the panel.
+    pub fn show_edit(&mut self, columns: usize) {
+        self.show_preedit(columns, "");
+    }
+
+    pub fn show_preedit(&mut self, columns: usize, preedit: &str) {
+        let Some((field, edit)) = &self.edit else {
+            return;
+        };
+        if *field == Field::Delete {
+            return;
+        }
+        let (left, right) = edit.display_parts();
+        let before = format!("{left}{preedit}");
+        let start = str_width(&before).saturating_sub(columns.clamp(1, 68) - 1);
+        let left: String = cells(&before)
+            .skip_while(|(x, _, _)| *x < start)
+            .map(|(_, g, _)| g)
+            .collect();
+        self.menu.items[0].label = format!("{left}|{right}");
+        let hint = match field {
+            Field::Font => "Enter an available family name. Empty selects automatically.",
+            Field::Size => "Enter 8 to 64 px. Empty uses the default.",
+            Field::LineHeight => "Enter 100 to 200 percent, or a multiplier from 1.00 to 2.00.",
+            Field::LetterSpacing => "Enter 0 to 16 px.",
+            Field::Padding => "Enter 0 to 64 px.",
+            Field::Startup => "Names in order, separated by commas. Empty uses default.",
+            Field::Args => "Separate words with spaces. Quote words with spaces. Empty clears.",
+            Field::Program => "Choose below, or enter a full path or a name found in PATH.",
+            Field::Folder => "Leave empty to start in the home folder.",
+            Field::Scrollback => "Enter 0 to 10000 rows.",
+            _ => "Enter saves   ·   Esc cancels",
+        };
+        self.menu.title_lines[1] = self.error.unwrap_or(hint).into();
+    }
+
+    fn begin(&mut self, field: Field, value: &str) {
+        use Field::*;
+        let mut edit = LineEditor::new();
+        edit.set(value);
+        self.edit = Some((field, edit));
+        self.opened += 1;
+        let mut rows = vec![row("profile.save", "", Save)];
+        if field == Url {
+            rows.push(row("profile.args", "Edit startup arguments…", Args));
+        }
+        if field == Startup {
+            rows.push(row(
+                "profile.append",
+                format!("Append {}", self.selected),
+                Append,
+            ));
+            rows.push(row("profile.remove", "Remove last tab", Remove));
+        }
+        rows.push(row("profile.apply", "Save", Save));
+        rows.push(row("profile.cancel", "Cancel", Cancel));
+        if field == Program {
+            rows = self.program_rows();
+        }
+        let label = match field {
+            New => "New profile name",
+            Name => "Profile name",
+            Url => "Session URL",
+            Program => "Program",
+            Args => "Startup arguments",
+            Folder => "Starting folder",
+            Font => "Font family",
+            Size => "Font size",
+            LineHeight => "Line height",
+            LetterSpacing => "Letter spacing",
+            Padding => "Padding",
+            Scrollback => "Scrollback",
+            Startup => "Startup tabs",
+            _ => unreachable!(),
+        };
+        self.menu = panel(vec![label.into(), String::new()], rows, 0);
+        self.show_edit(68);
+    }
+
+    pub fn answer(&mut self, shell: &mut Shell, outcome: MenuOutcome, reverse: bool) -> Flow {
+        use Field::*;
+        if self.refresh(shell) {
+            return Flow::Stay;
+        }
+        let field = match outcome {
+            MenuOutcome::Back if self.edit.is_some() => Cancel,
+            MenuOutcome::Back if self.details.is_some() => Back,
+            MenuOutcome::Back => Done,
+            MenuOutcome::Activate(action @ Action::Preference(field))
+                if self
+                    .menu
+                    .items
+                    .iter()
+                    .any(|row| row.action == action && row.enabled.is_ok()) =>
+            {
+                field
+            }
+            _ => return Flow::Stay,
+        };
+        if self.edit.is_none() {
+            if let Some(focus) = &mut self.details {
+                *focus = self.menu.focus;
+            } else {
+                self.focus = self.menu.focus;
+            }
+        }
+        let name = &self.selected;
+        let p = self.snapshot.get(name).unwrap();
+        let next = |i: usize, n: usize| {
+            if reverse {
+                (i + n - 1) % n
+            } else {
+                (i + 1) % n
+            }
+        };
+        let set =
+            |key: &str, value: &str| vec!["set".to_owned(), name.clone(), key.into(), value.into()];
+        let args = match field {
+            Done => return Flow::Close,
+            Keyboard => return Flow::Keyboard,
+            Cancel => {
+                self.error = None;
+                self.reset(shell);
+                return Flow::Stay;
+            }
+            Details | Back => {
+                self.details = (field == Details).then_some(0);
+                self.reset(shell);
+                return Flow::Stay;
+            }
+            Profile => {
+                self.cycle_profile(shell, reverse);
+                return Flow::Stay;
+            }
+            Layout => {
+                let layouts = xiu_term::layout::Layout::ALL;
+                let at = layouts
+                    .iter()
+                    .position(|&layout| layout == p.layout)
+                    .unwrap();
+                set("layout", layouts[next(at, layouts.len())].name())
+            }
+            Scheme => {
+                let schemes: Vec<_> = PALETTES
+                    .into_iter()
+                    .chain(shell.schemes().iter().map(|(s, _)| s.as_str()))
+                    .collect();
+                let at = schemes
+                    .iter()
+                    .position(|&s| s == p.scheme)
+                    .unwrap_or(schemes.len());
+                let scheme = schemes
+                    .get(next(at, schemes.len() + 1))
+                    .copied()
+                    .unwrap_or("-");
+                set("scheme", scheme)
+            }
+            Bell => set("bell", if p.bell { "off" } else { "on" }),
+            Default => set("default", "on"),
+            Offer(i) => {
+                let Some(offer) = self.offers.as_ref().and_then(|o| o.get(usize::from(i))) else {
+                    return Flow::Stay;
+                };
+                self.error = shell.choose_program(name, offer).err();
+                if self.error.is_none() {
+                    self.reset(shell);
+                }
+                return Flow::Stay;
+            }
+            Args => {
+                let kept = match &self.edit {
+                    Some((Url, edit)) => edit.text() == p.url,
+                    Some((Program, edit)) => edit.text() == p.program,
+                    _ => false,
+                };
+                if !kept {
+                    self.error = Some("Save the change before editing arguments");
+                    return Flow::Stay;
+                }
+                self.error = None;
+                let value = if p.args.is_empty() {
+                    String::new()
+                } else {
+                    p.args_text()
+                };
+                self.begin(Args, &value);
+                return Flow::Stay;
+            }
+            Delete => {
+                self.menu = panel(
+                    vec![format!("Delete profile {name}?")],
+                    vec![
+                        row("profile.cancel", "Cancel", Cancel),
+                        row("profile.confirm", "Delete profile", Confirm),
+                    ],
+                    0,
+                );
+                self.edit = Some((Delete, LineEditor::new()));
+                self.opened += 1;
+                return Flow::Stay;
+            }
+            Confirm => vec!["delete".into(), name.clone()],
+            Append | Remove => {
+                let Some((Startup, edit)) = &mut self.edit else {
+                    return Flow::Stay;
+                };
+                let mut names: Vec<_> = edit.text().split(',').filter(|s| !s.is_empty()).collect();
+                if field == Append {
+                    if names.len() >= 64 {
+                        self.error = Some("At most 64 startup tabs");
+                        return Flow::Stay;
+                    }
+                    names.push(name);
+                } else {
+                    names.pop();
+                }
+                edit.set(&names.join(","));
+                self.menu.focus = 0;
+                self.error = None;
+                return Flow::Stay;
+            }
+            Save => {
+                let Some((key, edit)) = &self.edit else {
+                    return Flow::Stay;
+                };
+                let value = edit.text();
+                let optional = if value.is_empty() { "-" } else { value };
+                match key {
+                    New => vec!["new".into(), value.into()],
+                    Name => set("name", value),
+                    Url => set("url", value),
+                    Program => set("program", optional),
+                    Args => set("args", optional),
+                    Folder => set("folder", optional),
+                    Font => set("font", optional),
+                    Size => set("size", optional),
+                    LineHeight => set("line-height", value),
+                    LetterSpacing => set("letter-spacing", value),
+                    Padding => set("padding", value),
+                    Scrollback => set("scrollback", value),
+                    Startup => set("startup", optional),
+                    _ => return Flow::Stay,
+                }
+            }
+            New | Name | Url | Program | Folder | Font | Size | LineHeight | LetterSpacing
+            | Padding | Scrollback | Startup => {
+                let value = match field {
+                    Name => name.clone(),
+                    Url => p.url.clone(),
+                    Program => p.program.clone(),
+                    Folder => p.folder.clone(),
+                    Font => p.font.clone().unwrap_or_default(),
+                    Size => p.size.map(|n| n.to_string()).unwrap_or_default(),
+                    LineHeight => p.style.line_height.to_string(),
+                    LetterSpacing => p.style.letter_spacing.to_string(),
+                    Padding => p.style.padding.to_string(),
+                    Scrollback => p.scrollback.to_string(),
+                    Startup => self.snapshot.startup().join(","),
+                    _ => String::new(),
+                };
+                if field == Program {
+                    shell.want_offers();
+                    // Those of the last look stand until the next one is done.
+                    self.offers = shell.offers().map(<[_]>::to_vec);
+                }
+                self.begin(field, &value);
+                return Flow::Stay;
+            }
+        };
+        match shell.profile_command(&args) {
+            Ok(_) => {
+                if matches!(self.edit, Some((New | Name, _))) {
+                    self.selected.clone_from(args.last().unwrap());
+                    self.focus = 0;
+                }
+                self.error = None;
+            }
+            Err(reason) => {
+                self.error = Some(reason);
+                if field == Save {
+                    return Flow::Stay;
+                }
+            }
+        }
+        self.reset(shell);
+        Flow::Stay
+    }
+}

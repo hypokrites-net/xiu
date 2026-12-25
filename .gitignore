@@ -1,0 +1,4 @@
+/target/
+/xiu-trial/
+__pycache__/
+*.log

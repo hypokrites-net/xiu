@@ -1,0 +1,22 @@
+[package]
+name = "xiu-draw"
+description = "Xiu's shared GPU quad pipeline and display-list drawer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["display-list"]
+display-list = ["dep:lhtml-display-list"]
+
+[dependencies]
+lhtml-display-list = { workspace = true, optional = true }
+xiu-core = { path = "../xiu-core" }
+xiu-glyphs = { path = "../xiu-glyphs" }
+wgpu = { workspace = true, features = ["vulkan", "gles"] }
+pollster.workspace = true
+
+[dev-dependencies]
+png.workspace = true

@@ -1,0 +1,32 @@
+# vttest menu 4: double-sized lines (DECDWL, DECDHL, DECSWL).
+
+== decdwl halves the line
+in: \e#6abcdefghij
+screen:
+|abcde
+|fghij
+|
+|
+|
+
+== decdwl cursor stops at half
+in: \e#6\e[20C
+cursor: 0,4
+
+== decdhl text stays
+in: \e#3ab\r\n\e#4ab
+screen:
+|ab
+|ab
+|
+|
+|
+
+== decswl is ordinary
+in: \e#5abcdefghijk
+screen:
+|abcdefghij
+|k
+|
+|
+|

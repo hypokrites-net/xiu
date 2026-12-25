@@ -1,0 +1,32 @@
+[package]
+name = "xiu-package"
+description = "Liminal Xiu's release: its manifest and notices, the staged tree, and the steps that install it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# A tool beside Xiu: no crate of the application depends on it.
+[dependencies]
+xiu-command = { path = "../xiu-command" }
+png.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+
+[dev-dependencies]
+# draws the icon's SVG, to hold it against the pixels
+lhtml-image.workspace = true
+
+# the junction that names the current version (src/disk/windows.rs), the user's folders and registry (src/windows)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+] }

@@ -1,0 +1,25 @@
+[package]
+name = "xiu-core"
+description = "Liminal Xiu's logic without a window: first size, restore, the kept place, the title, the shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xiu-command = { path = "../xiu-command" }
+xiu-term = { path = "../xiu-term" }
+url.workspace = true
+log.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Win32_System_Time: the local offset for the logs' stamps (stamp.rs)
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Time"] }
+
+# the local offset for the logs' stamps on Unix (localtime_r's tm_gmtoff; stamp.rs): winit, wgpu and arboard use libc
+# too
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"

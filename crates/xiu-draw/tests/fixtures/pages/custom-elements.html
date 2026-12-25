@@ -1,0 +1,15 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<!-- See: Authored tabs, menu, badge, side panel and card render their initial states. -->
+<meta charset=utf-8>
+<title>custom-elements</title>
+<style>body { font-size: 9px; line-height: 1.2 }</style>
+<lm-theme name=light></lm-theme>
+<lm-tabs title=Trails selected=east>
+  <lm-tab value=west label=West>West map</lm-tab>
+  <lm-tab value=east label=East>East map</lm-tab>
+</lm-tabs>
+<lm-menu title=Tools><lm-item value=ruler>Ruler</lm-item></lm-menu>
+<lm-icon letters=NE aria-label=Northeast></lm-icon>
+<lm-side tool=Map pick=Hill></lm-side>
+<lm-api-cards heading=Notes><lm-card title=Camp open>Water</lm-card></lm-api-cards>

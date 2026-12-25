@@ -1,0 +1,75 @@
+//! The window by keyboard. Ctrl+Shift+F6 puts the keys on the controls, and Tab goes on from there
+//! over everything that is seen and can be used. `pointer.focus` alone says where they are:
+//! whatever clears it gives them back to the terminal or to an open field.
+use super::address::Bar;
+use super::*;
+use xiu_core::controls::Stop;
+
+impl<P: Clone + Send + Sync + 'static> Xiu<P> {
+    /// What Tab goes over, in the order of the screen. None is the open field that has the keys.
+    fn ring(&self) -> Vec<Option<Stop>> {
+        let mut ring: Vec<_> = Layout::stops().collect();
+        if !self.shown() {
+            return ring;
+        }
+        let (s, bars) = (&self.surfaces, &self.widget_pointer.bars);
+        // Composed text is not left half done.
+        let field = (!self.composing).then_some(None);
+        if s.find.is_some() && s.address.is_none() {
+            ring.extend(field);
+        }
+        let seen = |id: &u64| bars.button(*id).is_some();
+        ring.extend(Some(0).filter(seen).map(|id| Some(Stop::Tab(id))));
+        for id in s.tabs.order.iter().map(|slot| slot.id).filter(seen) {
+            ring.extend([Some(Stop::Tab(id)), Some(Stop::CloseTab(id))]);
+        }
+        if s.address.is_some() {
+            ring.extend(field);
+        } else if bars.address_rect().height > 0 {
+            ring.push(Some(Stop::NewTab));
+        }
+        ring
+    }
+
+    /// A tab that has gone, or that the strip has no room for now, does not keep the keys.
+    pub(super) fn settle_focus(&mut self) {
+        let focus = self.pointer.focus;
+        if focus.symbol().is_none()
+            && focus
+                .current()
+                .is_some_and(|s| !self.ring().contains(&Some(s)))
+        {
+            self.pointer.focus = controls::Focus::default();
+        }
+    }
+
+    /// A key for the window itself. None when it belongs to the terminal or to an open field.
+    pub(super) fn ring_key(&mut self, key: &Stroke) -> Option<Outcome> {
+        self.settle_focus();
+        let ring = self.ring();
+        let mut action = None;
+        match key.control_key(&ring, &mut self.pointer.focus)? {
+            Some(Stop::Control(symbol)) => action = Some(symbol.action()),
+            Some(Stop::Tab(id)) => self.use_bar(Bar::Select(id)),
+            Some(Stop::CloseTab(id)) => self.use_bar(Bar::Close(id)),
+            Some(Stop::NewTab) => self.use_bar(Bar::Address),
+            None => {
+                if let Some(Stop::Tab(id) | Stop::CloseTab(id)) = self.pointer.focus.current()
+                    && id != 0
+                    && key.mods.is_empty()
+                {
+                    match key.logical.as_str() {
+                        "F2" => self.ask_name(id),
+                        "Delete" => self.use_bar(Bar::Close(id)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Some(Outcome {
+            action,
+            cursor: None,
+            redraw: true,
+        })
+    }
+}

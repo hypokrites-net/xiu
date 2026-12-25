@@ -1,0 +1,12 @@
+[package]
+name = "xiu-scheme"
+description = "Liminal Xiu's background schemes: what a scheme drawn behind the text implements, the registry Xiu keeps of them, and the host that runs one"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+log.workspace = true
+wgpu.workspace = true

@@ -1,0 +1,23 @@
+# copied by tools/copy_renderer.py from revision 173df452d99cd3a1d42c8ed3df280d8a6b1f1de5
+[package]
+name = "lhtml-image"
+description = "The page renderer's PNG, GIF, JPEG and static SVG image decoder"
+version = "0.11.0"
+edition = "2024"
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["system-fonts"]
+system-fonts = ["lhtml-text/cosmic"]
+
+[dependencies]
+png = "0.18.1"
+lhtml-parse = { path = "../lhtml-parse" }
+lhtml-dom = { path = "../lhtml-dom" }
+lhtml-css = { path = "../lhtml-css" }
+lhtml-text = { path = "../lhtml-text", default-features = false }
+url = "2.5.8"
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
+zeno = "0.3.3"

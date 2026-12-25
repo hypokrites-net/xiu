@@ -1,0 +1,112 @@
+# vttest menu 8: VT102 insert and delete (ICH, DCH, IL, DL, IRM).
+
+== ich
+in: abcdef\e[1;3H\e[2@
+screen:
+|ab  cdef
+|
+|
+|
+|
+cursor: 0,2
+
+== ich pushes off the right
+in: abcdefghij\e[1;1H\e[3@
+screen:
+|   abcdefg
+|
+|
+|
+|
+
+== dch
+in: abcdef\e[1;2H\e[2P
+screen:
+|adef
+|
+|
+|
+|
+
+== dch past the end
+in: abcdef\e[1;3H\e[99P
+screen:
+|ab
+|
+|
+|
+|
+
+== irm inserts
+in: abcdef\e[1;3H\e[4hXY\e[4lZ
+screen:
+|abXYZdef
+|
+|
+|
+|
+
+== irm drops the last column
+in: abcdefghij\e[1;1H\e[4hX
+screen:
+|Xabcdefghi
+|
+|
+|
+|
+
+== il
+in: 1\r\n2\r\n3\r\n4\r\n5\e[2;1H\e[2L
+screen:
+|1
+|
+|
+|2
+|3
+cursor: 1,0
+
+== dl
+in: 1\r\n2\r\n3\r\n4\r\n5\e[2;1H\e[2M
+screen:
+|1
+|4
+|5
+|
+|
+
+== il in the region
+in: 1\r\n2\r\n3\r\n4\r\n5\e[2;4r\e[3;1H\e[L
+screen:
+|1
+|2
+|
+|3
+|5
+
+== dl in the region
+in: 1\r\n2\r\n3\r\n4\r\n5\e[2;4r\e[2;1H\e[M
+screen:
+|1
+|3
+|4
+|
+|5
+
+== il outside the region does nothing
+in: 1\r\n2\r\n3\r\n4\r\n5\e[2;4r\e[5;1H\e[L
+screen:
+|1
+|2
+|3
+|4
+|5
+
+== il moves to the first column
+in: abc\e[L
+screen:
+|
+|abc
+|
+|
+|
+cursor: 0,0

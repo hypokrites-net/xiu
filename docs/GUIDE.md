@@ -1,0 +1,521 @@
+# Using Xiu
+
+This guide is for somebody who has just built Xiu ([how](../README.md#building)). It has these parts:
+
+- [First start](#first-start)
+- [Tabs](#tabs)
+- [Root, Xiu's own command line](#root-xius-own-command-line)
+- [Profiles](#profiles)
+- [The keyboard](#the-keyboard)
+- [The mouse](#the-mouse)
+- [Copy and paste](#copy-and-paste)
+- [Links](#links)
+- [Search and history](#search-and-history)
+- [HTML pages](#html-pages)
+- [SSH](#ssh)
+- [The program xiu](#the-program-xiu)
+- [Where the settings are](#where-the-settings-are)
+- [What a tab inherits](#what-a-tab-inherits)
+- [Starting Xiu with options](#starting-xiu-with-options)
+- [When something does not work](#when-something-does-not-work)
+
+## First start
+
+Start `liminal-xiu`. A window opens with one tab, and in it your shell: Windows PowerShell on Windows, the shell of your
+account on Linux.
+
+At the top left are four symbols and a word:
+
+| Symbol | What it does |
+| --- | --- |
+| Circle | Hides the text, and shows it again. Red while the text is shown, grey while it is hidden |
+| Green triangle | Minimises the window |
+| Blue square | Maximises the window, or makes it small again |
+| Yellow X | Closes the window |
+| **Menu** | New tab, settings, help and more |
+
+While the text is hidden, nothing you type reaches the shell.
+
+Drag the strip at the top to move the window, and double-click it to maximise. Drag an edge or a corner to change the
+size. Below the strip is the row of tabs, at the bottom of the window the address bar.
+
+## Tabs
+
+**Open a tab** with `Ctrl+Shift+T` or a click on the address bar. `Enter` on the empty bar opens your default profile.
+Or type one of these first:
+
+| You type | You get |
+| --- | --- |
+| the name of a profile | a tab with that profile; `Up` and `Down` go through the names |
+| `shell://` | your shell |
+| `wsl://` | your default WSL distribution (Windows only) |
+| `ssh://user@host` or `ssh://user@host:2222` | another computer over [SSH](#ssh) |
+| `https://example.org` | the page in your browser |
+| `file:///home/me/a.txt` or `file:///C:/folder/a.txt` | the file shown in its folder; it is not opened. Write the path with `/`; `%`, `#` and `?` are not allowed in it |
+| the path of an `.html`, `.htm` or `.xhtml` file | after a question the file as a [page](#html-pages) in the window |
+
+A window holds up to 64 tabs. A new tab starts in the folder of its profile, or in your home folder, not in the folder
+of the tab you were in.
+
+**Change tabs** with a click, with `Ctrl+Tab`, or with `Ctrl+1` to `Ctrl+9`. The tab `λ` at the left is
+[Root](#root-xius-own-command-line).
+
+**Rename a tab**: press `Ctrl+Shift+F6`, move to the tab with `Tab`, then press `F2` and type the name. Or type
+`tab rename 2 build` in Root.
+
+**Close a tab** with `Ctrl+Shift+W`, a middle click on it, or by leaving the shell. A shell that only waits for you
+closes at once. If a program still runs, Xiu asks:
+
+- **Interrupt and close** sends `Ctrl+C` and waits up to ten seconds for the program to end.
+- **Close now** closes the tab as if the window went away. A program that stays can then be ended by force, after a
+  second question.
+- **Cancel** leaves everything as it is.
+
+Tabs with WSL or SSH always ask, because Xiu cannot see what runs there. If you leave the shell on Windows while
+programs that it started still run, Xiu names them and asks whether to close them too. Closing the window goes through
+its tabs one by one with the same questions.
+
+**When a program ends or cannot start**, the tab stays and says so. `Enter` starts it again.
+
+## Root, Xiu's own command line
+
+Click `λ`. Root is not a shell. It takes commands for Xiu itself; `help` lists them, and `Tab` completes them. `Up` and
+`Down` bring back earlier lines, `PgUp` and `PgDn` scroll. Lines that you paste into Root are run.
+
+| Command | What it does |
+| --- | --- |
+| `help`, `help tab` | lists the commands, or explains one |
+| `tab` | lists the tabs. Also `tab 2`, `tab next`, `tab prev`, `tab new shell://`, `tab close 2`, `tab rename 2 build` |
+| `open ssh://me@server` | opens an address in a new tab |
+| `profile` | shows and changes [profiles](#profiles) |
+| `scheme list`, `scheme set ball`, `scheme set none` | the moving picture behind the text: `ball`, `mystify` or none |
+| `mystify on`, `mystify off` | starts and stops its movement |
+| `times on`, `times off` | shows at each row when it arrived |
+| `overlay on`, `overlay off`, `overlay toggle` | shows and hides the text |
+| `title TEXT` | sets the title until a program changes it |
+| `scene reset` | puts a turned text flat again |
+| `backend` | says what draws the window |
+| `version` | the version of Xiu |
+
+These work in Root only:
+
+| Command | What it does |
+| --- | --- |
+| `preferences`, `keyboard`, `new-tab` | open the settings, the keyboard page, the address bar |
+| `keymap list`, `keymap set german`, `keymap test german` | Root's keyboard layout |
+| `keyscan` | shows what each key sends |
+| `copy 2`, `paste 2`, `select-all 2`, `mark 2`, `find 2` | the same as the keys, for tab 2 |
+| `scroll 2 page-up` | also `up`, `down`, `page-down`, `top`, `bottom` |
+| `zoom 2 in` | also `out`, `reset` |
+| `clear-tab 2` | empties the screen and the history of tab 2 |
+| `osc52 2 on`, `osc52 2 off` | lets programs in tab 2 write to the clipboard, or not |
+| `open-link 2 ADDRESS`, `reveal-link 2 ADDRESS` | opens a link of tab 2, or shows a file in its folder |
+| `clear`, `echo`, `whoami`, `root` | small helpers |
+| `exit` | closes the window |
+
+## Profiles
+
+A profile is a named set of settings for a tab. There is one at the start, `default`. Change it under **Menu**, then
+**Sessions & Preferences**. The arrows move, `Enter` changes a setting, and `Esc` goes back. In the first row the left
+and right arrows change the profile, and `Enter` opens the page for font and size.
+
+The same works in Root. From a tab, write `xiu` in front, and quotes around a value of several words, as in
+`xiu profile set work font "DejaVu Sans Mono"`:
+
+```text
+profile list
+profile new work
+profile set work scheme amber
+profile set work size 18
+profile show work
+profile delete work
+```
+
+| Setting | Values | At the start |
+| --- | --- | --- |
+| `name` | up to 64 letters, digits, `.`, `-` and `_` | `default` |
+| `url` | what the tab opens: `shell://`, `wsl://`, `ssh://...` and the other [addresses](#tabs) | `shell://` |
+| `program` | the program that a `shell://` tab starts: its full path, or a name that is found in `PATH` | your shell |
+| `args` | up to 32 words given to that program, see below | none |
+| `folder` | the folder to start in | your home folder |
+| `layout` | `system`, `us`, `us-international`, `uk`, `german`, `french`, `dvorak`, `colemak` | `system` |
+| `scheme` | the colours `amber` or `ice`, or the moving pictures `ball` or `mystify` | light grey on black |
+| `scrollback` | rows of history, `0` to `10000` | `10000` |
+| `bell` | `on` or `off` | `on` |
+| `font` | the name of an installed font | chosen by Xiu |
+| `size` | `8` to `64` | `16` |
+| `line-height` | `100` to `200` per cent, or `1.00` to `2.00` | `130` |
+| `letter-spacing` | `0` to `16` | `0` |
+| `padding` | `0` to `64`, the space around the text | `6` |
+| `default` | `on` makes this the profile for new tabs | |
+| `startup` | the profiles that open with the window, such as `work,work,default`. There is one such list, whichever profile you name | the default profile, once |
+
+`-` as the value empties `program`, `args`, `folder`, `scheme`, `font`, `size` and `startup`. For the others give the
+value you want.
+
+Font, size, line height, letter spacing and padding change open tabs at once. The rest holds for new tabs. There can be
+64 profiles. One that is the default or opens at the start cannot be deleted.
+
+### Another shell or program
+
+**Program** on the settings page offers what it finds on your computer: on Windows PowerShell 7, Windows PowerShell,
+Command Prompt, the WSL distributions and Git Bash, on Linux your login shell and those in `/etc/shells`, and on both
+`zeta`, a shell like zsh. Any other program goes by its name or path:
+
+```text
+profile new seven
+profile set seven program pwsh
+```
+
+Then open a tab with `Ctrl+Shift+T`, `seven` and `Enter`.
+
+If the program is missing or cannot start, the tab says so with its name.
+
+Before you close a tab with a program that is not a shell, Xiu asks, because it cannot know whether the program only
+waits.
+
+When a command from a tab, such as `xiu profile set`, or a line that you paste into Root would change what a profile
+starts, the window shows the whole new command and asks you first. `Enter` alone means no, and a yes counts only after
+the question has been there for a second. After a no, `xiu` cannot make the window ask again for a minute. A program can
+therefore not put itself into a profile through Xiu without your knowledge. Like your shell's startup files,
+`profiles.txt` itself can be changed by any program that runs as you. There is
+[more about this](PROFILES.md#who-may-change-what-starts), and about
+[how a program is found](PROFILES.md#a-program-of-your-own).
+
+### Words for the program
+
+Separate words with spaces. Put double quotes around a word with spaces, and write `""` for a quote inside. The program
+gets the words as they are; no shell reads them:
+
+```text
+profile set work program fish
+profile set work args -C "cd 'my project'"
+```
+
+`cmd.exe` and batch files are special: a word with `"`, `%`, `!`, `^`, `&`, `|`, `<` or `>` is refused, because they would
+read it in their own way.
+
+Without a `program`, `args` takes only these: for your shell `-NoLogo`, `-NoProfile`, `-NoExit`, `-i`, `-l`, `--login`,
+`--norc` and `--noprofile`; for WSL `-d NAME` for the distribution and `-u NAME` for the user; for SSH `-4` or `-6`,
+and `-C`. For example, on Windows:
+
+```text
+profile new ubuntu wsl://
+profile set ubuntu args -d Ubuntu
+```
+
+## The keyboard
+
+The shortcuts cannot be changed. Letters go by your keyboard layout. If it has no Latin letters, the key at the usual
+place counts.
+
+### Tabs and window
+
+| Keys | What they do |
+| --- | --- |
+| `Ctrl+Shift+T` | go to the address bar for a new tab |
+| `Ctrl+Shift+W` | close the tab |
+| `Ctrl+Tab`, `Ctrl+Shift+Tab` | next and previous tab, Root included |
+| `Ctrl+1` to `Ctrl+9` | tab 1 to 9 |
+| `` Ctrl+Shift+` `` | hide or show the text. It is the key left of `1` |
+| `Ctrl+Shift+F6` | [use the window without the mouse](#the-window-without-the-mouse) |
+| `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | text larger, smaller, as in the profile |
+| `Ctrl+Shift+0` | put text that was turned with the mouse flat again |
+
+### Text
+
+| Keys | What they do |
+| --- | --- |
+| `Ctrl+Shift+C`, `Ctrl+Insert` | copy the selected text |
+| `Ctrl+C` | on Windows copies if text is selected; otherwise it interrupts the program, as on Linux |
+| `Ctrl+Shift+V`, `Shift+Insert` | paste |
+| `Ctrl+V` | on Windows pastes; on Linux it goes to the program |
+| `Ctrl+Shift+M` | [select with the keyboard](#selecting-with-the-keyboard) |
+| `Ctrl+Shift+F` | search |
+| `Shift+PgUp`, `Shift+PgDn` | one page up or down in the history |
+| `Ctrl+Shift+Up`, `Ctrl+Shift+Down` | one row up or down |
+| `Ctrl+Shift+Home`, `Ctrl+Shift+End` | the oldest row, the newest row |
+| `Shift+F10`, menu key | the menu of a right click |
+
+A program that fills the screen, such as `vim` or `less`, gets the keys of the last four lines itself. The other
+shortcuts stay with Xiu. A program can ask for the whole keyboard; the window asks you, and if you allow it, that
+program gets every key until it lets go.
+
+### The window without the mouse
+
+`Ctrl+Shift+F6` marks the first button at the top left.
+
+| Keys | What they do |
+| --- | --- |
+| `Tab`, `Shift+Tab` | go through the buttons, an open search, the tabs with their crosses, and the address bar |
+| arrows, `Home`, `End`, `PgUp`, `PgDn` | move among the buttons, or among the tabs |
+| `Enter`, `Space` | press what is marked |
+| `F2` on a tab | rename it |
+| `Delete` on a tab | close it |
+| `Esc` | back to the terminal |
+
+### Menus, questions and settings
+
+| Keys | What they do |
+| --- | --- |
+| arrows, `Tab`, `Shift+Tab` | move |
+| `Home`, `End`, `PgUp`, `PgDn` | first and last row, a page up or down |
+| a letter | the next row that begins with it |
+| `Enter`, `Space` | choose |
+| `Right`, `Left` | into a submenu and out of it |
+| `Esc` | one step back |
+
+Where Xiu asks whether to paste several lines, to open a page or a web address, to trust a computer, to allow a program
+something or to let a profile start something else, `Enter` alone means no.
+
+### Writing in the address bar, the search and Root
+
+| Keys | What they do |
+| --- | --- |
+| `Left`, `Right`, `Home`, `End` | move |
+| `Ctrl+Left`, `Ctrl+Right` | move by a word |
+| the same with `Shift` | select |
+| `Ctrl+A` | select all |
+| `Backspace`, `Delete` | delete a letter, with `Ctrl` a word |
+| the keys for paste | paste |
+| `Tab`, `Shift+Tab` | leave the address bar or the search for the rest of the window; in Root `Tab` completes |
+
+### Selecting with the keyboard
+
+`Ctrl+Shift+M` puts a mark into the text.
+
+| Keys | What they do |
+| --- | --- |
+| arrows, `Home`, `End`, `PgUp`, `PgDn` | move the mark |
+| `Ctrl+Left`, `Ctrl+Right` | by a word |
+| the same with `Shift` | select |
+| `Alt` | select a rectangle, or lines again |
+| `Enter` | copy and leave |
+| `Shift+F10`, menu key | the menu, with the link under the mark |
+| `Esc` | leave |
+
+## The mouse
+
+| You do | It does |
+| --- | --- |
+| drag | select text; past the upper or lower edge the history scrolls along |
+| double click, triple click | select a word, a line |
+| `Alt` and drag | select a rectangle |
+| `Shift` and click | extend the selection |
+| right click | menu: copy, paste, select all, find, row times, clear, and what fits the link under the mouse |
+| middle click in the text | on Linux paste what was selected last |
+| wheel | scroll three rows |
+| `Ctrl` and click | open a link |
+| `Ctrl` and wheel, `Ctrl` and drag | bring the text nearer, and turn it in space; `Ctrl+Shift+0` puts it flat again |
+
+Some programs take the mouse for themselves. Hold `Shift` to select or scroll all the same.
+
+## Copy and paste
+
+Copied lines that only wrapped at the edge of the window stay one line.
+
+Xiu asks before it pastes several lines into a program that would run each at once. If a program in a tab put the lines
+on the clipboard during the last ten minutes, it asks in any case. Control characters are taken out. More than 1 MiB is
+refused.
+
+If you drop files on a tab, their names are written, quoted for the shell, without `Enter`. For one HTML file Xiu asks
+whether you want its name or the page.
+
+Programs in a tab cannot read the clipboard. They can write to it only after you choose **Allow OSC 52 clipboard
+writes** in the right-click menu. That holds for this tab until its program ends.
+
+## Links
+
+Hold `Ctrl` and click a web address, or a link that a program made. While the mouse is over it, the window shows where
+it leads. Without the mouse, press `Ctrl+Shift+M`, move to the link and press `Shift+F10`.
+
+- `http` and `https` addresses open in your browser. If the text of a link holds a web address of one site and the link
+  leads to another, Xiu shows the real address and asks first. An address is what begins with `http://`, `https://` or
+  `www.`. A bare name such as `example.com` is not taken for one, so look at the address that the window shows.
+- A link to a file shows the file in its folder. Xiu never opens or runs it.
+- All other links do nothing. Neither do links in SSH tabs. In a WSL tab, file links work only for the drives of
+  Windows, below `/mnt`.
+- On Linux Xiu opens an address with `gio`, else with `xdg-open`. For a file it asks your desktop's file manager through
+  `dbus-send`, else it opens the folder with the same two. If none of them works, the window says so for 15 seconds and
+  shows the address. `Ctrl+Shift+C` copies it, when nothing is selected.
+
+## Search and history
+
+`Ctrl+Shift+F` opens the search. It looks through the screen and the history while you type, also over lines that
+wrapped, and shows which match you are at and how many there are.
+
+| Keys | What they do |
+| --- | --- |
+| `Enter`, `Shift+Enter` | next and previous match |
+| `Alt+C` | tell capital from small letters, or not |
+| `Esc` | close |
+
+A tab keeps up to 10,000 rows, fewer if they need more than 32 MiB. All tabs together keep up to 256 MiB; beyond that
+the oldest rows go, first those of the tabs you are not looking at. The history is not written to disk.
+
+## HTML pages
+
+Xiu can show an HTML file from your computer. Type its path into the address bar and choose **Open page**, drop it on
+the window, or start `liminal-xiu --page FILE.html`. Pages run no scripts and use no network. They get images and styles only from their own
+folder. Use them for files that you trust.
+
+The circle at the top left, or `` Ctrl+Shift+` ``, changes between the page and the terminal.
+
+| Keys | What they do |
+| --- | --- |
+| wheel, arrows, `PgUp`, `PgDn`, `Space`, `Shift+Space`, `Home`, `End` | scroll |
+| `Tab`, `Shift+Tab`, `Enter` | go through links and fields, and use them |
+| `Alt+Left` | back to the page before |
+| `Ctrl+A`, and the keys for copy and paste | select all, copy, paste into a field |
+| `Shift+F10`, menu key | the page's own menu, if it has one |
+| `Esc` | stop loading |
+| `Ctrl+Shift+R` | load again |
+| `Ctrl+Shift+H` | close the page |
+
+A link to the web asks before it opens in your browser. Fields can be filled in, but forms are never sent. Images can be
+PNG, JPEG and SVG; of a GIF the first picture is shown.
+
+## SSH
+
+`ssh://user@host` starts the OpenSSH client of your system, with its own rules:
+
+- The user name must be there.
+- Only keys from your SSH agent are used. Add yours with `ssh-add`. On Windows the service "OpenSSH Authentication
+  Agent" must run; it is off at first.
+- Your SSH configuration and your key files are not read, and there is no login with a password.
+- At a computer that you have not used before, Xiu shows the fingerprint of its key and asks. Compare it before you
+  choose **Trust and continue**.
+- If the key of a known computer has changed, Xiu does not connect. If you know why it changed, take the old key out
+  with `ssh-keygen -R HOST` and connect again.
+
+The keys you trust are kept by OpenSSH, not by Xiu, in the file `known_hosts` in the folder `.ssh` of your home. The
+command `ssh` uses the same file.
+
+If you need something else, type `ssh` in an ordinary tab. There it works as in any terminal, with your configuration.
+
+## The program xiu
+
+`xiu` gives a command to an open window. In a tab it talks to the window and the tab it is in. The commands are those of
+the first table under [Root](#root-xius-own-command-line):
+
+```sh
+xiu tab new shell://
+xiu tab rename 2 build
+xiu profile set default size 18
+xiu help
+```
+
+- From another terminal it finds the window by itself. If there are several, choose one: `xiu --window 1234 tab`. The
+  number is the process ID; `xiu` lists them when it cannot choose.
+- In a WSL tab of a Windows window, use `xiu.exe`. In an SSH tab you are on the other computer, where there is no
+  window. Classic mode has no window that `xiu` could command.
+- It works for your own account only. If the window refuses a command, `xiu` says why.
+- It opens at most eight tabs a minute, and no web pages or files.
+- When it would change what a profile starts, the window asks you, and `xiu` ends with 4 without waiting for the answer.
+- On Linux it needs `XDG_RUNTIME_DIR`, a private folder that the desktop makes when you log in.
+
+[All commands](USAGE.md#xiu) and what `xiu` ends with are on a page of their own, as is
+[who may change a window](USAGE.md#who-may-change-a-window).
+
+## Where the settings are
+
+| What | Windows | Linux |
+| --- | --- | --- |
+| profiles, and Root's keyboard layout | `%LOCALAPPDATA%\Liminal\Xiu\profiles.txt` | `~/.local/state/liminal-xiu/profiles.txt` |
+| place of the window, moving picture | registry, `HKEY_CURRENT_USER\Software\Liminal\Xiu` | `window.toml` beside it, on Wayland `window-wayland.toml` |
+| drawn letters, to start faster | `%LOCALAPPDATA%\xiu\cache\glyphs` | `~/.cache/xiu/glyphs` |
+
+On Linux `XDG_STATE_HOME` and `XDG_CACHE_HOME` are followed if they are set. If you set `LIMINAL_XIU_STATE` to a folder,
+the first two are kept there on both systems.
+
+Xiu writes no passwords or keys into them. To begin again with the settings Xiu came with, close it and delete
+`profiles.txt`. To remove all traces, delete all three. The letters can be deleted at any time; Xiu makes them again.
+
+If `profiles.txt` is damaged, Xiu says so once, starts with its own settings and leaves the file alone. Until the
+file is repaired or deleted, changes last only as long as the window.
+
+## What a tab inherits
+
+- A program in a tab gets the variables that Xiu was started with, as in any other terminal. That includes keys and
+  tokens that you keep in variables.
+- Left out are the marks of the terminal that started Xiu (such as `WT_SESSION`, `VTE_VERSION` and `TMUX`), what a shell
+  keeps for itself (`PWD`, `OLDPWD`, `SHLVL`, `_`), and Xiu's own `LIMINAL_*` and `XIU_*`.
+- Added are `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=liminal-xiu`, `TERM_PROGRAM_VERSION`, and
+  `XIU_SOCKET` and `XIU_TAB` for the program `xiu`. On Linux also `LANG=C.UTF-8` if no language is set.
+- On Windows a new tab also has what you changed in the variables of your account or the system since Xiu started,
+  such as `PATH`.
+- The SSH client of an `ssh://` tab gets only a few variables and your agent. None but `TERM` goes to the other
+  computer.
+
+## Starting Xiu with options
+
+| Command | What it does |
+| --- | --- |
+| `liminal-xiu --no-animation` | opens the window without movement behind the text |
+| `liminal-xiu --page FILE.html` | opens a [page](#html-pages) |
+| `liminal-xiu --classic` | runs one shell in Classic mode |
+| `liminal-xiu --version`, `liminal-xiu --help` | prints the version, the options |
+
+**Classic mode** draws one shell as text in the terminal where you started Xiu. It has no tabs, and it ends with the
+shell. Xiu uses it by itself when you start it from a terminal and there is no usable graphics driver.
+
+On Windows, start Classic mode so that the shell waits for it. Otherwise both read the keyboard. In Command Prompt and
+in PowerShell:
+
+```bat
+start /wait liminal-xiu --classic
+```
+
+```powershell
+Start-Process liminal-xiu --classic -NoNewWindow -Wait
+```
+
+These variables are read at the start:
+
+| Variable | What it does |
+| --- | --- |
+| `LIMINAL_XIU_STATE=FOLDER` | keeps [settings](#where-the-settings-are) in that folder |
+| `LIMINAL_XIU_BACKEND=vulkan` or `gl` | draws only with Vulkan or only with OpenGL. Otherwise Vulkan is tried first |
+| `LIMINAL_XIU_WINDOW=wayland` or `x11` | Linux: which kind of window to open |
+| `RUST_LOG=debug` | writes more into the [log](#when-something-does-not-work) |
+
+[All switches](USAGE.md#liminal-xiu) are on a page of their own, also those that draw a picture without a window.
+
+## When something does not work
+
+- **No window, or a wrong picture.** Try the other way of drawing: set `LIMINAL_XIU_BACKEND` to `gl`, or to `vulkan`.
+  On Linux also try `LIMINAL_XIU_WINDOW=x11`. `liminal-xiu --classic` needs no graphics driver.
+- **Is it a setting?** Start Xiu with an empty folder for its settings. Your own stay as they are.
+
+  ```sh
+  LIMINAL_XIU_STATE="$PWD/xiu-trial" liminal-xiu
+  ```
+
+  ```powershell
+  $env:LIMINAL_XIU_STATE = "$PWD\xiu-trial"; liminal-xiu
+  ```
+
+- **The text is gone and typing does nothing.** The text is hidden. Click the circle at the top left or press
+  `` Ctrl+Shift+` ``.
+- **The text stands askew.** Press `Ctrl+Shift+0`.
+- **A key does something else than you expect.** `keyscan` in Root shows what the key sends. Under **Menu**,
+  **Sessions & Preferences**, **Keyboard** is a picture of the layout.
+- **An SSH tab says that the key was refused.** Look with `ssh-add -l` whether your agent has the key.
+- **Another computer does not know `xterm-256color`.** That is what Xiu calls itself. Programs there say `unknown
+  terminal type` or `Error opening terminal`, or draw wrongly. Type `export TERM=xterm` there: the keys stay the same,
+  with fewer colours. [For good](CAPABILITIES.md#when-another-computer-does-not-know-the-name), install the package
+  with terminal descriptions (terminfo) there or copy the entry.
+- **`xiu` finds no window.** Is one open, and does it belong to the same account? On Linux, is `XDG_RUNTIME_DIR` set?
+
+On Linux Xiu writes its log to the terminal it was started from. On Windows it has no terminal, so the log is only there
+if you send it to a file. In Command Prompt and in every shell of Linux:
+
+```sh
+liminal-xiu 2> xiu.log
+```
+
+In PowerShell: `Start-Process liminal-xiu -RedirectStandardError xiu.log`
+
+Xiu does not write into it what you type or what programs print. `RUST_LOG=debug` adds more, also from the libraries
+that Xiu uses. Read a log before you send it to somebody. How to report a fault is in the
+[README](../README.md#reporting-a-fault).

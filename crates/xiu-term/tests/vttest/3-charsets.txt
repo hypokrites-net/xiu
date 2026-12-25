@@ -1,0 +1,54 @@
+# vttest menu 3: character sets (SCS, SO/SI, DEC Special Graphics).
+
+== line drawing in g0
+in: \e(0lqk\e(Bx
+screen:
+|┌─┐x
+|
+|
+|
+|
+
+== so and si switch g1 in and out
+in: \e)0a\x0eq\x0fq
+screen:
+|a─q
+|
+|
+|
+|
+
+== graphics leave upper case alone
+in: \e(0ABC
+screen:
+|ABC
+|
+|
+|
+|
+
+== the whole special graphics set
+size: 30x2
+in: \e(0`afgjklmnopqrstuvwxyz{|}~
+screen:
+|◆▒°±┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·
+|
+
+== ris returns to ascii
+in: \e(0\ecq
+screen:
+|q
+|
+|
+|
+|
+
+== uk national set
+diverge: the national sets are off until the program sets mode 42
+in: \e(A#
+screen:
+|£
+|
+|
+|
+|

@@ -1,0 +1,141 @@
+{
+  "version": {
+    "major": 0,
+    "minor": 2
+  },
+  "viewport": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "size": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "background": {
+    "r": 0,
+    "g": 0,
+    "b": 0,
+    "a": 0
+  },
+  "fonts": [
+    {
+      "family": "Liminal Fixed",
+      "postscript_name": "LiminalFixed",
+      "weight": 400,
+      "style": "Normal",
+      "stretch": 100.0,
+      "face_index": 0,
+      "fingerprint": "777703b8f71c3da1329e44aa395365d4ac94ae6831b6a51dde5e935b28eaec14",
+      "source": {
+        "Builtin": "fixed"
+      },
+      "variations": [],
+      "synthesis": {
+        "bold": false,
+        "oblique_degrees": 0.0
+      }
+    }
+  ],
+  "images": [
+    {
+      "url": "urn:sha256:3e7580adfcf841e053de2c80b9135261d6ed7b5d0c94b6c0a89a152042ffc9c3",
+      "media_type": "image/svg+xml",
+      "width": 36,
+      "height": 24,
+      "fingerprint": "3e7580adfcf841e053de2c80b9135261d6ed7b5d0c94b6c0a89a152042ffc9c3"
+    }
+  ],
+  "items": [
+    {
+      "PushStackingContext": {
+        "z_index": 0,
+        "opacity": 1.0
+      }
+    },
+    {
+      "Image": {
+        "image": 0,
+        "rect": {
+          "x": 8.0,
+          "y": 8.0,
+          "width": 36.0,
+          "height": 24.0
+        },
+        "rendering": "Auto"
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 10.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 44.0,
+          "y": 32.0
+        },
+        "glyphs": [
+          {
+            "id": 76,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 101,
+            "x": 10.0,
+            "y": 0.0
+          },
+          {
+            "id": 97,
+            "x": 20.0,
+            "y": 0.0
+          },
+          {
+            "id": 102,
+            "x": 30.0,
+            "y": 0.0
+          }
+        ],
+        "text": "Leaf",
+        "clusters": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 10.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 84.0,
+          "y": 32.0
+        },
+        "glyphs": [
+          {
+            "id": 32,
+            "x": 0.0,
+            "y": 0.0
+          }
+        ],
+        "text": " ",
+        "clusters": [
+          0
+        ]
+      }
+    },
+    "PopStackingContext"
+  ]
+}

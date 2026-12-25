@@ -1,0 +1,810 @@
+{
+  "version": {
+    "major": 0,
+    "minor": 2
+  },
+  "viewport": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "size": {
+    "width": 160.0,
+    "height": 156.0
+  },
+  "background": {
+    "r": 0,
+    "g": 0,
+    "b": 0,
+    "a": 0
+  },
+  "fonts": [
+    {
+      "family": "Liminal Fixed",
+      "postscript_name": "LiminalFixed",
+      "weight": 400,
+      "style": "Normal",
+      "stretch": 100.0,
+      "face_index": 0,
+      "fingerprint": "777703b8f71c3da1329e44aa395365d4ac94ae6831b6a51dde5e935b28eaec14",
+      "source": {
+        "Builtin": "fixed"
+      },
+      "variations": [],
+      "synthesis": {
+        "bold": false,
+        "oblique_degrees": 0.0
+      }
+    }
+  ],
+  "images": [],
+  "items": [
+    {
+      "PushStackingContext": {
+        "z_index": 0,
+        "opacity": 1.0
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 8.0,
+          "y": 112.0,
+          "width": 144.0,
+          "height": 17.0
+        },
+        "color": {
+          "r": 228,
+          "g": 233,
+          "b": 239,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 8.0,
+          "y": 19.1
+        },
+        "glyphs": [
+          {
+            "id": 84,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 114,
+            "x": 9.0,
+            "y": 0.0
+          },
+          {
+            "id": 97,
+            "x": 18.0,
+            "y": 0.0
+          },
+          {
+            "id": 105,
+            "x": 27.0,
+            "y": 0.0
+          },
+          {
+            "id": 108,
+            "x": 36.0,
+            "y": 0.0
+          },
+          {
+            "id": 115,
+            "x": 45.0,
+            "y": 0.0
+          }
+        ],
+        "text": "Trails",
+        "clusters": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 68.0,
+          "y": 19.1
+        },
+        "glyphs": [
+          {
+            "id": 87,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 101,
+            "x": 9.0,
+            "y": 0.0
+          },
+          {
+            "id": 115,
+            "x": 18.0,
+            "y": 0.0
+          },
+          {
+            "id": 116,
+            "x": 27.0,
+            "y": 0.0
+          }
+        ],
+        "text": "West",
+        "clusters": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 8.0,
+          "y": 25.0,
+          "width": 48.0,
+          "height": 17.0
+        },
+        "color": {
+          "r": 55,
+          "g": 90,
+          "b": 136,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 255,
+          "g": 255,
+          "b": 255,
+          "a": 255
+        },
+        "origin": {
+          "x": 14.0,
+          "y": 35.9
+        },
+        "glyphs": [
+          {
+            "id": 69,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 97,
+            "x": 9.0,
+            "y": 0.0
+          },
+          {
+            "id": 115,
+            "x": 18.0,
+            "y": 0.0
+          },
+          {
+            "id": 116,
+            "x": 27.0,
+            "y": 0.0
+          }
+        ],
+        "text": "East",
+        "clusters": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 8.0,
+          "y": 49.700005
+        },
+        "glyphs": [
+          {
+            "id": 69,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 97,
+            "x": 9.0,
+            "y": 0.0
+          },
+          {
+            "id": 115,
+            "x": 18.0,
+            "y": 0.0
+          },
+          {
+            "id": 116,
+            "x": 27.0,
+            "y": 0.0
+          },
+          {
+            "id": 32,
+            "x": 36.0,
+            "y": 0.0
+          },
+          {
+            "id": 109,
+            "x": 45.0,
+            "y": 0.0
+          },
+          {
+            "id": 97,
+            "x": 54.0,
+            "y": 0.0
+          },
+          {
+            "id": 112,
+            "x": 63.0,
+            "y": 0.0
+          }
+        ],
+        "text": "East map",
+        "clusters": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ]
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 8.0,
+          "y": 52.0,
+          "width": 57.0,
+          "height": 17.0
+        },
+        "color": {
+          "r": 228,
+          "g": 233,
+          "b": 239,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 14.0,
+          "y": 63.5
+        },
+        "glyphs": [
+          {
+            "id": 84,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 111,
+            "x": 9.0,
+            "y": 0.0
+          },
+          {
+            "id": 111,
+            "x": 18.0,
+            "y": 0.0
+          },
+          {
+            "id": 108,
+            "x": 27.0,
+            "y": 0.0
+          },
+          {
+            "id": 115,
+            "x": 36.0,
+            "y": 0.0
+          }
+        ],
+        "text": "Tools",
+        "clusters": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 8.0,
+          "y": 77.3
+        },
+        "glyphs": [
+          {
+            "id": 78,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 69,
+            "x": 9.0,
+            "y": 0.0
+          }
+        ],
+        "text": "NE",
+        "clusters": [
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 26.0,
+          "y": 77.3
+        },
+        "glyphs": [
+          {
+            "id": 32,
+            "x": 0.0,
+            "y": 0.0
+          }
+        ],
+        "text": " ",
+        "clusters": [
+          0
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 8.0,
+          "y": 88.100006
+        },
+        "glyphs": [
+          {
+            "id": 77,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 97,
+            "x": 9.0,
+            "y": 0.0
+          },
+          {
+            "id": 112,
+            "x": 18.0,
+            "y": 0.0
+          }
+        ],
+        "text": "Map",
+        "clusters": [
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 8.0,
+          "y": 98.90001
+        },
+        "glyphs": [
+          {
+            "id": 72,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 105,
+            "x": 9.0,
+            "y": 0.0
+          },
+          {
+            "id": 108,
+            "x": 18.0,
+            "y": 0.0
+          },
+          {
+            "id": 108,
+            "x": 27.0,
+            "y": 0.0
+          }
+        ],
+        "text": "Hill",
+        "clusters": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 8.0,
+          "y": 109.700005
+        },
+        "glyphs": [
+          {
+            "id": 78,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 111,
+            "x": 9.0,
+            "y": 0.0
+          },
+          {
+            "id": 116,
+            "x": 18.0,
+            "y": 0.0
+          },
+          {
+            "id": 101,
+            "x": 27.0,
+            "y": 0.0
+          },
+          {
+            "id": 115,
+            "x": 36.0,
+            "y": 0.0
+          }
+        ],
+        "text": "Notes",
+        "clusters": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 14.0,
+          "y": 123.50001
+        },
+        "glyphs": [
+          {
+            "id": 40,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 8722,
+            "x": 9.0,
+            "y": 0.0
+          },
+          {
+            "id": 41,
+            "x": 18.0,
+            "y": 0.0
+          },
+          {
+            "id": 32,
+            "x": 27.0,
+            "y": 0.0
+          },
+          {
+            "id": 67,
+            "x": 36.0,
+            "y": 0.0
+          },
+          {
+            "id": 97,
+            "x": 45.0,
+            "y": 0.0
+          },
+          {
+            "id": 109,
+            "x": 54.0,
+            "y": 0.0
+          },
+          {
+            "id": 112,
+            "x": 63.0,
+            "y": 0.0
+          }
+        ],
+        "text": "(−) Camp",
+        "clusters": [
+          0,
+          1,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 9.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 16.0,
+          "y": 141.30002
+        },
+        "glyphs": [
+          {
+            "id": 87,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 97,
+            "x": 9.0,
+            "y": 0.0
+          },
+          {
+            "id": 116,
+            "x": 18.0,
+            "y": 0.0
+          },
+          {
+            "id": 101,
+            "x": 27.0,
+            "y": 0.0
+          },
+          {
+            "id": 114,
+            "x": 36.0,
+            "y": 0.0
+          }
+        ],
+        "text": "Water",
+        "clusters": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      }
+    },
+    "PopStackingContext"
+  ],
+  "accessibility": [
+    {
+      "node": 17,
+      "role": "tablist",
+      "name": "Trails",
+      "bounds": {
+        "x": 8.0,
+        "y": 8.0,
+        "width": 144.0,
+        "height": 44.4
+      },
+      "focused": false,
+      "selected": null,
+      "expanded": null
+    },
+    {
+      "node": 41,
+      "role": "tab",
+      "name": "West",
+      "bounds": {
+        "x": 62.0,
+        "y": 8.0,
+        "width": 48.0,
+        "height": 16.800001
+      },
+      "focused": false,
+      "selected": false,
+      "expanded": null
+    },
+    {
+      "node": 43,
+      "role": "tab",
+      "name": "East",
+      "bounds": {
+        "x": 8.0,
+        "y": 24.800001,
+        "width": 48.0,
+        "height": 16.800001
+      },
+      "focused": false,
+      "selected": true,
+      "expanded": null
+    },
+    {
+      "node": 22,
+      "role": "tabpanel",
+      "name": "East",
+      "bounds": {
+        "x": 8.0,
+        "y": 41.600002,
+        "width": 144.0,
+        "height": 10.800001
+      },
+      "focused": false,
+      "selected": null,
+      "expanded": null
+    },
+    {
+      "node": 26,
+      "role": "button",
+      "name": "Tools",
+      "bounds": {
+        "x": 8.0,
+        "y": 52.4,
+        "width": 144.0,
+        "height": 16.800001
+      },
+      "focused": false,
+      "selected": null,
+      "expanded": false
+    },
+    {
+      "node": 30,
+      "role": "img",
+      "name": "Northeast",
+      "bounds": {
+        "x": 8.0,
+        "y": 69.200005,
+        "width": 18.0,
+        "height": 10.800001
+      },
+      "focused": false,
+      "selected": null,
+      "expanded": null
+    },
+    {
+      "node": 32,
+      "role": "complementary",
+      "name": "side",
+      "bounds": {
+        "x": 8.0,
+        "y": 80.00001,
+        "width": 144.0,
+        "height": 21.600002
+      },
+      "focused": false,
+      "selected": null,
+      "expanded": null
+    },
+    {
+      "node": 34,
+      "role": "list",
+      "name": "api-cards",
+      "bounds": {
+        "x": 8.0,
+        "y": 101.600006,
+        "width": 144.0,
+        "height": 46.4
+      },
+      "focused": false,
+      "selected": null,
+      "expanded": null
+    },
+    {
+      "node": 58,
+      "role": "button",
+      "name": "Camp",
+      "bounds": {
+        "x": 8.0,
+        "y": 112.40001,
+        "width": 144.0,
+        "height": 16.800001
+      },
+      "focused": false,
+      "selected": null,
+      "expanded": true
+    }
+  ]
+}

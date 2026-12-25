@@ -1,0 +1,111 @@
+# vttest menu 11: xterm and ISO 6429 additions (REP, SU, SD, HPR, VPR, ECH, DECSTR, RIS, SGR 2/3/8/9, alternate
+# screens).
+
+== rep
+in: a\e[3b
+screen:
+|aaaa
+|
+|
+|
+|
+
+== su
+in: 1\r\n2\r\n3\r\n4\r\n5\e[2S
+screen:
+|3
+|4
+|5
+|
+|
+
+== sd
+in: 1\r\n2\r\n3\r\n4\r\n5\e[2T
+screen:
+|
+|
+|1
+|2
+|3
+
+== su in the region
+in: 1\r\n2\r\n3\r\n4\r\n5\e[2;4r\e[S
+screen:
+|1
+|3
+|4
+|
+|5
+
+== hpr
+in: \e[3aX
+screen:
+|   X
+|
+|
+|
+|
+
+== vpr
+in: \e[2eX
+screen:
+|
+|
+|X
+|
+|
+
+== ech
+in: \e#8\e[1;3H\e[4X
+screen:
+|EE    EEEE
+|EEEEEEEEEE
+|EEEEEEEEEE
+|EEEEEEEEEE
+|EEEEEEEEEE
+cursor: 0,2
+
+== decstr restores wrap and replace
+in: \e[?7l\e[4h\e[!pabcdefghijk
+screen:
+|abcdefghij
+|k
+|
+|
+|
+
+== ris clears and homes
+in: abc\e[3;3H\ec
+screen:
+|
+|
+|
+|
+|
+cursor: 0,0
+
+== sgr faint italic invisible strike
+in: \e[2mA\e[0;3mB\e[0;8mC\e[0;9mD
+attr: 0,0,faint
+attr: 0,1,italic
+attr: 0,2,invisible
+attr: 0,3,strike
+
+== 1049 saves the cursor and the main screen
+in: abc\e[?1049hxyz\e[2;2H\e[?1049l
+screen:
+|abc
+|
+|
+|
+|
+cursor: 0,3
+
+== 47 switches without clearing on the way back
+in: abc\e[?47hxyz\e[?47l
+screen:
+|abc
+|
+|
+|
+|

@@ -1,0 +1,198 @@
+# Nothing here asks for a secret, and the token can only read the repository. Every action is pinned by its commit; the
+# version behind it says which one that is.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # no GPU here, and no test opens a window; only the tests of the Linux pty start a shell
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --no-default-features --all-targets --locked -- -D warnings
+      # the tests write no settings or caches of the account
+      - run: cargo test --workspace --locked --no-fail-fast
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/xiu-cache
+          LOCALAPPDATA: ${{ runner.temp }}/xiu-local-app-data
+      - run: cargo test --workspace --no-default-features --locked --no-fail-fast
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/xiu-cache
+          LOCALAPPDATA: ${{ runner.temp }}/xiu-local-app-data
+      - if: runner.os == 'Linux'
+        run: cargo test -p xiu-pty --test real_pty --locked -- --ignored
+
+  tree:
+    name: Texts, notices and licences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tools
+      - run: python3 tools/remove_marks.py --check
+      - run: python3 tools/check_public_tree.py
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - name: THIRD-PARTY-NOTICES.md fits the libraries
+        run: |
+          mkdir -p target
+          cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-gnu > target/linux.json
+          cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > target/windows.json
+          cargo run -p xiu-package --locked -- notices --check THIRD-PARTY-NOTICES.md --cargo-lock Cargo.lock \
+            --linux target/linux.json --windows target/windows.json
+
+  # the newest cargo-deny, since it has to read today's list of known weaknesses
+  deny:
+    name: Known weaknesses and licences of the libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - run: cargo install --locked cargo-deny
+      - run: cargo deny --locked check advisories bans licenses sources
+
+  # the pictures of the terminal and of the page set, drawn by Mesa's software drivers
+  pixels:
+    name: Pixels (${{ matrix.os }}, ${{ matrix.backend }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        backend: [vulkan, gl]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      XIU_GPU_REQUIRED: "1"
+      XIU_DRAW_GOLDENS_REQUIRED: "1"
+      LIMINAL_XIU_BACKEND: ${{ matrix.backend }}
+      GALLIUM_DRIVER: llvmpipe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - name: Install Mesa and select lavapipe
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libegl1 libegl-mesa0 libgl1-mesa-dri
+          dpkg-query -W mesa-vulkan-drivers libegl-mesa0 libgl1-mesa-dri
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test -f "${icds[0]}"
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+      - name: Build Windows test executables
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # Cargo lays test executables out per crate (target/debug/build/<crate>/<hash>/out), not in
+        # target/debug/deps: record each one's folder, so the drivers go beside every test executable.
+        run: |
+          $exes = cargo test -p xiu-glyphs -p xiu-draw -p xiu-render -p xiu-app --locked --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.executable } | ForEach-Object { $_.executable }
+          if ($LASTEXITCODE -ne 0) { throw "test build failed" }
+          $dirs = @($exes | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
+          if ($dirs.Count -eq 0) { throw "no test executables" }
+          $dirs | Set-Content "$env:RUNNER_TEMP/test-dirs.txt"
+          $dirs | ForEach-Object { Write-Host "test folder: $_" }
+      - name: Install Mesa beside the Windows tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MESA_VERSION: 25.2.8
+          MESA_SHA256: e47cfe0be35f0c40c3d488c0e965d10656154ed55cfdfe4f4d79d4395672dc02
+          VULKAN_RT_VERSION: 1.4.335.0
+          VULKAN_RT_SHA256: 4f856da356ffb1c16fbfc792cae70f6e6873680e6b62bc132b9d7131cbc97fe2
+        run: |
+          $mesa = "$env:RUNNER_TEMP/mesa"
+          $archive = "$env:RUNNER_TEMP/mesa.7z"
+          $version = $env:MESA_VERSION
+          Invoke-WebRequest "https://github.com/pal1000/mesa-dist-win/releases/download/$version/mesa3d-$version-release-msvc.7z" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:MESA_SHA256) { throw "Mesa checksum mismatch" }
+          7z x $archive "-o$mesa" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Mesa extraction failed" }
+          $icd = (Get-Item "$mesa/x64/lvp_icd.x86_64.json").FullName
+          "VK_DRIVER_FILES=$icd" >> $env:GITHUB_ENV
+          # The runner is elevated, and the Vulkan loader ignores VK_DRIVER_FILES in an elevated
+          # process: register lavapipe in this throwaway VM's registry as well.
+          $drivers = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
+          if (!(Test-Path $drivers)) { New-Item -Path $drivers -Force | Out-Null }
+          New-ItemProperty -Path $drivers -Name $icd -Value 0 -PropertyType DWord -Force | Out-Null
+          $dirs = Get-Content "$env:RUNNER_TEMP/test-dirs.txt"
+          foreach ($dir in $dirs) { Copy-Item "$mesa/x64/opengl32.dll","$mesa/x64/libgallium_wgl.dll" -Destination $dir }
+          Write-Host "Mesa $version, ICD $icd"
+
+          # The runner's own vulkan-1.dll is older and skips VK_DRIVER_FILES; an app-local loader beside
+          # each test executable is found first.
+          if ($env:LIMINAL_XIU_BACKEND -eq 'vulkan') {
+            $version = $env:VULKAN_RT_VERSION
+            $zip = "$env:RUNNER_TEMP/vulkan-runtime.zip"
+            Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/VulkanRT-X64-$version-Components.zip" -OutFile $zip
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:VULKAN_RT_SHA256) { throw "Vulkan Runtime checksum mismatch" }
+            $runtime = "$env:RUNNER_TEMP/vulkan-runtime"
+            Expand-Archive $zip -DestinationPath $runtime
+            $loader = @(Get-ChildItem $runtime -Recurse -File -Filter "vulkan-1.dll" | Where-Object { $_.Directory.Name -eq "x64" })
+            if ($loader.Count -ne 1) { throw "Expected one x64 Vulkan loader" }
+            foreach ($dir in $dirs) { Copy-Item -LiteralPath $loader[0].FullName -Destination $dir }
+            Write-Host "Installed app-local Vulkan loader $version"
+          }
+      # the same packages as above, or Cargo builds other executables than those that Mesa lies beside;
+      # the page set is in xiu-app
+      - run: cargo test -p xiu-glyphs -p xiu-draw -p xiu-render -p xiu-app --locked --no-fail-fast -- --nocapture
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/xiu-cache
+          LOCALAPPDATA: ${{ runner.temp }}/xiu-local-app-data
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: pictures-${{ matrix.os }}-${{ matrix.backend }}
+          path: target/xiu-draw-failures/
+          if-no-files-found: ignore
+
+  # `rust-version` in Cargo.toml is what the README names as the lowest Rust
+  lowest-rust:
+    name: The lowest Rust
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          lowest=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          grep -F "Rust $lowest or newer" README.md
+          rustup toolchain install "$lowest" --profile minimal
+          cargo "+$lowest" check --workspace --all-targets --locked

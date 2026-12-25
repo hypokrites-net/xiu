@@ -1,0 +1,43 @@
+[package]
+name = "xiu-cli"
+description = "Console client for a running Liminal Xiu window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "xiu"
+path = "src/main.rs"
+
+# the icon in the program is read as in the other one
+[[test]]
+name = "icon"
+path = "../xiu-app/tests/icon.rs"
+
+[dependencies]
+xiu-command = { path = "../xiu-command" }
+
+[build-dependencies]
+# the icon that build.rs puts into the program
+png.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
