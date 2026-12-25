@@ -81,7 +81,7 @@ fn send_at(x: &mut Xiu<()>, frame: (Camera, Grid), event: WindowEvent, now: u64)
 #[test]
 fn keyboard_choices_stay_under_flat_hits_and_dismissing_restores_a_settled_turn() {
     let mut x = window(Harness::new(Kind::Linux).tab);
-    x.switch_surface();
+    x.switch_root();
     finish(&mut x, FrameOutcome::Presented);
     let flat = frame(Pose::FLAT);
     send(&mut x, flat, moved((300., 150.)));
@@ -138,13 +138,13 @@ fn held_or_missed_tab_cannot_report_a_root_or_hidden_grid_or_scroll_an_unseen_ta
         if hidden {
             x.shell.as_mut().unwrap().set_overlay(false);
         } else {
-            x.switch_surface();
+            x.switch_root();
         }
         finish(&mut x, FrameOutcome::Presented);
         if hidden {
             x.shell.as_mut().unwrap().set_overlay(true);
         } else {
-            x.switch_surface();
+            x.switch_root();
         }
         tab.with(|s| s.term.advance(b"\x1b[?1002h\x1b[?1006h"));
         send(&mut x, flat, button(ElementState::Pressed));
@@ -216,7 +216,7 @@ fn fractional_scene_wheel_neither_drains_program_notches_nor_refreshes_before_id
     assert!(!x.motion.refresh);
     assert!(x.motion.tick(90 + WHEEL_IDLE_MS));
     assert!(x.motion.refresh && x.motion.wheel_idle.is_none());
-    x.switch_surface();
+    x.switch_root();
     for _ in 0..2 {
         assert!(x.scene_wheel(MouseScrollDelta::LineDelta(0., 100.), 20, false, 300));
         assert_eq!(x.scene.pose().distance(), xiu_core::scene::NEAREST);
@@ -337,8 +337,8 @@ fn changing_mouse_owner_or_losing_capture_does_not_resume_a_stale_turn() {
                 },
             ),
             "tab" => {
-                x.switch_surface();
-                x.switch_surface();
+                x.switch_root();
+                x.switch_root();
                 assert!(x.presented_tab.is_none());
                 finish(&mut x, FrameOutcome::Presented);
             }
@@ -358,7 +358,7 @@ fn changing_mouse_owner_or_losing_capture_does_not_resume_a_stale_turn() {
 fn font_reflow_invalidates_drag_and_resizes_hidden_ptys_before_new_hits() {
     let first = Harness::new(Kind::Linux);
     let mut x = window(first.tab);
-    x.select_id(0);
+    x.select_id(ROOT);
     let second = Harness::numbered(x.surfaces.tabs.push("shell://", "Shell"), Kind::Conpty);
     x.surfaces.attach(second.tab);
     x.select_id(2);
@@ -1334,7 +1334,7 @@ fn selection_scroll_stops_on_release_focus_switch_close_mouse_mode_alt_resize_an
         match reason {
             "release" => send(&mut x, shown, button(ElementState::Released)),
             "focus" => x.focus_lost(),
-            "tab" => x.switch_surface(),
+            "tab" => x.switch_root(),
             "close" => x.retire(x.surfaces.tabs.as_ref().unwrap().id),
             "mouse" => tab.with(|s| s.term.advance(b"\x1b[?1002h")),
             "alt" => tab.with(|s| s.term.advance(b"\x1b[?1049h")),

@@ -12,8 +12,12 @@ file.
 
 ## What opens
 
-- When the window opens, each profile of the startup list gets a tab, in this order. A name can be there several times.
-  Without a list the default profile opens once. If one cannot start, the others still do. If none can, Root is there.
+- When the window opens, its [console](GUIDE.md#the-console) starts with the default profile: its shell, folder, colours
+  and font. If that profile is no shell on this computer, such as an `ssh://` one, the console runs the shell of your
+  account and only looks like the profile.
+- Then each profile of the startup list gets a tab in front of the console, in this order. A name can be there several
+  times, also that of the default profile. Without a list no tab opens, except for a default profile that the console
+  cannot run. If one cannot start, the others still do. If nothing can, Root is there.
 - An empty address line opens the default profile, a name opens that profile. An address such as `shell://` opens a tab
   without a profile, with the settings Xiu came with.
 - A tab keeps what it was opened with. `Enter` on a tab that failed or ended starts the same again, even if the profile

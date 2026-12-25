@@ -27,12 +27,11 @@ impl Platform {
 pub struct KeyContext {
     pub platform: Platform,
     pub shown: bool,
-    pub tab_exists: bool,
+    /// A tab or the console is in front, and not Root.
     pub tab_front: bool,
     pub page: bool,
     pub exclusive: bool,
     pub alternate: bool,
-    pub confirm_close: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +48,10 @@ pub enum TabKey {
     Toggle,
     Switch,
     Select(usize),
+    /// To the window's own terminal, which has no tab.
+    Console,
+    /// To Root, Xiu's own command line, and back from there.
+    Commands,
     NewTab,
     Address,
     Paste,
@@ -129,6 +132,7 @@ const CTRL: ModifiersState = ModifiersState::CONTROL;
 const SHIFT: ModifiersState = ModifiersState::SHIFT;
 const BOTH: ModifiersState = CTRL.union(SHIFT);
 const NONE: ModifiersState = ModifiersState::empty();
+const CTRL_ALT: ModifiersState = CTRL.union(ModifiersState::ALT);
 
 const OWN_KEYS: &[(ModifiersState, Position, TabKey, Scope)] = &[
     (
@@ -148,6 +152,9 @@ const OWN_KEYS: &[(ModifiersState, Position, TabKey, Scope)] = &[
     (CTRL, Physical("Digit7"), TabKey::Select(7), Always),
     (CTRL, Physical("Digit8"), TabKey::Select(8), Always),
     (CTRL, Physical("Digit9"), TabKey::Select(9), Always),
+    // With Shift in place of Alt it is the oldest line, as in other terminals.
+    (CTRL_ALT, Logical("Home"), TabKey::Console, Always),
+    (BOTH, Letter("x", "KeyX"), TabKey::Commands, Always),
     (BOTH, Physical("Digit0"), TabKey::ResetScene, Always),
     (BOTH, Letter("w", "KeyW"), Close, Always),
     (BOTH, Letter("v", "KeyV"), Paste, Always),
@@ -258,7 +265,7 @@ pub fn route_tab_key(key: &Stroke, ctx: KeyContext, has_selection: impl Fn() -> 
             Consumed
         }
     };
-    if own == Some(Toggle) && (!ctx.shown || ctx.tab_exists || !ctx.exclusive) {
+    if own == Some(Toggle) {
         return once(Toggle);
     }
     // A symbol can be clicked over hidden text too. A scan of the keys in Root reads its key.
@@ -271,15 +278,18 @@ pub fn route_tab_key(key: &Stroke, ctx: KeyContext, has_selection: impl Fn() -> 
         return Consumed;
     }
     if !ctx.exclusive
-        && let Some(action @ (TabKey::Select(_) | TabKey::NewTab)) = own
+        && let Some(
+            action @ (TabKey::Select(_)
+            | TabKey::Console
+            | TabKey::Commands
+            | TabKey::NewTab
+            | Close),
+        ) = own
     {
         return once(action);
     }
-    if ctx.tab_exists && own == Some(Switch) {
+    if own == Some(Switch) {
         return once(Switch);
-    }
-    if ctx.confirm_close && !ctx.exclusive && own == Some(Close) {
-        return once(Close);
     }
     // The window's own, in Root as in a tab.
     if !ctx.exclusive
@@ -318,12 +328,10 @@ mod tests {
         KeyContext {
             platform,
             shown: true,
-            tab_exists: true,
             tab_front: true,
             page: false,
             exclusive: false,
             alternate: false,
-            confirm_close: false,
         }
     }
 
@@ -341,6 +349,8 @@ mod tests {
                 // The other three are the buttons of a window, as a frame of the system has them.
                 TabKey::Control(_) => continue,
                 Switch | TabKey::Select(_) | Close => "tab",
+                TabKey::Console => "console",
+                TabKey::Commands => "root",
                 TabKey::NewTab => "new-tab",
                 Paste => "paste",
                 CopySelection => "copy",
@@ -356,6 +366,45 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "missing shortcut commands: {missing:?}");
+    }
+
+    #[test]
+    fn the_console_and_the_commands_of_xiu_have_keys_that_take_none_from_scrolling() {
+        let tab = tab(Platform::native());
+        let route = |k: &Stroke, ctx| route_tab_key(k, ctx, || false);
+        let home = key("Home", "Home", CTRL_ALT);
+        let commands = key("KeyX", "X", BOTH);
+        let root = KeyContext {
+            tab_front: false,
+            ..tab
+        };
+        // Also over a full-screen program, and in Root.
+        let alternate = KeyContext {
+            alternate: true,
+            ..tab
+        };
+        for ctx in [tab, root, alternate] {
+            assert_eq!(route(&home, ctx), TabKey::Console);
+            assert_eq!(route(&commands, ctx), TabKey::Commands);
+        }
+        // A program that was given the keyboard has them all, and hidden text takes none.
+        let exclusive = KeyContext {
+            exclusive: true,
+            ..tab
+        };
+        let hidden = KeyContext {
+            shown: false,
+            ..tab
+        };
+        for key in [&home, &commands] {
+            assert_eq!(route(key, exclusive), TabKey::Program);
+            assert_eq!(route(key, hidden), Consumed);
+        }
+        let top = key("Home", "Home", BOTH);
+        assert_eq!(route(&top, tab), TabKey::Scroll(Motion::Top));
+        for (code, logical, mods) in [("Home", "Home", CTRL), ("KeyX", "x", CTRL)] {
+            assert_eq!(route(&key(code, logical, mods), tab), TabKey::Program);
+        }
     }
 
     const SYMBOL_KEYS: [(&str, Symbol); 4] = [
@@ -383,8 +432,8 @@ mod tests {
             let control = TabKey::Control(symbol);
             let plain = key(name, name, NONE);
             assert_eq!(plain.symbol(), Some(symbol));
-            // A tab, a program that fills the screen, Root with and without tabs, hidden text
-            // (a page is seen then), and hidden text while Root reads the keys.
+            // A tab, a program that fills the screen, Root, hidden text (a page is seen then), and
+            // hidden text while Root reads the keys.
             for ctx in [
                 tab,
                 KeyContext {
@@ -392,10 +441,6 @@ mod tests {
                     ..tab
                 },
                 root,
-                KeyContext {
-                    tab_exists: false,
-                    ..root
-                },
                 hidden,
                 KeyContext {
                     exclusive: true,
@@ -743,31 +788,16 @@ mod tests {
                 route(KeyContext { page: true, ..root }, &switch),
                 TabKey::Page
             );
-            assert_eq!(
-                route(
-                    KeyContext {
-                        tab_exists: false,
-                        ..root
-                    },
-                    &switch
-                ),
-                TabKey::Root
-            );
             switch.pressed = false;
             assert_eq!(route(root, &switch), Consumed);
         }
         let close = key("KeyW", "w", BOTH);
-        assert_eq!(route(root, &close), TabKey::Root);
-        assert_eq!(
-            route(
-                KeyContext {
-                    confirm_close: true,
-                    ..root
-                },
-                &close
-            ),
-            Close
-        );
+        assert_eq!(route(root, &close), Close);
+        let scan = KeyContext {
+            exclusive: true,
+            ..root
+        };
+        assert_eq!(route(scan, &close), TabKey::Root);
     }
 
     #[test]

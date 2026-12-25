@@ -338,7 +338,7 @@ fn tab_chord_takes_precedence_and_cancels_a_held_press() {
     let mut k = stroke("Tab", "Tab");
     k.mods = ModifiersState::CONTROL;
     assert_eq!(x.route_stroke(&k, false, false), TabKey::Switch);
-    x.switch_surface();
+    x.cycle(false, true);
     assert!(x.shown());
     assert_eq!(x.surfaces.front, Front::Tab);
     assert!(x.html_pointer(&mouse(ElementState::Released), 1));
@@ -347,6 +347,23 @@ fn tab_chord_takes_precedence_and_cancels_a_held_press() {
             .iter()
             .any(|r| r.name == "Berry" && r.selected == Some(true))
     );
+}
+
+#[test]
+fn the_keys_of_the_console_and_of_root_leave_a_page() {
+    let tmp = Folder::new();
+    let ctrl = ModifiersState::CONTROL;
+    for (code, logical, mods, want) in [
+        ("Home", "Home", ctrl | ModifiersState::ALT, TabKey::Console),
+        ("KeyX", "X", ctrl | ModifiersState::SHIFT, TabKey::Commands),
+    ] {
+        let mut x = window(&tmp, PAGE, 1.);
+        assert!(!x.shown());
+        let mut k = stroke(code, logical);
+        k.mods = mods;
+        assert_eq!(x.route_stroke(&k, false, false), want);
+        assert!(x.shown());
+    }
 }
 
 #[test]

@@ -3,6 +3,7 @@
 This guide is for somebody who has just built Xiu ([how](../README.md#building)). It has these parts:
 
 - [First start](#first-start)
+- [The console](#the-console)
 - [Tabs](#tabs)
 - [Root, Xiu's own command line](#root-xius-own-command-line)
 - [Profiles](#profiles)
@@ -21,8 +22,8 @@ This guide is for somebody who has just built Xiu ([how](../README.md#building))
 
 ## First start
 
-Start `liminal-xiu`. A window opens with one tab, and in it your shell: Windows PowerShell on Windows, the shell of your
-account on Linux.
+Start `liminal-xiu`. A window opens with your shell in it: Windows PowerShell on Windows, the shell of your account on
+Linux. This is [the console](#the-console) of the window. What you open beside it gets a [tab](#tabs).
 
 At the top left are four symbols and a word. Each symbol has a key, if your keyboard has it:
 
@@ -82,7 +83,26 @@ manager. If neither the window nor any profile was see-through when Xiu started,
 Wayland nothing more is needed. Windows may show a plain colour in place of the blur while another window has the keys.
 Xiu has no blur on Linux; some desktops can blur windows themselves.
 
+## The console
+
+Every window has one terminal of its own, the console. It runs the shell of your default profile, is there from the
+start and stays as long as the window. It has no tab and no number, and `Ctrl+Shift+W` does not close it. If you want
+several shells in it, run `tmux` or the like there.
+
+**Go to the console** with a click on `λ` at the left of [the row of tabs](#the-row-of-tabs), with `Ctrl+Alt+Home`, or
+with `Ctrl+Tab` past the first or the last tab. While it is in front, the `λ` is bold on a red ground. Its state shows
+when the mouse rests on `λ`, and a right click shows its address too.
+
+**When its shell ends**, the console says so, and `Enter` starts it again. When you close the last tab, the console is
+in front, and the window stays open.
+
+If your default profile is no shell on this computer, such as an `ssh://` address, the console runs the shell of your
+account with the colours and the font of that profile. If no profile is set to open with the window, the default one
+then opens in a tab.
+
 ## Tabs
+
+A tab is a session that you started or connected to: a shell, a program, WSL or another computer.
 
 **Open a tab** with `Ctrl+Shift+T`, a click on `+` in the row of tabs, or **New tab…** in a menu. The address line then
 takes the place of the row, with your profiles beside it. `Enter` on the empty line opens your default profile. `Esc` or
@@ -101,8 +121,8 @@ a click elsewhere brings the row back. Or type one of these first:
 A window holds up to 64 tabs. A new tab starts in the folder of its profile, or in your home folder, not in the folder
 of the tab you were in.
 
-**Change tabs** with a click, with `Ctrl+Tab`, or with `Ctrl+1` to `Ctrl+9`. The tab `λ` at the left is
-[Root](#root-xius-own-command-line).
+**Change tabs** with a click, with `Ctrl+Tab`, or with `Ctrl+1` to `Ctrl+9`. The first tab is number 1. The `λ` at the
+left is no tab: it goes to [the console](#the-console).
 
 **Rename a tab** with a right click on it and **Rename…**. Without the mouse press `Ctrl+Shift+F6`, move to the tab with
 `Tab`, then press `F2` and type the name. Or type `tab rename 2 build` in Root.
@@ -117,14 +137,16 @@ closes at once. If a program still runs, Xiu asks:
 
 Tabs with WSL or SSH always ask, because Xiu cannot see what runs there. If you leave the shell on Windows while
 programs that it started still run, Xiu names them and asks whether to close them too. Closing the window goes through
-its tabs one by one with the same questions.
+its tabs one by one with the same questions, and then asks for the console.
 
 **When a program ends or cannot start**, the tab stays and says so. `Enter` starts it again.
 
 ### The row of tabs
 
-The row shows `λ` at the left, then each tab with its number and its name. The number is the one of `Ctrl+1` to
-`Ctrl+9`. The selected tab stands on a block of its own colour. `+` behind the last tab opens a new one.
+The row shows `λ` at the left, the button of [the console](#the-console), then each tab with its number and its name. The
+number is the one of `Ctrl+1` to `Ctrl+9`. The selected tab stands on a block of its own colour; while the console is in
+front, the ground of `λ` is red and no tab is selected. `+` behind the last tab opens a new one. Without a tab the row
+has only `λ`, `+` and its right side.
 
 **The row is the last line of the window.** If you want it below the strip at the top, choose `top` for **Row of tabs**
 under **Sessions & Preferences**, or type `row at top` in Root. `row at bottom` brings it back. Xiu keeps the choice.
@@ -180,13 +202,19 @@ the tabs around the selected one.
 
 ## Root, Xiu's own command line
 
-Click `λ`. Root is not a shell. It takes commands for Xiu itself; `help` lists them, and `Tab` completes them. `Up` and
-`Down` bring back earlier lines, `PgUp` and `PgDn` scroll. Lines that you paste into Root are run.
+Choose **Commands of Xiu** under **Menu** or in the menu of `λ`, press `Ctrl+Shift+X`, or type `xiu root` in a shell of
+the window. `Ctrl+Shift+X` again goes back to where you were. Root is not a shell. It takes commands for Xiu itself;
+`help` lists them, and `Tab` completes them. `Up` and `Down` bring back earlier lines, `PgUp` and `PgDn` scroll. Lines
+that you paste into Root are run.
+
+You can give the commands of the first table without going to Root: write `xiu` in front of them in the console or in a
+tab, as in `xiu row at top`.
 
 | Command | What it does |
 | --- | --- |
 | `help`, `help tab` | lists the commands, or explains one |
-| `tab` | lists the tabs. Also `tab 2`, `tab next`, `tab prev`, `tab new shell://`, `tab close 2`, `tab rename 2 build` |
+| `console`, `root` | goes to [the console](#the-console), to Root |
+| `tab` or `tab list` | lists the console by its name, then the tabs by their numbers. Also `tab 2`, `tab next`, `tab prev`, `tab new shell://`, `tab close 2`, `tab rename 2 build` |
 | `open ssh://me@server` | opens an address in a new tab |
 | `profile` | shows and changes [profiles](#profiles) |
 | `scheme list`, `scheme set ball`, `scheme set none` | the moving picture behind the text: `ball`, `mystify` or none |
@@ -200,7 +228,8 @@ Click `λ`. Root is not a shell. It takes commands for Xiu itself; `help` lists 
 | `backend` | says what draws the window |
 | `version` | the version of Xiu |
 
-These work in Root only:
+These work in Root only. Where one takes the number of a tab, `console` in its place means the console, as in
+`copy console`:
 
 | Command | What it does |
 | --- | --- |
@@ -213,7 +242,7 @@ These work in Root only:
 | `clear-tab 2` | empties the screen and the history of tab 2 |
 | `osc52 2 on`, `osc52 2 off` | lets programs in tab 2 write to the clipboard, or not |
 | `open-link 2 ADDRESS`, `reveal-link 2 ADDRESS` | opens a link of tab 2, or shows a file in its folder |
-| `clear`, `echo`, `whoami`, `root` | small helpers |
+| `clear`, `echo`, `whoami` | small helpers |
 | `exit` | closes the window |
 
 ## Profiles
@@ -222,7 +251,7 @@ A profile is a named set of settings for a tab. There is one at the start, `defa
 **Sessions & Preferences**. The arrows move, `Enter` changes a setting, and `Esc` goes back. In the first row the left
 and right arrows change the profile, and `Enter` opens the page for font and size.
 
-The same works in Root. From a tab, write `xiu` in front, and quotes around a value of several words, as in
+The same works in Root. In the console or a tab, write `xiu` in front, and quotes around a value of several words, as in
 `xiu profile set work font "DejaVu Sans Mono"`:
 
 ```text
@@ -251,8 +280,8 @@ profile delete work
 | `letter-spacing` | `0` to `16` | `0` |
 | `padding` | `0` to `64`, the space around the text | `6` |
 | `opacity` | `30` to `100` per cent, how [solid](#a-see-through-window) the window is while such a tab is in front | as the window |
-| `default` | `on` makes this the profile for new tabs | |
-| `startup` | the profiles that open with the window, such as `work,work,default`. There is one such list, whichever profile you name | the default profile, once |
+| `default` | `on` makes this the profile for new tabs, and from the next start for [the console](#the-console) | |
+| `startup` | the profiles that open in tabs with the window, in front of the console, such as `work,work,default`. There is one such list, whichever profile you name | none: the console alone |
 
 `-` as the value empties `program`, `args`, `folder`, `scheme`, `font`, `size`, `opacity` and `startup`. For the others
 give the value you want.
@@ -319,8 +348,10 @@ place counts.
 | --- | --- |
 | `Ctrl+Shift+T` | open the address line for a new tab |
 | `Ctrl+Shift+W` | close the tab |
-| `Ctrl+Tab`, `Ctrl+Shift+Tab` | next and previous tab, Root included |
+| `Ctrl+Tab`, `Ctrl+Shift+Tab` | next and previous tab; past the last and the first one the console |
 | `Ctrl+1` to `Ctrl+9` | tab 1 to 9 |
+| `Ctrl+Alt+Home` | [the console](#the-console) |
+| `Ctrl+Shift+X` | [Root](#root-xius-own-command-line), and back |
 | `` Ctrl+Shift+` `` | hide or show the text. It is the key left of `1` |
 | `Ctrl+Shift+F6` | [use the window without the mouse](#the-window-without-the-mouse) |
 | `F13`, `F14`, `F15`, `F16` | the four [symbols at the top left](#first-start): hide or show the text, minimise, maximise, close the window |
@@ -360,7 +391,7 @@ program gets every key until it lets go.
 
 | Keys | What they do |
 | --- | --- |
-| `Tab`, `Shift+Tab` | go through the buttons, an open search, the tabs with their crosses, and `+`; while the address line is open, through the buttons and that line |
+| `Tab`, `Shift+Tab` | go through the buttons, an open search, `λ`, the tabs with their crosses, and `+`; while the address line is open, through the buttons and that line |
 | arrows, `Home`, `End`, `PgUp`, `PgDn` | move among the buttons, or among the tabs |
 | `Enter`, `Space` | press what is marked |
 | `F2` on a tab | rename it |
@@ -533,8 +564,8 @@ If you need something else, type `ssh` in an ordinary tab. There it works as in 
 
 ## The program xiu
 
-`xiu` gives a command to an open window. In a tab it talks to the window and the tab it is in. The commands are those of
-the first table under [Root](#root-xius-own-command-line):
+`xiu` gives a command to an open window. In a tab it talks to the window and the tab it is in, and in the console to
+the window of the console. The commands are those of the first table under [Root](#root-xius-own-command-line):
 
 ```sh
 xiu tab new shell://

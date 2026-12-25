@@ -243,6 +243,20 @@ pub fn builtins() -> Registry {
         Act,
         opacity,
     );
+    add(
+        &["root"],
+        "goes to the commands of Xiu, its own command line",
+        "root",
+        Act,
+        |ctx, args, out| go(ctx, args, out, TabRequest::Root),
+    );
+    add(
+        &["console"],
+        "goes to the console, the window's terminal that has no tab",
+        "console",
+        Act,
+        |ctx, args, out| go(ctx, args, out, TabRequest::Console),
+    );
     registry
 }
 
@@ -250,12 +264,16 @@ pub fn builtins() -> Registry {
 /// In particular, neither the wire Context nor a pasted newline is a viewer gesture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalAction {
-    Root,
     NewTab,
     Preferences,
     Keyboard,
+    /// In the tab of this number, or in the console, which is [`CONSOLE`].
     Terminal(usize, TerminalAction),
 }
+
+/// The console among the numbers of the tabs, which begin at one. No number that is typed means it: its name does.
+pub const CONSOLE: usize = 0;
+const CONSOLE_NAME: &str = "console";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalAction {
@@ -313,7 +331,7 @@ impl LocalCommand {
                 _ => Err(usage),
             };
         };
-        let tab = number(first).ok_or(usage)?;
+        let tab = terminal(first).ok_or(usage)?;
         let action = match (&self.arguments, tail) {
             (Arguments::Tab(action), []) => action.clone(),
             (Arguments::Choice(choices), [word]) => choices
@@ -361,12 +379,6 @@ pub fn local_commands() -> impl Iterator<Item = LocalCommand> {
     };
     [
         entry(
-            &["root"],
-            "shows the root terminal",
-            "root",
-            Arguments::None(LocalAction::Root),
-        ),
-        entry(
             &["new-tab"],
             "opens the address line for a new tab",
             "new-tab",
@@ -387,62 +399,67 @@ pub fn local_commands() -> impl Iterator<Item = LocalCommand> {
         entry(
             &["copy"],
             "copies the selection in tab N",
-            "copy <n>",
+            "copy <n|console>",
             Tab(Copy),
         ),
         entry(
             &["paste"],
             "pastes the clipboard in tab N",
-            "paste <n>",
+            "paste <n|console>",
             Tab(Paste),
         ),
         entry(
             &["select-all"],
             "selects all text in tab N",
-            "select-all <n>",
+            "select-all <n|console>",
             Tab(SelectAll),
         ),
-        entry(&["find"], "opens search in tab N", "find <n>", Tab(Find)),
+        entry(
+            &["find"],
+            "opens search in tab N",
+            "find <n|console>",
+            Tab(Find),
+        ),
         entry(
             &["mark"],
             "starts keyboard selection in tab N",
-            "mark <n>",
+            "mark <n|console>",
             Tab(Mark),
         ),
         entry(
             &["clear-tab"],
             "clears the display in tab N",
-            "clear-tab <n>",
+            "clear-tab <n|console>",
             Tab(Clear),
         ),
         entry(
             &["open-link"],
             "opens a web link through tab N",
-            "open-link <n> <url>",
+            "open-link <n|console> <url>",
             Link(OpenLink),
         ),
         entry(
             &["reveal-link"],
             "reveals a file through tab N",
-            "reveal-link <n> <file-url>",
+            "reveal-link <n|console> <file-url>",
             Link(RevealLink),
         ),
         entry(
             &["osc52"],
             "allows or blocks clipboard writes from tab N",
-            "osc52 <n> on|off",
+            "osc52 <n|console> on|off",
             Choice(OSC52),
         ),
         entry(
             &["zoom"],
             "changes the font size in tab N",
-            "zoom <n> in|out|reset",
+            "zoom <n|console> in|out|reset",
             Choice(ZOOM),
         ),
         entry(
             &["scroll"],
             "moves through history in tab N",
-            "scroll <n> up|down|page-up|page-down|top|bottom",
+            "scroll <n|console> up|down|page-up|page-down|top|bottom",
             Choice(SCROLL),
         ),
     ]
@@ -547,7 +564,7 @@ fn times(ctx: &mut dyn Context, args: &[String], _: &mut dyn Output) -> Result {
     Ok(Status::Done)
 }
 
-const TAB_USAGE: &str = "tab [<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]";
+const TAB_USAGE: &str = "tab [list|<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]";
 
 pub const PROFILE_USAGE: &str =
     "profile list|show <name>|set <name> <field> <value>|new <name> [<url>]|delete <name>";
@@ -604,34 +621,57 @@ pub(crate) fn number(word: &str) -> Option<usize> {
     word.parse().ok().filter(|n| *n != 0)
 }
 
-pub(crate) const TAB_VERBS: [&str; 5] = ["next", "prev", "new", "close", "rename"];
+/// A tab by its number, or the console by its name.
+pub(crate) fn terminal(word: &str) -> Option<usize> {
+    if word == CONSOLE_NAME {
+        Some(CONSOLE)
+    } else {
+        number(word)
+    }
+}
+
+/// To what has no tab, and so no number: the console and Xiu's own command line.
+fn go(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output, to: TabRequest) -> Result {
+    if !args.is_empty() {
+        return wrong();
+    }
+    request(ctx, to, out)
+}
+
+pub(crate) const TAB_VERBS: [&str; 6] = ["list", "next", "prev", "new", "close", "rename"];
+
+/// The console is no tab: it stands first, by its name where a tab has its number.
+fn tab_list(ctx: &mut dyn Context, out: &mut dyn Output) -> Result {
+    let console = ctx.console().map(|info| (CONSOLE_NAME.to_owned(), info));
+    let tabs = ctx.tabs().iter().enumerate();
+    let tabs = tabs.map(|(i, info)| ((i + 1).to_string(), info));
+    for (name, info) in console.into_iter().chain(tabs) {
+        line(
+            out,
+            &format!(
+                "{name}  {}  {}  {}",
+                shown(&info.title),
+                shown(&info.url),
+                info.state
+            ),
+        )?;
+    }
+    if ctx.tabs().is_empty() {
+        line(out, "no tabs")?;
+    }
+    Ok(Status::Done)
+}
 
 fn tab(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
     use TabRequest::*;
     let action = match args {
-        [] => {
-            if ctx.tabs().is_empty() {
-                return line(out, "no tabs");
-            }
-            for (i, info) in ctx.tabs().iter().enumerate() {
-                line(
-                    out,
-                    &format!(
-                        "{}  {}  {}  {}",
-                        i + 1,
-                        shown(&info.title),
-                        shown(&info.url),
-                        info.state
-                    ),
-                )?;
-            }
-            return Ok(Status::Done);
-        }
+        [] => return tab_list(ctx, out),
+        [verb] if verb == "list" => return tab_list(ctx, out),
         [verb, ..]
             if verb.starts_with(char::is_alphabetic) && !TAB_VERBS.contains(&verb.as_str()) =>
         {
             return wrong_because(
-                "unknown verb; say next, prev, new, close, rename or a tab number".into(),
+                "unknown verb; say list, next, prev, new, close, rename or a tab number".into(),
             );
         }
         [arg] if arg == "next" => Some(Next),

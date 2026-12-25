@@ -84,7 +84,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// The menu of a block in the row, at the row's edge: it opens away from the row.
     pub(super) fn open_tab_menu(&mut self, id: u64) {
         let lines = match id {
-            0 => vec!["Root".into()],
+            CONSOLE => {
+                let console = self.surfaces.tabs.console_info();
+                vec!["Console".into(), console.state.into(), console.url]
+            }
             _ => match self.surfaces.tab_lines(id) {
                 Some(lines) => lines,
                 None => return,
@@ -118,6 +121,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     pub(super) fn tab_choice(&mut self, id: u64, choice: Action) {
         self.pointer.focus = controls::Focus::default();
         match choice {
+            Action::Root => self.select_id(ROOT),
             Action::NewTab => self.ask_address(),
             Action::RenameTab => self.ask_name(id),
             Action::CloseTab => self.close_child(id),
@@ -159,7 +163,6 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return;
         }
         match action {
-            Root => self.select_id(0),
             Preferences => self.open_preferences(),
             Keyboard => {
                 self.keyboard.page.open_keyboard();
@@ -183,10 +186,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         use crate::tab::scroll::Motion;
         use xiu_command::TerminalAction::*;
         use xiu_core::grid::FontKey;
-        let slot = n
-            .checked_sub(1)
-            .and_then(|i| self.surfaces.tabs.order.get(i))
-            .ok_or("Expected an open tab number (tab lists them)")?;
+        // The console is the first of them, as it is for the command.
+        const { assert!(xiu_command::CONSOLE == 0) };
+        let slot = self.surfaces.tabs.slots().nth(n);
+        let slot = slot.ok_or("Expected an open tab number (tab lists them)")?;
         let id = slot.id;
         let tab = slot.pty.as_ref().ok_or("Expected a terminal tab")?;
         if tab.widget.is_some()
@@ -399,7 +402,7 @@ mod tests {
             s.term.advance(b"past\r\nline\r\nlive");
         });
         let submit = |x: &mut Xiu<()>, line: &str| {
-            x.select_id(0);
+            x.select_id(ROOT);
             let shell = x.shell.as_mut().unwrap();
             shell.key(xiu_core::shell::Key::Text(line.into()));
             let action = shell.submit_local().unwrap();
@@ -423,6 +426,16 @@ mod tests {
         submit(&mut x, "paste 2");
         assert!(x.surfaces.message.as_ref().unwrap().contains("tab number"));
         assert!(h.writes.try_recv().is_err());
+        // The console has a name in place of a number.
+        x.select_id(CONSOLE);
+        let console = Harness::numbered(CONSOLE, Kind::Linux);
+        x.surfaces.attach(console.tab);
+        let state = x.surfaces.tabs.as_ref().unwrap().state.clone();
+        state.with(|s| s.term.advance(b"of the window"));
+        submit(&mut x, "select-all console");
+        assert_eq!(x.surfaces.active_id(), CONSOLE);
+        submit(&mut x, "copy console");
+        assert_eq!(x.clipboard.text().unwrap().trim_end(), "of the window");
         submit(&mut x, "keyboard");
         assert!(x.keyboard.page.scanning());
         submit(&mut x, "preferences");
@@ -477,7 +490,7 @@ mod tests {
             |_, _, surfaces| surfaces.find.as_ref().unwrap().bar(),
         );
         assert!(matches!(frame, FrameInput::Tab(bar) if bar.contains("cat|  1/1")));
-        x.switch_surface();
+        x.switch_root();
         assert!(x.surfaces.find.is_none());
     }
 }

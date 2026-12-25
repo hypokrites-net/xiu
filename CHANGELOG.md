@@ -4,6 +4,9 @@
 
 - A version has four numbers now, `MAJOR.MINOR.SUB.REVISION`, and a letter for an alpha: an odd third number is a build in
   development, an even one a release, and the fourth counts the builds. `1.0.1.8a` is one after 1.0.0a.
+- The window has a console of its own, your shell without a tab: `λ` at the left of the row or `Ctrl+Alt+Home` goes
+  there, and is red while it is in front. The row holds only the sessions you open, closing the last one leaves the
+  window open, and Xiu's command line is under **Commands of Xiu** in the menu, `Ctrl+Shift+X` or `xiu root`.
 - The ground of the window can be see-through, from 100 % (solid, as before) down to 30 %, with `Ctrl+Shift+PgUp` and
   `Ctrl+Shift+PgDn`, the new command `opacity`, the settings, or a value of a profile. Letters and menus keep their full
   strength, and hard-to-read text gets more ground under it. Windows 11 can blur what is behind.

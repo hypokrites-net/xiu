@@ -125,6 +125,34 @@ impl Starter for OnceStarter {
     }
 }
 
+/// Each start is the next one's. After the last there is nothing to start.
+pub(crate) struct Turns(Vec<OnceStarter>, AtomicUsize);
+
+impl Turns {
+    pub(crate) fn new(all: impl IntoIterator<Item = OnceStarter>) -> Self {
+        let mut all: Vec<_> = all.into_iter().collect();
+        all.push(OnceStarter::unavailable());
+        Self(all, AtomicUsize::new(0))
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.1.load(Ordering::SeqCst)
+    }
+}
+
+impl Starter for Turns {
+    fn start(
+        &self,
+        tab: Option<u64>,
+        size: Size,
+        folder: &str,
+        args: &[String],
+    ) -> Result<Started, StartError> {
+        let at = self.1.fetch_add(1, Ordering::SeqCst);
+        self.0[at.min(self.0.len() - 1)].start(tab, size, folder, args)
+    }
+}
+
 pub(crate) struct Ports {
     output: Sender<Vec<u8>>,
     ready: Receiver<()>,
@@ -678,9 +706,9 @@ fn show_once_opens_the_first_child_and_ignores_other_ids() {
         ],
         || starter.calls(),
     );
-    assert!(surfaces.get_mut(0).is_none());
-    assert!(surfaces.get_mut(2).is_none());
-    assert_eq!(surfaces.get_mut(1).unwrap().id, 1);
+    // The console alone, and no tab.
+    assert!(surfaces.get_mut(1).is_none());
+    assert_eq!(surfaces.get_mut(CONSOLE).unwrap().id, CONSOLE);
 }
 
 struct FailSession(OnceStarter);
@@ -707,7 +735,7 @@ fn removal_and_successful_restart_release_the_registry_session() {
     received(&ports.closed);
     let session = surfaces.tabs.as_ref().unwrap().session.clone();
     assert_eq!(Arc::strong_count(&session), 3);
-    surfaces.remove_tab(1);
+    surfaces.remove_tab(CONSOLE);
     assert_eq!(Arc::strong_count(&session), 1);
     drop(session);
     received(&new_ports.closed);
@@ -1238,7 +1266,10 @@ fn a_failed_reader_leaves_a_terminal_that_can_be_read_ended_and_started_again() 
     );
     let text = screen(&h.tab);
     assert!(text.starts_with("kept text\n"), "{text}");
-    assert!(text.contains("Xiu failed on this tab's output"), "{text}");
+    assert!(
+        text.contains("Xiu failed on this terminal's output"),
+        "{text}"
+    );
     h.tab.state.with(|s| {
         assert!(s.scroll.anchor.is_none());
         assert!(
@@ -1418,12 +1449,10 @@ mod clipboard {
         KeyContext {
             platform,
             shown: true,
-            tab_exists: true,
             tab_front: true,
             page: false,
             exclusive: false,
             alternate: false,
-            confirm_close: false,
         }
     }
 

@@ -2,6 +2,7 @@
 //! lock, publish after presentation, never diff across focus boundaries.
 //! [`tree`] is what a provider reads, [`build`] makes it from a frame and
 //! [`act`] carries out what is asked of it.
+use super::tabs::ROOT;
 use super::widget_input::Owner;
 use super::{Surfaces, TermExtras, WakeSender, Xiu};
 use crate::keyboard_page::Choice;
@@ -47,9 +48,10 @@ pub(crate) enum Key {
     /// The search field of a tab.
     Find(u64),
     Tabs,
-    /// A tab, or λ for zero.
+    /// A tab, or λ for the console.
     Tab(u64),
     CloseTab(u64),
+    /// The text of a tab, of the console or of Root.
     Document(u64),
     #[cfg(feature = "page")]
     Html(u64, Option<u32>),
@@ -479,7 +481,7 @@ impl Surfaces {
     fn lives(&self, key: Key) -> bool {
         match key {
             Key::Tab(id) | Key::CloseTab(id) | Key::Document(id) => {
-                id == 0 || self.tabs.order.iter().any(|s| s.id == id)
+                id == ROOT || self.tabs.slots().any(|s| s.id == id)
             }
             Key::Find(id) => self.has_find(id),
             Key::Window | Key::Control(_) | Key::Tabs | Key::Input | Key::NewTab => true,
@@ -683,7 +685,7 @@ mod tests {
         present(&mut x);
         assert_eq!(x.surfaces.access.builds(), builds);
         assert!(x.surfaces.access.take_events().is_empty());
-        x.select_id(0);
+        x.select_id(ROOT);
         present(&mut x);
         assert!(x.surfaces.access.snapshot().is_none());
         assert_eq!(x.surfaces.access.builds(), builds);

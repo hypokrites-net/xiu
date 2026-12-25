@@ -461,7 +461,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.pointer.focus = controls::Focus::default();
         match action {
             Bar::Select(id) => self.select_id(id),
-            Bar::Close(0) => {}
+            // λ is no tab.
+            Bar::Close(CONSOLE) => {}
             Bar::Close(id) => self.close_child(id),
             Bar::Menu(id) => self.open_tab_menu(id),
             // What is typed already stays.

@@ -1,6 +1,7 @@
 //! Xiu's local window: "Liminal 修", smaller than the screen, where it was last left (or 2/3 of the
-//! work area, centred), drawn with Vulkan or else OpenGL; its surface shows a native terminal tab
-//! or the root line shell. The tab starts on first show. Root stays available through Ctrl+Tab and
+//! work area, centred), drawn with Vulkan or else OpenGL; its surface shows the window's own
+//! console, a native terminal without a tab, or the terminal of a tab, or Root, the line shell.
+//! The console starts on first show. Root stays available through Ctrl+Shift+X and the menu, and
 //! carries host notices. The window follows resizes and the monitor's scale, and keeps its place
 //! for the next run when closed (by its close button or `exit`). Behind the text the animation
 //! moves (`xiu_core::mystify`): while it runs each presented frame asks for the next, paced to the
@@ -65,7 +66,7 @@ use crate::keyboard::{Keyboard, Route, Stroke};
 use crate::recover::{EXIT_LIMIT, Rebuild, Watchdog, guarded};
 use crate::tab::shutdown::{Budget, Sessions, Shutdown};
 use crate::tab::{
-    StartError, Starter, SystemStarter, Tab,
+    CONSOLE, StartError, Starter, SystemStarter, Tab,
     io::{self, CloseAction, CloseTarget},
 };
 use crate::{account, monitors, notice, os};
@@ -99,7 +100,7 @@ mod tabs;
 mod viewer;
 mod visuals;
 use scene_input::{PresentedTab, SceneMotion};
-use tabs::Tabs;
+use tabs::{ROOT, Tabs};
 
 /// The exit code when neither Vulkan nor OpenGL could draw.
 pub const EXIT_NO_RENDERER: i32 = 2;
@@ -112,8 +113,10 @@ const FIRST_FRAME_RETRY: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Front {
+    /// Xiu's own command line.
     #[default]
     Root,
+    /// The terminal of a tab, or the console.
     Tab,
 }
 
@@ -1090,8 +1093,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             for tab in self
                 .surfaces
                 .tabs
-                .order
-                .iter_mut()
+                .slots_mut()
                 .filter_map(|s| s.pty.as_mut())
             {
                 tab.resize(now, size);
@@ -1161,23 +1163,23 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn reveal_close_notice(&mut self) -> bool {
-        if let Some(id) = self.surfaces.tabs.order.iter_mut().find_map(|s| {
+        let told = self.surfaces.tabs.slots_mut().find_map(|s| {
             s.pty
                 .as_mut()
                 .is_some_and(Tab::take_close_notice)
                 .then_some(s.id)
-        }) {
+        });
+        if let Some(id) = told {
             self.select_id(id);
-            return true;
         }
-        false
+        told.is_some()
     }
 
     fn transfer_owner(&mut self) {
         let active = self.tab_visible();
         self.surfaces
             .blink
-            .retain_tab(if active { self.surfaces.active_id() } else { 0 });
+            .retain_tab(active.then(|| self.surfaces.active_id()));
         self.surfaces
             .access
             .retain_focus((self.focused && active).then(|| self.surfaces.active_id()));
@@ -1261,7 +1263,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn tell_in_root(&mut self, lines: &[String]) {
-        self.select_id(0);
+        self.select_id(ROOT);
         self.keyboard.dismiss();
         if let Some(shell) = &mut self.shell {
             shell.scroll_by(-(shell.scrolled() as isize));
@@ -1890,10 +1892,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let alternate = alternate && self.surfaces.mark.is_none();
         let ctx = KeyContext {
             shown: self.shown() || self.keyboard.page.active(),
-            tab_exists: self.surfaces.tabs.current().is_some(),
             tab_front: self.surfaces.front == Front::Tab,
             page: self.keyboard.page.active(),
-            confirm_close: self.surfaces.tabs.current().is_some(),
             exclusive,
             alternate,
             platform: crate::input::Platform::native(),
@@ -1918,6 +1918,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 TabKey::Toggle
                     | TabKey::Switch
                     | TabKey::Select(_)
+                    | TabKey::Console
+                    | TabKey::Commands
                     | TabKey::Close
                     | TabKey::Control(_)
             ) {
@@ -1944,6 +1946,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         | TabKey::NewTab
                         | TabKey::Switch
                         | TabKey::Select(_)
+                        | TabKey::Console
+                        | TabKey::Commands
                         | TabKey::Control(_)
                 ))
         {
@@ -1990,8 +1994,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
-    fn switch_surface(&mut self) {
-        self.cycle(false, true);
+    /// To Root, and from there back to where one was: the console or a tab.
+    fn switch_root(&mut self) {
+        let back = self.surfaces.tabs.selected();
+        self.select_id(if self.surfaces.front == Front::Root {
+            back
+        } else {
+            ROOT
+        });
     }
 
     fn open_menu(&mut self) {
@@ -2030,7 +2040,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 if !self.shown() {
                     self.toggle_overlay(event_loop);
                 }
-                self.select_id(0);
+                self.select_id(ROOT);
             }
             Some(menu::Action::NewTab) => {
                 if !self.shown() {
@@ -2221,11 +2231,15 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.follow_overlay();
             }
             TabKey::Switch => {
-                if stroke.mods.shift_key() {
-                    self.cycle(true, true);
-                } else {
-                    self.switch_surface();
-                }
+                self.cycle(stroke.mods.shift_key(), true);
+                self.after(event_loop, Effect::Redraw);
+            }
+            TabKey::Console => {
+                self.select_id(CONSOLE);
+                self.after(event_loop, Effect::Redraw);
+            }
+            TabKey::Commands => {
+                self.switch_root();
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::Select(n) => {
@@ -2317,7 +2331,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         || stroke.mods.control_key()
                         || stroke.logical == "Insert")
                 {
-                    shell.set_tabs(self.surfaces.tabs.summaries());
+                    self.surfaces.tabs.tell(shell);
                 }
                 let effect = match self.keyboard.route(shell, &stroke, now) {
                     Route::Taken(effect) => effect,
@@ -2967,7 +2981,7 @@ pub(crate) mod tests {
         let h = Harness::new(Kind::Linux);
         for mut x in [empty_ui(WakeSender::new((), |_, _| true)), ui(h.tab)] {
             let id = x.surfaces.active_id();
-            let shown = id != 0;
+            let shown = id != ROOT;
             x.shell.as_mut().unwrap().set_overlay(shown);
             x.open_menu();
             let choice = menu::activate(x.surfaces.menu.as_mut().unwrap(), 3);
@@ -3247,8 +3261,8 @@ pub(crate) mod tests {
                     x.ime_event(Ime::Disabled);
                 }
                 "switch" => {
-                    x.switch_surface();
-                    x.switch_surface();
+                    x.switch_root();
+                    x.switch_root();
                 }
                 "blur" => x.focus_lost(),
                 "commit" => {
@@ -3479,7 +3493,7 @@ pub(crate) mod tests {
             tab.status(),
             Some("writer failed: this tab takes no more input")
         );
-        x.select_id(0);
+        x.select_id(ROOT);
         let view = x.keyboard.view(x.shell.as_ref().unwrap(), 2);
         let told = |r: &&xiu_core::shell::ViewRow| {
             r.text.contains("Tab 1: the test shell tab's writer failed")
@@ -3548,7 +3562,7 @@ pub(crate) mod tests {
         for on_worker_wake in [false, true] {
             let h = Harness::new(Kind::Linux);
             let mut x = ui(h.tab);
-            x.switch_surface();
+            x.switch_root();
             assert_eq!(x.surfaces.front, Front::Root);
             x.shell.as_mut().unwrap().set_overlay(false);
             let tab = x.surfaces.tabs.as_mut().unwrap();
@@ -3573,7 +3587,7 @@ pub(crate) mod tests {
                 x.route_stroke(&stroke("Enter", "Enter"), false, false),
                 TabKey::Widget
             );
-            x.switch_surface();
+            x.switch_root();
             x.sync_surfaces();
             assert_eq!(x.surfaces.front, Front::Root);
             assert!(x.surfaces.owner().is_none());
@@ -3690,19 +3704,19 @@ pub(crate) mod tests {
             ] {
                 assert_eq!(x.route_stroke(key, true, false), want);
             }
-            x.switch_surface();
+            x.switch_root();
             assert_eq!(
                 x.surfaces.owner(),
                 (scope == Owner::Window).then_some(scope)
             );
-            x.switch_surface();
+            x.switch_root();
             assert_eq!(x.surfaces.owner(), Some(scope));
         }
         x.answer_widget(4, MenuOutcome::Activate(menu::Action::Cancel));
         let plain = || Menu::new(menu::Identity::Menu, vec![], vec![], 0);
         x.surfaces.menu = Some(plain());
         assert_eq!(x.route_stroke(&paste, false, false), TabKey::Widget);
-        x.switch_surface();
+        x.switch_root();
         assert!(x.surfaces.menu.is_none());
         x.surfaces.menu = Some(plain());
         x.focus_lost();
@@ -3711,7 +3725,8 @@ pub(crate) mod tests {
         assert_eq!(h.forced.load(std::sync::atomic::Ordering::SeqCst), 0);
         x.surfaces.remove_tab(1);
         x.surfaces.menu = Some(plain());
-        assert_eq!(x.route_stroke(&switch, false, false), TabKey::Widget);
+        // Without any tab the console is still there to go to.
+        assert_eq!(x.route_stroke(&switch, false, false), TabKey::Switch);
     }
 
     #[test]

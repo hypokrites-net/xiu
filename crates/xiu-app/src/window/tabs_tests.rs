@@ -1,9 +1,9 @@
 use super::*;
-use crate::tab::tests::{Harness, OnceStarter, stand_in};
+use crate::tab::tests::{Harness, OnceStarter, Turns, stand_in};
 use crate::window::address::Bar;
 use crate::window::tests::{empty_ui, recv, stroke, ui};
 use winit::event::{ElementState::*, MouseButton};
-use xiu_command::TabRequest::*;
+use xiu_command::TabRequest::{Rename, Select};
 use xiu_core::shell::Key;
 use xiu_pty::lifecycle::Kind;
 use xiu_term::ViewerAction;
@@ -152,10 +152,279 @@ fn desktop(starter: &dyn Starter) -> Launchers<'_> {
     }
 }
 
+/// A window whose console runs in `tab`, and no session yet.
+fn with_console(tab: Tab) -> Xiu<()> {
+    let mut x = empty_ui(WakeSender::new((), |_, _| true));
+    x.surfaces.attempted = true;
+    x.surfaces.front = Front::Tab;
+    x.surfaces.attach(tab);
+    x.transfer_owner();
+    x
+}
+
+#[test]
+fn the_console_has_no_tab_and_stays_when_a_tab_is_closed_and_when_the_last_one_goes() {
+    let h = Harness::numbered(CONSOLE, Kind::Linux);
+    let mut x = with_console(h.tab);
+    let absent = OnceStarter::unavailable();
+    let host = desktop(&absent);
+    let tabs = |x: &Xiu<()>| x.surfaces.tabs.order.len();
+    assert_eq!((tabs(&x), x.surfaces.active_id()), (0, CONSOLE));
+
+    // Nothing that closes a tab closes it.
+    let mut close = stroke("KeyW", "W");
+    close.mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    assert_eq!(x.route_stroke(&close, false, false), TabKey::Close);
+    type Closing<'a> = &'a dyn Fn(&mut Xiu<()>);
+    let ways: [Closing; 3] = [
+        &|x| assert!(!x.request_next_close(CloseTarget::Tab)),
+        &|x| x.tab_request(TabRequest::Close(None), true, &host),
+        &|x| x.close_child(CONSOLE),
+    ];
+    for way in ways {
+        x.surfaces.message = None;
+        way(&mut x);
+        assert_eq!(
+            x.surfaces.message.as_deref(),
+            Some("The console stays as long as the window")
+        );
+        let tab = x.surfaces.tabs.as_ref().unwrap();
+        assert_eq!((tab.id, tab.status()), (CONSOLE, None));
+    }
+    assert!(h.closed.try_recv().is_err());
+
+    // The first session is number 1, and it stands before the console.
+    let (starter, _ports) = stand_in(Kind::Linux, std::io::sink());
+    x.open_address("shell://", false, true, &desktop(&starter));
+    assert_eq!((tabs(&x), x.surfaces.active_id()), (1, 1));
+    x.tab_request(TabRequest::Console, true, &host);
+    assert_eq!(x.surfaces.active_id(), CONSOLE);
+    x.tab_request(Select(1), true, &host);
+    assert_eq!(x.surfaces.active_id(), 1);
+    // It goes, and the console is in front. The window does not close.
+    x.close_child(1);
+    let closed = x.poll_tabs(6000, &mut false, &mut None).unwrap();
+    assert_eq!(closed, (1, CloseTarget::Tab));
+    x.retire(1);
+    assert_eq!((tabs(&x), x.surfaces.active_id()), (0, CONSOLE));
+    assert_eq!(x.surfaces.front, Front::Tab);
+    assert!(!x.window_closing() && h.closed.try_recv().is_err());
+
+    // Its shell ends: Enter starts another, in the same place.
+    h.output.send(Vec::new()).unwrap();
+    h.exit.send(xiu_pty::Ended::Exit(0)).unwrap();
+    while !x.surfaces.tabs.as_ref().unwrap().ended() {
+        recv(&h.wakes);
+        x.tab_wake(CONSOLE);
+    }
+    assert_eq!(x.surfaces.tabs.console_info().state, "ended");
+    let (again, _ports) = stand_in(Kind::Linux, std::io::sink());
+    assert!(x.program_stroke(0, &stroke("Enter", "Enter")));
+    x.retry_start(&desktop(&again));
+    assert_eq!(again.calls(), 1);
+    assert_eq!(x.surfaces.tabs.console_info().state, "running");
+    assert_eq!((tabs(&x), x.surfaces.active_id()), (0, CONSOLE));
+}
+
+#[test]
+fn closing_the_window_asks_for_the_console_s_programs_after_those_of_the_tabs() {
+    let h = Harness::numbered(CONSOLE, Kind::Linux);
+    *h.running.lock().unwrap() = None;
+    let mut x = with_console(h.tab);
+    let (starter, _ports) = stand_in(Kind::Linux, std::io::sink());
+    x.open_address("shell://", false, true, &desktop(&starter));
+    // Also with the console in front the tabs go first.
+    x.select_id(CONSOLE);
+    assert!(!x.request_next_close(CloseTarget::Window));
+    assert_eq!(
+        x.poll_tabs(6000, &mut false, &mut None),
+        Some((1, CloseTarget::Window))
+    );
+    x.retire(1);
+    assert!(!x.request_next_close(CloseTarget::Window));
+    assert_eq!(x.surfaces.owner(), Some(Owner::Window));
+    assert_eq!(x.surfaces.active_id(), CONSOLE);
+    assert_eq!(x.surfaces.widget().unwrap().title_lines[0], "Console");
+    x.answer_widget(6001, MenuOutcome::Activate(menu::Action::Cancel));
+    assert!(!x.window_closing() && h.closed.try_recv().is_err());
+    // With a shell that waits there is nothing to ask, and the window can go.
+    *h.running.lock().unwrap() = Some(Vec::new());
+    assert!(!x.request_next_close(CloseTarget::Window));
+    recv(&h.closed);
+    assert_eq!(
+        x.poll_tabs(12000, &mut false, &mut None),
+        Some((CONSOLE, CloseTarget::Window))
+    );
+    x.retire(CONSOLE);
+    assert!(x.request_next_close(CloseTarget::Window));
+}
+
+#[test]
+fn the_window_starts_its_console_and_a_named_profile_opens_in_front_of_it() {
+    let ssh = ["new lab ssh://dev@node.test", "set lab default on"];
+    let cases: [(&[&str], _, &[&str], u64); 5] = [
+        (&["set default size 20"], (1, 0, 0), &[], CONSOLE),
+        (
+            &["new w wsl://", "set w default on", "set w size 20"],
+            (0, 1, 0),
+            &[],
+            CONSOLE,
+        ),
+        // It is no shell of this computer: a session, as it always was. The console looks like it.
+        (&[ssh[0], ssh[1], "set lab size 20"], (1, 0, 1), &["lab"], 1),
+        (
+            &["set default size 20", "set default startup default"],
+            (2, 0, 0),
+            &["default"],
+            1,
+        ),
+        (
+            &[
+                "set default size 20",
+                "new w wsl://",
+                "set default startup w,default",
+            ],
+            (2, 1, 0),
+            &["w", "default"],
+            1,
+        ),
+    ];
+    for (commands, calls, titles, front) in cases {
+        let mut x = with_profiles(commands);
+        let some = || Turns::new((0..2).map(|_| stand_in(Kind::Linux, std::io::sink()).0));
+        let (shell, wsl, ssh) = (some(), some(), some());
+        x.startup(&Launchers {
+            shell: &shell,
+            wsl: &wsl,
+            ssh: &ssh,
+        });
+        let started = (shell.calls(), wsl.calls(), ssh.calls());
+        assert_eq!(started, calls, "{commands:?}");
+        let order = x.surfaces.tabs.order.iter();
+        let order: Vec<_> = order.map(|s| s.title()).collect();
+        assert_eq!(order, titles, "{commands:?}");
+        assert_eq!(x.surfaces.active_id(), front, "{commands:?}");
+        assert_eq!(x.surfaces.message, None, "{commands:?}");
+        assert_eq!(x.surfaces.tabs.console_info().state, "running");
+        x.select_id(CONSOLE);
+        assert_eq!(x.surfaces.console().unwrap().size, 20, "{commands:?}");
+    }
+}
+
+#[test]
+fn the_console_has_the_look_of_a_default_profile_on_another_computer_and_nothing_else_of_it() {
+    let mut x = with_profiles(&[
+        "new lab ssh://dev@node.test",
+        "set lab default on",
+        "set lab scheme mystify",
+        "set lab folder /over/there",
+        "set lab args -4",
+    ]);
+    let (shell, _shell) = stand_in(Kind::Linux, std::io::sink());
+    let (ssh, _ssh) = stand_in(Kind::Linux, std::io::sink());
+    x.startup(&Launchers {
+        shell: &shell,
+        wsl: &shell,
+        ssh: &ssh,
+    });
+    x.select_id(CONSOLE);
+    let shell = x.shell.as_ref().unwrap();
+    assert_eq!(x.surfaces.scheme(shell), Some("mystify"));
+    let console = x.surfaces.tabs.current().unwrap();
+    let profile = console.profile.as_ref().unwrap();
+    assert_eq!(
+        (profile.url.as_str(), profile.folder.as_str()),
+        ("shell://", "")
+    );
+    assert!(profile.args.is_empty());
+    assert_eq!(console.failure, None);
+    assert_eq!(x.surfaces.tabs.console_info().url, "shell://");
+    assert_ne!(x.surfaces.tabs.console_info().title, "lab");
+}
+
+#[test]
+fn the_keys_of_the_console_and_of_root_work_during_a_search_and_while_marking() {
+    let ways: [fn(&mut Xiu<()>); 2] = [Xiu::open_find, Xiu::start_mark];
+    for (i, begin) in ways.into_iter().enumerate() {
+        let mut x = ui(Harness::new(Kind::Linux).tab);
+        begin(&mut x);
+        assert!(
+            x.surfaces.find.is_some() || x.surfaces.mark.is_some(),
+            "{i}"
+        );
+        for (code, logical, mods, want) in [
+            (
+                "Home",
+                "Home",
+                ModifiersState::CONTROL | ModifiersState::ALT,
+                TabKey::Console,
+            ),
+            (
+                "KeyX",
+                "X",
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+                TabKey::Commands,
+            ),
+        ] {
+            let mut key = stroke(code, logical);
+            key.mods = mods;
+            assert_eq!(x.route_stroke(&key, false, false), want, "{i}");
+        }
+    }
+}
+
+#[test]
+fn a_session_that_a_command_opened_before_the_window_was_seen_stays_in_front() {
+    let mut x = with_profiles(&["set default startup default"]);
+    x.shell.as_mut().unwrap().set_overlay(false);
+    let some = || Turns::new((0..3).map(|_| stand_in(Kind::Linux, std::io::sink()).0));
+    let shell = some();
+    let host = desktop(&shell);
+    x.open_address("shell://", false, false, &host);
+    x.startup(&host);
+    assert_eq!(shell.calls(), 1);
+    assert_eq!(x.surfaces.tabs.console_info().state, "not started");
+    x.shell.as_mut().unwrap().set_overlay(true);
+    x.startup(&host);
+    assert_eq!(shell.calls(), 2, "the console, and not the list");
+    assert_eq!(x.surfaces.tabs.console_info().state, "running");
+    assert_eq!(x.surfaces.tabs.order.len(), 1);
+    assert_eq!(x.surfaces.active_id(), 1);
+}
+
+#[test]
+fn root_and_the_console_are_reached_by_commands_and_keys() {
+    let mut x = with_console(Harness::numbered(CONSOLE, Kind::Linux).tab);
+    let (starter, _ports) = stand_in(Kind::Linux, std::io::sink());
+    let host = desktop(&starter);
+    x.open_address("shell://", false, true, &host);
+    run(&mut x, "console", &host);
+    assert_eq!(x.surfaces.active_id(), CONSOLE);
+    x.tab_request(TabRequest::Root, false, &host);
+    assert_eq!(x.surfaces.active_id(), ROOT);
+    // From Root one comes back to where one was, either way.
+    for backwards in [false, true] {
+        x.select_id(ROOT);
+        x.cycle(backwards, true);
+        assert_eq!(x.surfaces.active_id(), CONSOLE);
+    }
+    x.switch_root();
+    assert_eq!(x.surfaces.active_id(), ROOT);
+    x.switch_root();
+    assert_eq!(x.surfaces.active_id(), CONSOLE);
+    // The console is listed, and has no number.
+    run(&mut x, "tab list", &host);
+    let shell = x.shell.as_ref().unwrap();
+    let rows = shell.lines().map(|l| l.text.clone()).collect::<Vec<_>>();
+    let listed = &rows[rows.len() - 2..];
+    assert!(listed[0].trim_start().starts_with("console  "), "{rows:?}");
+    assert!(listed[1].trim_start().starts_with("1  "), "{rows:?}");
+}
+
 fn run(x: &mut Xiu<()>, line: &str, host: &Launchers<'_>) {
-    x.select_id(0);
+    x.select_id(ROOT);
     let shell = x.shell.as_mut().unwrap();
-    shell.set_tabs(x.surfaces.tabs.summaries());
+    x.surfaces.tabs.tell(shell);
     commands::key(&mut x.keyboard, shell, Key::Text(line.into()), 0);
     commands::key(&mut x.keyboard, shell, Key::Enter, 1);
     x.dispatch_editor_tabs(&stroke("Enter", "Enter"), host);
@@ -196,7 +465,7 @@ fn profile_scheme_overrides_stored_window_choice_but_respects_animation_switch()
         Some("mystify")
     );
     assert_eq!(x.animation_time(os::VisualPreferences::default()), None);
-    x.select_id(0);
+    x.select_id(ROOT);
     assert_eq!(x.surfaces.scheme(x.shell.as_ref().unwrap()), Some("ball"));
 }
 
@@ -222,11 +491,15 @@ fn restored_settings_survive_missing_shell_and_retry_with_one_notice() {
         let absent = OnceStarter::unavailable();
         x.startup(&desktop(&absent));
         x.startup(&desktop(&absent));
-        assert_eq!(absent.calls(), 1);
-        assert_eq!(x.surfaces.tabs.order[0].title(), "work");
-        assert_eq!(x.surfaces.tabs.order[0].console.size, size);
+        // The default profile is the console's. Named for the start, it opens in a tab as well.
+        let named = raw.contains("3\twork\twork");
+        assert_eq!(x.surfaces.tabs.order.len(), usize::from(named));
+        assert_eq!(absent.calls(), 1 + usize::from(named));
+        for slot in x.surfaces.tabs.slots() {
+            assert_eq!((slot.title(), slot.console.size), ("work", size));
+        }
         assert_eq!(x.surfaces.front, Front::Root);
-        x.select_id(1);
+        x.select_id(if named { 1 } else { CONSOLE });
         x.retry_start(&desktop(&absent));
         let (available, _ports) = stand_in(Kind::Linux, std::io::sink());
         x.retry_start(&desktop(&available));
@@ -241,7 +514,7 @@ fn restored_settings_survive_missing_shell_and_retry_with_one_notice() {
             s.term.advance(b"\x1b[4S");
             assert_eq!(s.term.scrollback().len(), 2);
         });
-        x.select_id(0);
+        x.select_id(ROOT);
         let shell = x.shell.as_mut().unwrap();
         let text = x
             .keyboard
@@ -310,7 +583,7 @@ fn live_console_follows_the_profile_but_zoom_and_launch_belong_to_each_tab() {
     assert_eq!(x.route_stroke(&key, false, false), TabKey::Consumed);
     assert_eq!(x.surfaces.console(), Some(&expected));
     assert!(x.shell.as_mut().unwrap().take_profile_change().is_none());
-    x.select_id(0);
+    x.select_id(ROOT);
     x.surfaces.zoom(FontKey::Larger);
     assert_eq!(x.surfaces.console(), None);
     x.select_id(2);
@@ -476,7 +749,8 @@ fn startup_preserves_order_repetitions_and_session_layout_without_changing_root(
         "set default scheme ice",
         "set tools startup tools,default,tools",
     ]);
-    let (shell, _a) = stand_in(Kind::Linux, std::io::sink());
+    let shells = [(), ()].map(|_| stand_in(Kind::Linux, std::io::sink()));
+    let shell = Turns::new(shells.map(|(starter, _)| starter));
     let (wsl, _b) = stand_in(Kind::Conpty, std::io::sink());
     let wsl = wsl.with_identity("WSL");
     let host = Launchers {
@@ -489,7 +763,8 @@ fn startup_preserves_order_repetitions_and_session_layout_without_changing_root(
     x.shell.as_mut().unwrap().set_overlay(true);
     x.startup(&host);
     x.startup(&host);
-    assert_eq!((shell.calls(), wsl.calls()), (1, 2));
+    // The console takes the first shell.
+    assert_eq!((shell.calls(), wsl.calls()), (2, 2));
     assert_eq!(
         x.surfaces
             .tabs
@@ -516,7 +791,7 @@ fn startup_preserves_order_repetitions_and_session_layout_without_changing_root(
         assert_eq!(s.term.default_colors().0, [201, 233, 255]);
         assert_eq!(s.term.palette(0), [12, 25, 38]);
     });
-    x.select_id(0);
+    x.select_id(ROOT);
     assert_eq!(x.key_state(2).0, Layout::System);
     assert_eq!(x.surfaces.scheme(x.shell.as_ref().unwrap()), Some("ball"));
     x.select_id(1);
@@ -603,7 +878,13 @@ fn startup_and_commands_have_no_viewer_gesture_but_a_typed_profile_does() {
         x.viewer_actions,
         vec![ViewerAction::Open("https://example.org/".into()); 2]
     );
-    assert_eq!(absent.calls(), 0);
+    // A page is no shell: the console asked for the account's.
+    assert_eq!(absent.calls(), 1);
+    let console = x.surfaces.tabs.console_info();
+    assert_eq!(
+        (console.url.as_str(), console.state),
+        ("shell://", "failed start")
+    );
 }
 
 #[test]
@@ -927,7 +1208,7 @@ fn paste_and_address_gestures_use_the_same_resolver_and_never_reuse_the_viewer()
     let mut x = ui(h.tab);
     let absent = OnceStarter::unavailable();
     let host = desktop(&absent);
-    x.select_id(0);
+    x.select_id(ROOT);
     x.keyboard.paste(
         x.shell.as_mut().unwrap(),
         "open https://example.test/?next=wsl://\ntab new https://example.test/?next=wsl://\n",
@@ -1040,7 +1321,7 @@ fn switching_saves_find_selection_and_anchor_but_invalidates_old_targets() {
 fn a_new_child_takes_keyboard_ownership_from_the_settings_page() {
     let h = Harness::new(Kind::Linux);
     let mut x = ui(h.tab);
-    x.select_id(0);
+    x.select_id(ROOT);
     x.keyboard.menu();
     assert!(x.keyboard.page.active());
     x.select_id(1);
@@ -1071,7 +1352,7 @@ fn chords_cycle_both_ways_and_target_numbers_even_from_root() {
         x.cycle(key.mods.shift_key(), true);
         assert_eq!(x.surfaces.active_id(), id);
     }
-    x.select_id(0);
+    x.select_id(ROOT);
     for n in 1..=9 {
         let mut key = stroke(&format!("Digit{n}"), &n.to_string());
         key.mods = ctrl;
@@ -1137,7 +1418,7 @@ fn strip_release_requires_the_same_id_and_middle_close_asks_its_owner() {
 fn hidden_deadlines_resize_all_and_late_close_does_not_remove_the_front() {
     let first = Harness::new(Kind::Linux);
     let mut x = ui(first.tab);
-    x.select_id(0);
+    x.select_id(ROOT);
     let second = Harness::numbered(x.surfaces.tabs.push("shell://", "Shell"), Kind::Linux);
     x.surfaces.attach(second.tab);
     x.select_id(2);
@@ -1256,13 +1537,15 @@ fn a_closed_window_s_profiles_and_layout_open_the_next_one() {
 
     let mut x = next_window(&folder);
     x.surfaces.tabs.fonts.insert("test mono".into());
-    let (shell, _b) = stand_in(Kind::Linux, std::io::sink());
+    let shells = [(), ()].map(|_| stand_in(Kind::Linux, std::io::sink()));
+    let shell = Turns::new(shells.map(|(starter, _)| starter));
     let (wsl, _c) = stand_in(Kind::Conpty, std::io::sink());
     x.startup(&Launchers {
         wsl: &wsl,
         ..desktop(&shell)
     });
-    assert_eq!((shell.calls(), wsl.calls()), (1, 1));
+    // One shell is the console's.
+    assert_eq!((shell.calls(), wsl.calls()), (2, 1));
     assert_eq!(x.surfaces.message, None);
     let tabs: Vec<_> = x
         .surfaces
@@ -1276,7 +1559,7 @@ fn a_closed_window_s_profiles_and_layout_open_the_next_one() {
         [("tools", Some("Test Mono"), 21), ("default", None, 13)]
     );
     assert_eq!(x.key_state(0).0, Layout::French);
-    x.select_id(0);
+    x.select_id(ROOT);
     assert_eq!(x.key_state(1).0, Layout::German, "Root has its own layout");
     x.sync_surfaces();
     assert_eq!(folder.saves(), 1, "restoring is no change");
@@ -1293,7 +1576,7 @@ fn a_layout_allowed_in_a_plain_tab_is_kept_once_root_has_it() {
     x.sync_surfaces();
     let tab = x.surfaces.tabs.as_ref().unwrap();
     tab.state.with(|s| s.term.keyboard_restore(Layout::Dvorak));
-    x.select_id(0);
+    x.select_id(ROOT);
     x.sync_surfaces();
     assert_eq!(next_window(&folder).keyboard.saved(), Layout::Dvorak);
 }
@@ -1309,12 +1592,12 @@ fn a_broken_profiles_file_is_told_once_beside_the_built_in_tab() {
     x.startup(&desktop(&a));
     assert_eq!(x.surfaces.tabs.current().unwrap().title(), "default");
     assert!(x.surfaces.message.as_ref().unwrap().contains("Root"));
-    x.select_id(0);
+    x.select_id(ROOT);
     assert_eq!(root_text(&mut x).matches("is incomplete").count(), 1);
     type_in_root(&mut x, &["profile set default size 20"]);
     assert!(!root_text(&mut x).contains("is incomplete"));
     assert_eq!(folder.file(), before);
-    x.select_id(1);
+    x.select_id(CONSOLE);
     assert_eq!(x.surfaces.console().unwrap().size, 20, "for this window");
 }
 
@@ -1335,7 +1618,7 @@ fn a_full_disk_is_told_in_the_window_and_the_next_change_saves_everything() {
     assert!(x.surfaces.message.as_ref().unwrap().contains("See Root"));
     assert_eq!(x.surfaces.console().unwrap().size, 20);
     assert_eq!(folder.file(), None);
-    x.select_id(0);
+    x.select_id(ROOT);
     assert!(root_text(&mut x).contains("Could not save the profiles"));
     folder.fail(None);
     edit(&mut x, "padding", "9");
@@ -1356,7 +1639,7 @@ fn two_windows_share_their_edits_and_open_tabs_follow() {
     other.open_profile("default", true, &desktop(&a));
     other.surfaces.zoom(FontKey::Larger);
     type_in_root(&mut x, &["profile set default padding 11"]);
-    other.select_id(0);
+    other.select_id(ROOT);
     type_in_root(&mut other, &["profile set default bell off"]);
     other.select_id(1);
     let console = other.surfaces.console().unwrap();
@@ -1472,7 +1755,7 @@ fn a_saved_profile_name_wins_over_a_page_path() {
     let mut x = with_profiles(&["new notes.html"]);
     for (typed, saved) in [("notes.html", true), ("other.html", false)] {
         let (starter, _child) = stand_in(Kind::Conpty, std::io::sink());
-        x.select_id(0);
+        x.select_id(ROOT);
         x.ask_address();
         x.address_ime(&Ime::Commit(typed.into()));
         x.address_key(&stroke("Enter", "Enter"), &desktop(&starter));

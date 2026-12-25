@@ -16,7 +16,8 @@ use crate::viewport::{Row, TermExtras, Viewport, composition_start, matches_in, 
 /// Presentation state owned by the tab or line shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellLook {
-    /// A stable, distinct, nonzero ID for each tab. Zero belongs to the painter's line shell.
+    /// A stable, distinct ID for each terminal: zero for the window's console, others for the tabs. The last
+    /// number there is belongs to the painter's line shell.
     pub identity: u64,
     pub cursor_visible: bool,
     /// The current cursor blink phase. Steady cursors ignore it.
@@ -25,7 +26,7 @@ pub struct CellLook {
 
 impl CellLook {
     pub const LINE_SHELL: Self = Self {
-        identity: 0,
+        identity: u64::MAX,
         cursor_visible: true,
         blink_on: true,
     };

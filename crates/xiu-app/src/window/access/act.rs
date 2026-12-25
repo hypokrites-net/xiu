@@ -71,6 +71,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.pointer.focus.go(symbol);
                 Step::Done
             }
+            (Key::Tab(CONSOLE), Action::Press) if bars => {
+                self.click_bar(MouseButton::Left, Bar::Select(CONSOLE))
+            }
             (Key::Tab(tab), Action::Select) if bars && self.has_tab(tab) => {
                 self.click_bar(MouseButton::Left, Bar::Select(tab))
             }
@@ -150,7 +153,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn has_tab(&self, id: u64) -> bool {
-        id == 0 || self.surfaces.tabs.order.iter().any(|s| s.id == id)
+        self.surfaces.tabs.order.iter().any(|s| s.id == id)
     }
 
     fn click_bar(&mut self, button: MouseButton, bar: Bar) -> Step {

@@ -316,7 +316,7 @@ mod tests {
         let h = Harness::new(Kind::Linux);
         let mut x = ui(h.tab);
         let id = x.surfaces.tabs.as_ref().unwrap().id;
-        x.select_id(0);
+        x.select_id(ROOT);
         x.file_event(&WindowEvent::DroppedFile("root".into()));
         x.select_id(id);
         x.file_event(&WindowEvent::DroppedFile("same batch".into()));

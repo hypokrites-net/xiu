@@ -388,7 +388,7 @@ impl RowAt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Control(Symbol),
-    /// The tab with this number, or λ for zero.
+    /// The tab with this number, or λ, the button of the console, for zero.
     Tab(u64),
     CloseTab(u64),
     NewTab,

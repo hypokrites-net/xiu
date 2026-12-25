@@ -13,13 +13,13 @@ mod viewer;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use xiu_core::menu::Menu;
+use xiu_core::menu::{Action, Menu, MenuItem};
 use xiu_core::profiles::Profile;
 use xiu_core::question;
 use xiu_core::wake::{UserEvent, WakeSender};
 #[cfg(test)]
 use xiu_pty::Size;
-use xiu_pty::lifecycle::{Do, ENDED_HINT, Kind, Life, Phase, ended_line};
+use xiu_pty::lifecycle::{Do, ENDED_HINT, Kind, Life, Phase, RESTART_HINT, ended_line};
 use xiu_pty::rules::FairLock;
 use xiu_pty::session::{Event, Feed, Notify, Session};
 use xiu_pty::{Ended, running};
@@ -122,7 +122,7 @@ impl Feed for TabState {
         self.scroll = scroll::Scroll::default();
         self.history_epoch = self.history_epoch.wrapping_add(1);
         self.term.advance(
-            "\r\n\x1b[2;3mXiu failed on this tab's output: no more of it is shown\x1b[0m"
+            "\r\n\x1b[2;3mXiu failed on this terminal's output: no more of it is shown\x1b[0m"
                 .as_bytes(),
         );
     }
@@ -189,6 +189,9 @@ pub(crate) struct Update {
     pub failed: bool,
 }
 
+/// The window's own terminal. It has no place among the tabs, and so no number. The tabs count on from one.
+pub(crate) const CONSOLE: u64 = 0;
+
 pub(crate) struct Tab {
     pub id: u64,
     number: usize,
@@ -246,7 +249,6 @@ impl Tab {
         settings: TabSettings<'_>,
     ) -> Result<Self, StartError> {
         let preference = settings.profile;
-        assert_ne!(id, 0, "the line shell owns id zero");
         let grid = grid.into();
         let size = grid.size;
         let folder = preference.map_or("", |p| p.folder.as_str());
@@ -418,9 +420,11 @@ impl Tab {
                     };
                     self.fail(failure);
                     update.failed = true;
+                    let tab = if self.id == CONSOLE { "" } else { " tab" };
                     update.notices.push(format!(
-                        "Tab {}: the {} tab's {failure} failed. The line shell is available here.",
-                        self.number, self.profile
+                        "{}: the {}{tab}'s {failure} failed. The line shell is available here.",
+                        self.called(),
+                        self.profile
                     ));
                 }
                 Event::Output | Event::FeedFailed | Event::WriteFailed => {}
@@ -457,7 +461,12 @@ impl Tab {
         self.silent_at = None;
         self.discard_paste();
         self.release_keyboard();
-        self.fault = Some(format!("{failure} failed: this tab takes no more input"));
+        let this = if self.id == CONSOLE {
+            "the console"
+        } else {
+            "this tab"
+        };
+        self.fault = Some(format!("{failure} failed: {this} takes no more input"));
         self.chrome_dirty = true;
         log::warn!("term.end: tab {} {failure}", self.id);
     }
@@ -472,7 +481,14 @@ impl Tab {
             Do::AskLeftBehind(names) => {
                 self.poll_left_at = Some(now.saturating_add(500));
                 if self.close.is_none() || self.window_question() {
-                    self.set_tab_question(Some(question::left_behind(&names)));
+                    let mut menu = question::left_behind(&names);
+                    let keep = |item: &&mut MenuItem| item.action == Action::KeepTab;
+                    if self.id == CONSOLE
+                        && let Some(keep) = menu.items.iter_mut().find(keep)
+                    {
+                        keep.label = "Keep them running".into();
+                    }
+                    self.set_tab_question(Some(menu));
                 }
             }
             Do::Ended(how) => {
@@ -484,7 +500,11 @@ impl Tab {
                     .and_then(|(_, clock)| clock.split('.').next())
                     .unwrap_or("??:??:??");
                 let line = ended_line(how, at);
-                let hint = ENDED_HINT;
+                let hint = if self.id == CONSOLE {
+                    RESTART_HINT
+                } else {
+                    ENDED_HINT
+                };
                 self.state.with(|s| {
                     // Leave an unfinished escape string and the alternate screen. Restore text
                     // attributes, margins and ordinary wrapping before writing Xiu's last line.

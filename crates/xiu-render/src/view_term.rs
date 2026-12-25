@@ -651,11 +651,7 @@ mod tests {
             height: 21,
         };
         let mut screen = ViewTerm::default();
-        let look = CellLook {
-            identity: 0,
-            cursor_visible: true,
-            blink_on: true,
-        };
+        let look = CellLook::LINE_SHELL;
         for cursor in cursor_positions() {
             let view = corpus(cursor);
             screen.lay(&view, COLS, view.rows.len());

@@ -29,7 +29,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             ring.extend(field);
         }
         let seen = |id: &u64| bars.button(*id).is_some();
-        ring.extend(Some(0).filter(seen).map(|id| Some(Stop::Tab(id))));
+        ring.extend(Some(CONSOLE).filter(seen).map(|id| Some(Stop::Tab(id))));
         for id in s.tabs.order.iter().map(|slot| slot.id).filter(seen) {
             ring.extend([Some(Stop::Tab(id)), Some(Stop::CloseTab(id))]);
         }
@@ -71,8 +71,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     match key.logical.as_str() {
                         "ContextMenu" if plain => self.open_tab_menu(id),
                         "F10" if key.mods == ModifiersState::SHIFT => self.open_tab_menu(id),
-                        "F2" if plain && id != 0 => self.ask_name(id),
-                        "Delete" if plain && id != 0 => self.use_bar(Bar::Close(id), &host),
+                        "F2" if plain && id != CONSOLE => self.ask_name(id),
+                        "Delete" if plain && id != CONSOLE => self.use_bar(Bar::Close(id), &host),
                         _ => {}
                     }
                 }

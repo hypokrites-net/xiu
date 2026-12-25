@@ -1,6 +1,6 @@
 //! One close per tab. The PTY closer owns the questions, choices and timeouts.
-use super::Tab;
 use super::io::{CloseAction, CloseTarget};
+use super::{CONSOLE, Tab};
 use std::time::Duration;
 use xiu_core::menu::{Action, Menu, Scope};
 use xiu_core::question;
@@ -70,6 +70,24 @@ impl Tab {
         self.number = number;
     }
 
+    /// What the window calls it to the person: a tab by its number, the console by its name.
+    pub(super) fn called(&self) -> String {
+        if self.id == CONSOLE {
+            "Console".into()
+        } else {
+            format!("Tab {}", self.number)
+        }
+    }
+
+    /// At the beginning of what it says of itself.
+    fn what(&self) -> &'static str {
+        if self.id == CONSOLE {
+            "The console"
+        } else {
+            "The tab"
+        }
+    }
+
     pub(super) fn window_question(&self) -> bool {
         self.close
             .as_ref()
@@ -103,11 +121,12 @@ impl Tab {
     pub(super) fn hangup_result(&mut self, from: Hangup, result: std::io::Result<()>) {
         match result {
             Err(e) => {
+                let what = self.what();
                 self.show_close_error(match from {
                     Hangup::Requested => {
-                        "The tab could not begin its close. Close again to retry.".into()
+                        format!("{what} could not begin its close. Close again to retry.")
                     }
-                    Hangup::AfterExit => format!("The tab could not close ({}).", e.kind()),
+                    Hangup::AfterExit => format!("{what} could not close ({}).", e.kind()),
                 });
             }
             Ok(()) if matches!(from, Hangup::Requested) => {
@@ -275,7 +294,7 @@ impl Tab {
                 let window = c.target == CloseTarget::Window;
                 let mut menu = question::close(q.words, &choices, action(q.default));
                 if window {
-                    menu.title_lines.insert(0, format!("Tab {}", self.number));
+                    menu.title_lines.insert(0, self.called());
                     for item in &mut menu.items {
                         item.scope = Scope::Window;
                     }
@@ -297,7 +316,8 @@ impl Tab {
             Act::EndForcibly => {
                 c.how = "forced-at-your-order";
                 if let Err(e) = self.session.end_forcibly() {
-                    self.show_close_error(format!("The tab could not close ({}).", e.kind()));
+                    let what = self.what();
+                    self.show_close_error(format!("{what} could not close ({}).", e.kind()));
                 }
             }
             Act::Cancelled => {

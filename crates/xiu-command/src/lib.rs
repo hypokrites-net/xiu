@@ -7,7 +7,7 @@ pub mod session;
 pub mod wire;
 
 pub use builtin::{
-    DEFAULT_MARK, LocalAction, LocalCommand, PROFILE_USAGE, TerminalAction, builtins,
+    CONSOLE, DEFAULT_MARK, LocalAction, LocalCommand, PROFILE_USAGE, TerminalAction, builtins,
     current_scheme, describe, format_help, local_commands, session_address, unsafe_char,
 };
 pub use registry::{
@@ -161,6 +161,10 @@ pub enum TabRequest {
     Open(String),
     Close(Option<usize>),
     Rename(usize, String),
+    /// The window's own terminal, which has no tab.
+    Console,
+    /// Xiu's own command line.
+    Root,
 }
 
 /// The settings editor and commands share these actions. None opens a session.
@@ -314,6 +318,8 @@ pub trait Context {
     fn set_times(&mut self, shown: bool);
     /// The window's latest snapshot in display order.
     fn tabs(&self) -> &[TabInfo];
+    /// The window's own terminal, which is not among the tabs. None where the host has not told it.
+    fn console(&self) -> Option<&TabInfo>;
     /// Returns false when this host has no tab controller or its queue is full.
     fn request_tab(&mut self, request: TabRequest) -> bool;
     fn profile(&mut self, request: ProfileRequest<'_>) -> Result<String, &'static str>;

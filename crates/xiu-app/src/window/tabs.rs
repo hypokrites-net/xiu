@@ -11,6 +11,9 @@ use xiu_term::scrollback::{Budget, TOTAL_MAX};
 
 pub(super) const LIMIT: usize = 64;
 
+/// Xiu's own command line, where a surface is meant by its ID: no terminal ever has this one.
+pub(super) const ROOT: u64 = u64::MAX;
+
 /// What a tab is called until it has a name of its own, by what it was started as.
 const SHELL: &str = "Shell";
 const WSL: &str = "WSL";
@@ -42,6 +45,33 @@ pub(super) struct Slot {
 }
 
 impl Slot {
+    fn new(id: u64, url: &str, fallback: &'static str) -> Self {
+        Self {
+            id,
+            url: url.into(),
+            profile: None,
+            binding: None,
+            console: Console::default(),
+            opacity: None,
+            base_size: DEFAULT_SIZE,
+            fallback,
+            rename: None,
+            command_title: None,
+            program: None,
+            pty: None,
+            delivered: false,
+            failure: None,
+            find: None,
+        }
+    }
+
+    /// Font and opacity follow the profile from here on.
+    fn bind(&mut self, profile: &Profile, shell: Option<&mut Shell>) {
+        self.binding = shell.and_then(|s| s.bind_console(&profile.name));
+        self.refresh_console(profile.console());
+        self.opacity = profile.opacity;
+    }
+
     fn refresh_console(&mut self, mut console: Console) {
         if self.base_size == console.size {
             console.size = self.console.size;
@@ -159,6 +189,8 @@ impl Slot {
             Some(t) => t
                 .ssh_status()
                 .unwrap_or(if t.ended() { "ended" } else { "running" }),
+            // The window has not been seen yet.
+            None if self.id == CONSOLE => "not started",
             None if !self.delivered => "failed start",
             _ => "ended",
         }
@@ -199,16 +231,18 @@ impl Slot {
             kind,
         };
         let rows = if self.pty.as_ref().is_some_and(Tab::undrawable) {
-            vec![
-                row(
+            let (what, next) = if self.id == CONSOLE {
+                (
+                    "Xiu failed twice while drawing the console, so it is not drawn. Its program still runs.",
+                    "Go to a tab or press Ctrl+Shift+X, and come back to try again.",
+                )
+            } else {
+                (
                     "Xiu failed twice while drawing this tab, so it is not drawn. Its program still runs.",
-                    LineKind::Error,
-                ),
-                row(
                     "Select another tab or λ and come back to try again, or close this tab.",
-                    LineKind::Output,
-                ),
-            ]
+                )
+            };
+            vec![row(what, LineKind::Error), row(next, LineKind::Output)]
         } else if self.delivered {
             vec![row("Sent to the local viewer.", LineKind::Output)]
         } else {
@@ -220,7 +254,7 @@ impl Slot {
                     LineKind::Error,
                 ),
                 row(
-                    "Press Enter to retry or select λ to return to Root.",
+                    "Press Enter to retry. Ctrl+Shift+X opens the commands of Xiu.",
                     LineKind::Output,
                 ),
             ]
@@ -310,8 +344,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 pub(crate) struct Tabs {
     history: Arc<Budget>,
     pub(super) fonts: std::collections::HashSet<String>,
+    /// The window's own terminal. It is as old as the window and never leaves it, so it is no tab.
+    console: Slot,
+    /// The sessions, as they stand on the row.
     pub(super) order: Vec<Slot>,
-    selected: u64, // while root is in front, remember the last child
+    selected: u64, // while root is in front, remember the last child or the console
     last_id: u64,
     clipboard: ClipboardHistory,
 }
@@ -327,8 +364,9 @@ impl Tabs {
         Self {
             history: Budget::for_tabs(bytes),
             fonts: Default::default(),
+            console: Slot::new(CONSOLE, "shell://", SHELL),
             order: Vec::new(),
-            selected: 0,
+            selected: CONSOLE,
             last_id: 0,
             clipboard: ClipboardHistory::default(),
         }
@@ -337,28 +375,27 @@ impl Tabs {
     pub(super) fn push(&mut self, url: &str, fallback: &'static str) -> u64 {
         self.last_id = self.last_id.checked_add(1).expect("tab ID exhausted");
         self.selected = self.last_id;
-        self.order.push(Slot {
-            id: self.selected,
-            url: url.into(),
-            profile: None,
-            binding: None,
-            console: Console::default(),
-            opacity: None,
-            base_size: DEFAULT_SIZE,
-            fallback,
-            rename: None,
-            command_title: None,
-            program: None,
-            pty: None,
-            delivered: false,
-            failure: None,
-            find: None,
-        });
+        self.order.push(Slot::new(self.selected, url, fallback));
         self.selected
     }
 
+    /// The console, then the tabs.
+    pub(super) fn slots(&self) -> impl Iterator<Item = &Slot> {
+        std::iter::once(&self.console).chain(&self.order)
+    }
+
+    pub(super) fn slots_mut(&mut self) -> impl Iterator<Item = &mut Slot> {
+        std::iter::once(&mut self.console).chain(&mut self.order)
+    }
+
+    /// A tab goes, and the console comes to the front after the last one. The console itself only gives up its
+    /// ended session: Enter starts another.
     pub(super) fn remove(&mut self, id: u64) {
-        if let Some(index) = self.order.iter().position(|s| s.id == id) {
+        if id == CONSOLE {
+            if let Some(tab) = self.console.pty.take() {
+                tab.state.with(|s| s.term.leave_history_budget());
+            }
+        } else if let Some(index) = self.order.iter().position(|s| s.id == id) {
             if let Some(tab) = self.order.remove(index).pty {
                 tab.state.with(|s| s.term.leave_history_budget());
             }
@@ -372,13 +409,18 @@ impl Tabs {
                     .order
                     .get(index)
                     .or(self.order.last())
-                    .map_or(0, |s| s.id);
+                    .map_or(CONSOLE, |s| s.id);
             }
         }
     }
 
+    /// The tab or the console that is in front, or was before Root.
+    pub(super) fn selected(&self) -> u64 {
+        self.selected
+    }
+
     pub(super) fn current(&self) -> Option<&Slot> {
-        self.order.iter().find(|s| s.id == self.selected)
+        self.slots().find(|s| s.id == self.selected)
     }
 
     pub(super) fn profiled(&self) -> bool {
@@ -390,7 +432,7 @@ impl Tabs {
     }
 
     pub(super) fn by_id_mut(&mut self, id: u64) -> Option<&mut Slot> {
-        self.order.iter_mut().find(|s| s.id == id)
+        self.slots_mut().find(|s| s.id == id)
     }
 
     pub(crate) fn as_ref(&self) -> Option<&Tab> {
@@ -405,6 +447,7 @@ impl Tabs {
         self.order.get(number.checked_sub(1)?).map(|s| s.id)
     }
 
+    /// The place of the selected tab, from one. Zero for the console.
     fn number(&self) -> usize {
         self.order
             .iter()
@@ -414,6 +457,16 @@ impl Tabs {
 
     pub(super) fn summaries(&self) -> Vec<TabInfo> {
         self.order.iter().map(Slot::summary).collect()
+    }
+
+    pub(super) fn console_info(&self) -> TabInfo {
+        self.console.summary()
+    }
+
+    /// The commands work on what the window holds now.
+    pub(super) fn tell(&self, shell: &mut Shell) {
+        shell.set_tabs(self.summaries());
+        shell.set_console_info(self.console_info());
     }
 }
 
@@ -428,8 +481,9 @@ impl Surfaces {
             return false;
         }
         let mut queue = BinaryHeap::new();
-        let mut trimmed = vec![false; self.tabs.order.len()];
-        for (i, slot) in self.tabs.order.iter().enumerate() {
+        let slots: Vec<_> = self.tabs.slots().collect();
+        let mut trimmed = vec![false; slots.len()];
+        for (i, slot) in slots.iter().enumerate() {
             if let Some(tab) = &slot.pty {
                 tab.state.with(|s| {
                     if let Some(time) = s.term.oldest_history_time() {
@@ -448,7 +502,7 @@ impl Surfaces {
             let Some(Reverse((front, time, id, i, remaining))) = queue.pop() else {
                 break;
             };
-            let tab = self.tabs.order[i].pty.as_ref().unwrap();
+            let tab = slots[i].pty.as_ref().unwrap();
             tab.state.with(|s| {
                 trimmed[i] |= s.term.evict_history_row(time);
                 if remaining > 1
@@ -459,13 +513,14 @@ impl Surfaces {
             });
         }
         let mut redraw = false;
-        for (slot, changed) in self.tabs.order.iter_mut().zip(trimmed) {
+        let selected = self.tabs.selected;
+        for (slot, changed) in self.tabs.slots_mut().zip(trimmed) {
             if !changed {
                 continue;
             }
             redraw |= Some(slot.id) == active;
             let find = slot.find.as_mut().or_else(|| {
-                (slot.id == self.tabs.selected)
+                (slot.id == selected)
                     .then_some(&mut self.find)
                     .and_then(Option::as_mut)
             });
@@ -493,7 +548,7 @@ impl Surfaces {
 
     /// After a change of the profiles.
     fn update_consoles(&mut self, shell: &Shell) {
-        for slot in &mut self.tabs.order {
+        for slot in self.tabs.slots_mut() {
             if let Some(id) = slot.binding {
                 if let Some(console) = shell.console(id) {
                     slot.refresh_console(console);
@@ -534,44 +589,38 @@ impl Surfaces {
     /// Whether the tab has its search field open, also while it is not in front.
     pub(super) fn has_find(&self, id: u64) -> bool {
         id == self.tabs.selected && self.find.is_some()
-            || self
-                .tabs
-                .order
-                .iter()
-                .any(|s| s.id == id && s.find.is_some())
+            || self.tabs.slots().any(|s| s.id == id && s.find.is_some())
     }
 
+    /// What is in front: a tab, [`CONSOLE`] or [`ROOT`].
     pub(super) fn active_id(&self) -> u64 {
         if self.front == Front::Root {
-            0
+            ROOT
         } else {
             self.tabs.selected
         }
     }
 
-    fn adjacent(&self, backwards: bool, include_root: bool) -> u64 {
+    /// The next tab, or the one before. With the console it stands before the first tab and behind the last one, and
+    /// from Root one comes back to where one was. Without it only the tabs are gone through.
+    fn adjacent(&self, backwards: bool, with_console: bool) -> u64 {
         let tabs = &self.tabs;
-        let n = tabs.order.len();
-        if n == 0 {
-            return 0;
+        let (n, pos) = (tabs.order.len(), tabs.number());
+        if n == 0 || (with_console && self.front == Front::Root) {
+            return tabs.selected;
         }
-        let pos = if include_root && self.front == Front::Root {
-            0
-        } else {
-            tabs.number()
-        };
         let next = if backwards {
-            if pos == 0 || (!include_root && pos == 1) {
+            if pos == 0 || (!with_console && pos == 1) {
                 n
             } else {
                 pos - 1
             }
         } else if pos == n {
-            usize::from(!include_root)
+            usize::from(!with_console)
         } else {
             pos + 1
         };
-        tabs.numbered(next).unwrap_or(0)
+        tabs.numbered(next).unwrap_or(CONSOLE)
     }
 }
 
@@ -629,13 +678,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             if !news.is_empty() {
                 self.keyboard.root_notice(&programs::changed_outside(&news));
                 self.surfaces.message =
-                    Some("What a profile starts was changed outside this window. See Root.".into());
+                    Some("What a profile starts was changed outside this window. See Root (Ctrl+Shift+X).".into());
             }
         }
         self.surfaces.update_consoles(shell);
         if let Some(notice) = self.profiles.take_notice() {
             self.keyboard.root_notice(&[notice]);
-            self.surfaces.message = Some("Some profile changes were not kept. See Root.".into());
+            self.surfaces.message =
+                Some("Some profile changes were not kept. See Root (Ctrl+Shift+X).".into());
         }
     }
 
@@ -648,6 +698,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     pub(super) fn close_child(&mut self, id: u64) {
         if self.window_closing() || self.surfaces.tabs.by_id_mut(id).is_none() {
+            return;
+        }
+        if id == CONSOLE {
+            self.surfaces.message = Some("The console stays as long as the window".into());
             return;
         }
         if self.surfaces.active_id() == id {
@@ -686,8 +740,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
-    // Process the X one child at a time. A Cancel or a failed close
-    // naturally stops the sequence. No sibling can consume an answer.
+    // Process the X one child at a time, the console last: it is there as long
+    // as anything else is. A Cancel or a failed close naturally stops the
+    // sequence. No sibling can consume an answer.
     pub(super) fn request_next_close(&mut self, target: CloseTarget) -> bool {
         // From the menu of a tab, that tab. λ does not close.
         let of_tab = self.surfaces.menu.take().and_then(|menu| menu.of_tab);
@@ -697,16 +752,24 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return false;
         }
         let now = self.started.elapsed().as_millis() as u64;
-        while let Some(slot) = self.surfaces.tabs.current_mut() {
-            let id = slot.id;
-            if let Some(tab) = &mut slot.pty
+        loop {
+            if self.surfaces.tabs.selected == CONSOLE
+                && let Some(first) = self.surfaces.tabs.numbered(1)
+            {
+                self.select_id(first);
+            }
+            // While the console was asked already, it keeps the question.
+            let id = self.surfaces.tabs.selected;
+            if let Some(tab) = self.surfaces.get_mut(id)
                 && matches!(tab.request_close(now, target), CloseAction::Wait)
             {
                 return false;
             }
             self.retire(id);
+            if id == CONSOLE {
+                return true;
+            }
         }
-        true
     }
 
     pub(super) fn poll_tabs(
@@ -720,8 +783,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         for tab in self
             .surfaces
             .tabs
-            .order
-            .iter_mut()
+            .slots_mut()
             .filter_map(|s| s.pty.as_mut())
         {
             if let Some(target) = tab.finish_close(now, false) {
@@ -798,12 +860,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     pub(super) fn select_id(&mut self, id: u64) {
-        if id != 0 && !self.surfaces.tabs.order.iter().any(|s| s.id == id) {
+        if id != ROOT && self.surfaces.tabs.by_id_mut(id).is_none() {
             self.surfaces.message = Some("Tab unknown".into());
             return;
         }
         // A window-wide question must keep its owner even over root.
-        if id != 0 && id != self.surfaces.tabs.selected && self.window_closing() {
+        if id != ROOT && id != self.surfaces.tabs.selected && self.window_closing() {
             return;
         }
         let from = (self.surfaces.front == Front::Tab).then_some(self.surfaces.tabs.selected);
@@ -811,12 +873,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         if let Some(from) = from.filter(|&from| id != from) {
             self.abandon_unseen_paste(from);
         }
-        if id != 0 {
+        if id != ROOT {
             self.surfaces.tabs.selected = id;
             self.surfaces.front = Front::Tab;
         }
         self.sync_console();
-        if id != 0 {
+        if id != ROOT {
             let slot = self.surfaces.tabs.current_mut().unwrap();
             self.surfaces.find = slot.find.take();
             if let Some(tab) = &mut slot.pty {
@@ -829,22 +891,25 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.transfer_owner();
     }
 
-    pub(super) fn cycle(&mut self, backwards: bool, include_root: bool) {
-        self.select_id(self.surfaces.adjacent(backwards, include_root));
+    pub(super) fn cycle(&mut self, backwards: bool, with_console: bool) {
+        self.select_id(self.surfaces.adjacent(backwards, with_console));
     }
 
-    /// Only the first reveal runs the startup list. A stored viewer target
-    /// has no local gesture. Continue past a refused or failed entry.
+    /// Only the first reveal starts the console and runs the startup list, whose
+    /// sessions open in front of it. A stored viewer target has no local gesture.
+    /// Continue past a refused or failed entry. Where a command opened a session
+    /// before, the list is not run, and that session stays in front.
     pub(super) fn startup(&mut self, host: &Launchers<'_>) {
         if self.surfaces.attempted || !self.shown() {
             return;
         }
         self.surfaces.attempted = true;
+        let opened = (!self.surfaces.tabs.order.is_empty()).then(|| self.surfaces.active_id());
         let profiles = self.shell.as_ref().unwrap().profiles();
-        let names = if profiles.startup().is_empty() {
-            vec![profiles.default_name().to_owned()]
-        } else {
-            profiles.startup().to_vec()
+        let default = profiles.default_name().to_owned();
+        let mut names = match opened {
+            Some(_) => Vec::new(),
+            None => profiles.startup().to_vec(),
         };
         let mut notices: Vec<_> = self
             .profiles
@@ -852,33 +917,20 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .into_iter()
             .chain(profiles.load_notice())
             .collect();
-        let mut failed = false;
-        let mut first = None;
+        // A default profile that is no shell here, as an SSH one, is a session like any other.
+        if !self.open_console(&default, host) && names.is_empty() && opened.is_none() {
+            names.push(default);
+        }
+        let mut failed = self.started(&mut notices);
+        let mut first = opened.or((!failed).then_some(CONSOLE));
         for name in &names {
             let old = self.surfaces.tabs.order.len();
             self.open_profile(name, false, host);
             if self.surfaces.tabs.order.len() > old {
-                let slot = self.surfaces.tabs.current().unwrap();
-                if let Some(font) = &slot.console.font
-                    && !self
-                        .surfaces
-                        .tabs
-                        .fonts
-                        .contains(&font.to_ascii_lowercase())
-                {
-                    let warning =
-                        format!("{}: font unavailable, using the system font", slot.title());
-                    if !notices.contains(&warning) {
-                        notices.push(warning);
-                    }
-                }
-                if let Some(error) = &slot.failure {
+                if self.started(&mut notices) {
                     failed = true;
-                    if !notices.contains(error) {
-                        notices.push(error.clone());
-                    }
-                } else {
-                    first.get_or_insert(slot.id);
+                } else if first.is_none_or(|id| id == CONSOLE) {
+                    first = Some(self.surfaces.tabs.selected);
                 }
             } else if let Some(error) = self.surfaces.message.take() {
                 failed = true;
@@ -895,15 +947,73 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.keyboard.root_notice(&notices);
                 self.surfaces.message = Some(
                     if failed {
-                        "Some startup tabs failed. See Root."
+                        "Not everything could start. See Root (Ctrl+Shift+X)."
                     } else {
-                        "Some profile settings were ignored. See Root."
+                        "Some profile settings were ignored. See Root (Ctrl+Shift+X)."
                     }
                     .into(),
                 );
             }
         } else {
             self.tell_in_root(&notices);
+        }
+    }
+
+    /// Adds what is wrong with the terminal that was just started to `notices`. Whether it failed.
+    fn started(&self, notices: &mut Vec<String>) -> bool {
+        let slot = self.surfaces.tabs.current().unwrap();
+        let fonts = &self.surfaces.tabs.fonts;
+        let font = slot.console.font.as_ref();
+        let warning = font
+            .filter(|font| !fonts.contains(&font.to_ascii_lowercase()))
+            .map(|_| format!("{}: font unavailable, using the system font", slot.title()));
+        for text in warning.iter().chain(&slot.failure) {
+            if !notices.contains(text) {
+                notices.push(text.clone());
+            }
+        }
+        slot.failure.is_some()
+    }
+
+    /// Starts the window's own terminal, with the shell of the profile `name`. The account's shell takes its place
+    /// when that profile goes elsewhere, and only looks like it: false then.
+    fn open_console(&mut self, name: &str, host: &Launchers<'_>) -> bool {
+        let shell = self.shell.as_mut().unwrap();
+        let mut profile = shell.profiles().get(name).cloned().unwrap_or_default();
+        let (label, own) = match plan(&profile.url, false) {
+            Ok(Launch::DesktopShell) => (SHELL, true),
+            Ok(Launch::Wsl) => (WSL, true),
+            _ => (SHELL, false),
+        };
+        if !own {
+            // What it starts and where is meant for the other place.
+            let usual = Profile::default();
+            profile.url = usual.url;
+            profile.program = usual.program;
+            profile.args = usual.args;
+            profile.folder = usual.folder;
+        }
+        let console = &mut self.surfaces.tabs.console;
+        console.bind(&profile, Some(shell));
+        if !own {
+            // It is not that place, so it does not have its name.
+            profile.name = SHELL.into();
+        }
+        console.url = profile.url.clone();
+        console.fallback = label;
+        console.profile = Some(profile);
+        self.select_id(CONSOLE);
+        self.start_console(host);
+        own
+    }
+
+    /// Starts the console's shell, first or again. The console is there whatever comes of it, and says what failed.
+    fn start_console(&mut self, host: &Launchers<'_>) {
+        let url = self.surfaces.tabs.console.url.clone();
+        self.open_address(&url, true, false, host);
+        let console = &mut self.surfaces.tabs.console;
+        if console.pty.is_none() && console.failure.is_none() {
+            console.failure = self.surfaces.message.take();
         }
     }
 
@@ -984,14 +1094,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             if let Some(from) = from {
                 self.abandon_unseen_paste(from);
             }
-            self.surfaces.attempted = true;
             self.surfaces.tabs.push(url, label);
             if let Some(p) = profile {
                 let slot = self.surfaces.tabs.current_mut().unwrap();
                 slot.profile = Some(p.clone());
-                slot.binding = self.shell.as_mut().and_then(|s| s.bind_console(&p.name));
-                slot.refresh_console(p.console());
-                slot.opacity = p.opacity;
+                slot.bind(p, self.shell.as_mut());
             }
             self.surfaces.front = Front::Tab;
         }
@@ -1044,6 +1151,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             && (slot.pty.as_ref().is_some_and(Tab::ended)
                 || (slot.pty.is_none() && !slot.delivered))
         {
+            if slot.id == CONSOLE {
+                self.start_console(host);
+                return;
+            }
             let url = slot.url.clone();
             self.open_address(&url, true, true, host);
         }
@@ -1073,14 +1184,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     self.surfaces.message = unknown();
                 }
             }
-            Close(number) => {
-                let tabs = &self.surfaces.tabs;
-                if let Some(id) = tabs.numbered(number.unwrap_or_else(|| tabs.number())) {
-                    self.close_child(id);
-                } else {
-                    self.surfaces.message = unknown();
-                }
-            }
+            Close(None) => self.close_child(self.surfaces.tabs.selected),
+            Close(Some(number)) => match self.surfaces.tabs.numbered(number) {
+                Some(id) => self.close_child(id),
+                None => self.surfaces.message = unknown(),
+            },
+            Console => self.select_id(CONSOLE),
+            Root => self.select_id(ROOT),
         }
     }
 

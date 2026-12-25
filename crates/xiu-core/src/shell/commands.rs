@@ -187,6 +187,11 @@ impl Shell {
         self.tabs = tabs;
     }
 
+    /// The window's own terminal, which is not among its tabs.
+    pub fn set_console_info(&mut self, console: TabInfo) {
+        self.console_info = Some(console);
+    }
+
     /// One paste can contain several requests. Drain them in input order.
     pub fn take_tab(&mut self) -> Option<TabRequest> {
         self.requested_tabs.pop_front()
@@ -634,6 +639,9 @@ impl Context for Shell {
     fn tabs(&self) -> &[TabInfo] {
         &self.tabs
     }
+    fn console(&self) -> Option<&TabInfo> {
+        self.console_info.as_ref()
+    }
     fn request_tab(&mut self, request: TabRequest) -> bool {
         if self.requested_tabs.len() >= MAX_TAB_REQUESTS {
             return false;
@@ -739,7 +747,7 @@ mod tests {
                 .last()
                 .unwrap()
                 .text
-                .starts_with("usage: scroll <n>")
+                .starts_with("usage: scroll <n|console>")
         );
         enter(&mut root, "exit extra");
         assert_eq!(root.lines().last().unwrap().text, "usage: exit");
@@ -847,6 +855,7 @@ mod tests {
         let mut expected = vec![
             ("backend".to_string(), Query),
             ("clear".into(), Act),
+            ("console".into(), Act),
             ("echo".into(), Query),
             ("exit".into(), Act),
             ("help".into(), Query),
@@ -860,6 +869,7 @@ mod tests {
             ("profile new".into(), Act),
             ("profile set".into(), Act),
             ("profile show".into(), Act),
+            ("root".into(), Act),
             ("row".into(), Act),
             ("scene".into(), Act),
             ("scheme".into(), Query),
@@ -873,7 +883,6 @@ mod tests {
         ];
         expected.extend(
             [
-                "root",
                 "preferences",
                 "keyboard",
                 "new-tab",
@@ -1174,6 +1183,8 @@ mod tests {
             ("tab prev", Prev),
             ("tab close", Close(None)),
             ("tab close 3", Close(Some(3))),
+            ("console", Console),
+            ("root", Root),
             ("tab rename 2 dev  修", Rename(2, "dev  修".into())),
             (
                 "  tab   new  file:///two  spaces ",
@@ -1194,7 +1205,7 @@ mod tests {
                 .last()
                 .unwrap()
                 .text
-                .starts_with("tab [<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]  ")
+                .starts_with("tab [list|<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]  ")
         );
         enter(&mut shell, "help open");
         assert!(

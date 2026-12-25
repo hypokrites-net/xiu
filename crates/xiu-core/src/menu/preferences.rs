@@ -292,7 +292,7 @@ fn main(
     use Field::*;
     let p = profiles.get(selected).unwrap();
     let startup = if profiles.startup().is_empty() {
-        format!("Default ({})", profiles.default_name())
+        "None".into()
     } else {
         profiles.startup().join(", ")
     };

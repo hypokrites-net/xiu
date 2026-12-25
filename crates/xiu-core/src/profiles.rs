@@ -243,7 +243,8 @@ impl Profiles {
         &self.default
     }
 
-    /// Empty means one tab with the default profile. Repetitions are deliberate.
+    /// The sessions that open in front of the console. Empty means the console alone, except that a default
+    /// profile whose shell the console cannot run opens too. Repetitions are deliberate.
     pub fn startup(&self) -> &[String] {
         &self.startup
     }
@@ -263,7 +264,7 @@ impl Profiles {
             text.push('\n');
         }
         let startup = if self.startup.is_empty() {
-            "(default)".into()
+            "none".into()
         } else {
             self.startup.join(",")
         };

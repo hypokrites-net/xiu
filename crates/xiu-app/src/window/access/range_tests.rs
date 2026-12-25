@@ -15,7 +15,7 @@ pub(in crate::window::access) fn fields(mut test: impl FnMut(&mut Ui, f64)) {
         ] {
             let (mut x, _h) = named();
             match name {
-                "Command line" => x.select_id(0),
+                "Command line" => x.select_id(ROOT),
                 "URL or profile" => {
                     press(&mut x, "t", BOTH);
                 }

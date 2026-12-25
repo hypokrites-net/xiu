@@ -219,7 +219,8 @@ impl Dispatcher {
         Reply::new(Decision::Cancelled, Status::Failed)
     }
 
-    /// Called once on the UI thread for a ticket. Tab 0 is the line shell.
+    /// Called once on the UI thread for a ticket. Tab 0 is the console, which is always there and none of
+    /// `tab_ids`.
     pub(super) fn execute(
         &self,
         ticket: u64,

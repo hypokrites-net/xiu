@@ -274,15 +274,19 @@ fn a_program_that_starts_anew_or_oftener_is_named() {
     set(&mut twice, "work", "startup", "work,work").unwrap();
     assert_eq!(starts(&twice, &once), one("work", "cat a", false, true));
     assert_eq!(starts(&once, &twice), []);
-    // An empty list opens the default profile with the window.
+    // The console starts the default profile with the window, whatever the list holds.
     let mut default = base.clone();
     set(&mut default, "work", "startup", "default").unwrap();
     let other = default.clone();
     set(&mut default, "work", "default", "on").unwrap();
-    assert_eq!(starts(&default, &other), one("work", "cat a", true, false));
+    assert_eq!(starts(&default, &other), one("work", "cat a", true, true));
     let mut empty = default.clone();
     set(&mut empty, "work", "startup", "-").unwrap();
-    assert_eq!(starts(&empty, &default), one("work", "cat a", true, true));
+    assert_eq!(starts(&empty, &default), []);
+    // A tab beside the console is one start more.
+    let mut both = empty.clone();
+    set(&mut both, "work", "startup", "work").unwrap();
+    assert_eq!(starts(&both, &empty), one("work", "cat a", true, true));
 }
 
 #[test]

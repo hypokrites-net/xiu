@@ -205,7 +205,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             || false,
         );
         match route {
-            TabKey::Switch | TabKey::Select(_) | TabKey::NewTab | TabKey::Close => {
+            TabKey::Switch
+            | TabKey::Select(_)
+            | TabKey::Console
+            | TabKey::Commands
+            | TabKey::NewTab
+            | TabKey::Close => {
                 if let Some(shell) = &mut self.shell {
                     shell.set_overlay(true);
                 }

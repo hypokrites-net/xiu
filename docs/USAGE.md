@@ -69,7 +69,9 @@ A value of several words is one word for your shell: `xiu profile set ubuntu arg
 | `xiu help [COMMAND]` | lists the commands, or explains one |
 | `xiu version` | the version of Xiu |
 | `xiu backend` | what draws the window |
-| `xiu tab` | lists the tabs |
+| `xiu root` | goes to [Root](GUIDE.md#root-xius-own-command-line), Xiu's own command line |
+| `xiu console` | goes to [the console](GUIDE.md#the-console), the terminal of the window that has no tab |
+| `xiu tab`, `xiu tab list` | lists the console, by the word `console`, and then the tabs by their numbers |
 | `xiu tab N`, `xiu tab next`, `xiu tab prev` | goes to a tab |
 | `xiu tab new URL`, `xiu open URL` | opens a tab with an address such as `shell://` |
 | `xiu tab close [N]`, `xiu tab rename N TITLE` | closes, renames a tab |

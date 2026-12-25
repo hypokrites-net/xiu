@@ -224,7 +224,7 @@ fn finish(x: &mut Ui, step: Step) -> &'static str {
             Some(menu::Action::CloseWindow) => {
                 x.request_next_close(CloseTarget::Window);
             }
-            Some(menu::Action::Root) => x.select_id(0),
+            Some(menu::Action::Root) => x.select_id(ROOT),
             Some(menu::Action::NewTab) => x.ask_address(),
             Some(menu::Action::ToggleText) => {
                 x.shell.as_mut().unwrap().toggle_overlay();
@@ -290,6 +290,8 @@ pub(super) fn press(x: &mut Ui, name: &str, mods: ModifiersState) -> &'static st
                 }
                 TabKey::NewTab => x.ask_address(),
                 TabKey::Switch => x.cycle(mods.shift_key(), true),
+                TabKey::Console => x.select_id(CONSOLE),
+                TabKey::Commands => x.switch_root(),
                 TabKey::Select(n) => x.tab_request(xiu_command::TabRequest::Select(n), true, &host),
                 TabKey::Close => {
                     x.request_next_close(CloseTarget::Tab);
@@ -357,23 +359,23 @@ const BEHIND: &str = r#"Window "Liminal 修" +focus
   Button "Close" +press
   Button "Menu" disabled opens
 "#;
-const TABS: &str = r#"  TabList "Tabs"
-    Tab "Root" +select
+const TABS: &str = r#"  Button "Console" (not selected, not started, shell://) +press
+  TabList "Tabs"
     Tab "one" (running, shell://) +select
       Button "Close one" +press
     Tab "two" (running, shell://) selected +select
       Button "Close two" +press
 "#;
-const TABS_BEHIND: &str = r#"  TabList "Tabs"
-    Tab "Root" disabled
+const TABS_BEHIND: &str = r#"  Button "Console" (not selected, not started, shell://) disabled
+  TabList "Tabs"
     Tab "one" (running, shell://) disabled
       Button "Close one" disabled
     Tab "two" (running, shell://) disabled selected
       Button "Close two" disabled
 "#;
 /// While the line of an address has the row's place.
-const TABS_COVERED: &str = r#"  TabList "Tabs" unseen
-    Tab "Root" unseen +select
+const TABS_COVERED: &str = r#"  Button "Console" (not selected, not started, shell://) unseen +press
+  TabList "Tabs" unseen
     Tab "one" (running, shell://) unseen +select
       Button "Close one" unseen +press
     Tab "two" (running, shell://) selected unseen +select
@@ -467,7 +469,7 @@ fn the_menu_its_panels_and_help() {
     let under = "  Document \"two\" text \"front\"\n";
     x.open_menu();
     let menu = r#"  Menu "Menu" modal
-    >MenuItem "Root terminal" +press +focus
+    >MenuItem "Commands of Xiu" +press +focus
     MenuItem "View" opens +press +focus
     MenuItem "Help" +press +focus
     MenuItem "Sessions & Preferences" +press +focus
@@ -475,7 +477,7 @@ fn the_menu_its_panels_and_help() {
     MenuItem "Close window" +press +focus
 "#;
     same(&mut x, &[BEHIND, TABS_BEHIND, under, NEW_BEHIND, menu]);
-    let menu_alone = &menu.replace(">MenuItem \"Root", "MenuItem \"Root").replace(
+    let menu_alone = &menu.replace(">MenuItem \"Com", "MenuItem \"Com").replace(
         "    MenuItem \"View\" opens",
         "    >MenuItem \"View\" opens",
     );
@@ -485,7 +487,7 @@ fn the_menu_its_panels_and_help() {
     // leads on as open.
     let below = |open: &str| {
         let rows = [
-            "Root terminal",
+            "Commands of Xiu",
             "View",
             "Help",
             "Sessions & Preferences",
@@ -616,7 +618,7 @@ fn preferences_are_names_and_values_and_the_editor_is_a_field() {
     Setting "Scrollback" = "10000 rows" +press +focus
     Switch "Bell" on +press +focus
     Setting "Default profile" = "default" +press +focus
-    Setting "Startup tabs" = "Default (default)" +press +focus
+    Setting "Startup tabs" = "None" +press +focus
     Setting "Row of tabs" = "bottom" unseen +press +focus
     Setting "Keyboard" = "Layout chart and key scanner" unseen +press +focus
     Button "New profile…" unseen +press +focus
@@ -708,13 +710,12 @@ fn the_lines_of_the_chart_of_the_keyboard_are_read_where_its_panel_shows_them() 
 #[test]
 fn root_a_tab_that_failed_messages_and_hidden_text() {
     let (mut x, h) = named();
-    press(&mut x, "Tab", CTRL);
-    assert_eq!(x.surfaces.active_id(), 0);
+    press(&mut x, "x", BOTH);
+    assert_eq!(x.surfaces.active_id(), ROOT);
     x.surfaces.message = Some("Tab unknown".into());
-    let tabs = TABS
-        .replace("\"Root\" +", "\"Root\" selected +")
-        .replace(") selected", ")");
-    let root = r#"  Document "Root" text "Liminal 修 \nλ ls"
+    // Neither a tab nor the console is in front.
+    let tabs = TABS.replace(") selected", ")");
+    let root = r#"  Document "Commands of Xiu" text "Liminal 修 \nλ ls"
     >Field "Command line" = "ls" at 1 +focus +set
   Message "Tab unknown"
   Button "New tab" <Ctrl+Shift+T> +press
@@ -778,7 +779,7 @@ fn without_the_windows_focus_no_text_is_told_and_nothing_has_the_keys() {
         ask(&mut x, Role::Window, "Liminal 修", Action::Focus),
         "nothing"
     );
-    x.select_id(0);
+    x.select_id(ROOT);
     show(&mut x);
     assert!(tree(&x).document().is_some());
     x.focus_lost();
@@ -818,7 +819,7 @@ fn the_focused_node_follows_the_keys_over_every_surface() {
             ("Tab", NONE, "Minimise"),
             ("ArrowRight", NONE, "Maximise"),
             ("End", NONE, "Menu"),
-            ("Enter", NONE, "Root terminal"),
+            ("Enter", NONE, "Commands of Xiu"),
             ("ArrowUp", NONE, "Close window"),
             ("v", NONE, "View"),
             ("ArrowRight", NONE, "Show/hide text"),
@@ -838,7 +839,11 @@ fn the_focused_node_follows_the_keys_over_every_surface() {
             ("Escape", NONE, "two"),
             ("t", BOTH, "URL or profile"),
             ("Escape", NONE, "two"),
-            ("Tab", CTRL, "Command line"),
+            ("x", BOTH, "Command line"),
+            ("x", BOTH, "two"),
+            ("Tab", CTRL, "Shell"),
+            ("x", BOTH, "Command line"),
+            ("Tab", CTRL, "Shell"),
             ("Tab", CTRL, "one"),
         ],
     );
@@ -893,9 +898,9 @@ fn an_action_does_what_the_keys_do() {
         x.keyboard.page.open_keyboard();
         x.transfer_owner();
     };
-    let to_root: Start = |x| x.select_id(0);
+    let to_root: Start = |x| x.select_id(ROOT);
     let cases: &[Case] = &[
-        (none, Role::Tab, "Root", Select, &[("Tab", CTRL)]),
+        (none, Role::Button, "Console", Press, &[("Tab", CTRL)]),
         (none, Role::Tab, "one", Select, &[("Tab", BOTH)]),
         (none, Role::Button, "Close two", Press, &[("w", BOTH)]),
         (none, Role::Button, "New tab", Press, &[("t", BOTH)]),
@@ -1657,7 +1662,7 @@ fn without_a_reader_nothing_is_built_or_kept() {
         |x| x.surfaces.menu = None,
         |x| x.open_find(),
         |x| x.open_preferences(),
-        |x| x.select_id(0),
+        |x| x.select_id(ROOT),
     ];
     for open in open {
         open(&mut x);

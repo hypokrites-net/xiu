@@ -261,6 +261,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 route,
                 TabKey::Switch
                     | TabKey::Select(_)
+                    | TabKey::Console
+                    | TabKey::Commands
                     | TabKey::NewTab
                     | TabKey::Toggle
                     | TabKey::Close
@@ -630,7 +632,7 @@ mod tests {
         press(&mut x, "KeyF", "F", BOTH);
         x.open_menu();
         assert_eq!(x.route_stroke(&key, false, false), TabKey::Widget);
-        x.switch_surface();
+        x.switch_root();
         assert!(x.surfaces.find.is_none());
         assert_eq!(x.route_stroke(&key, false, false), TabKey::Root);
     }

@@ -20,7 +20,7 @@ fn ways(key: Key, node: &Node) -> &'static [&'static str] {
         Key::Control(Symbol::Square) => &["F15", "Ctrl+Shift+F6 Tab… Enter Esc"],
         Key::Control(Symbol::Cross) => &["F16", "Ctrl+Shift+F6 Tab… Enter Esc"],
         Key::Control(Symbol::Menu) => &["Ctrl+Shift+F6 End Enter", "Ctrl+Shift+F6 Tab… Space"],
-        Key::Tab(0) => &["Ctrl+Tab", "Ctrl+Shift+F6 Tab… Enter"],
+        Key::Tab(CONSOLE) => &["Ctrl+Alt+Home", "Ctrl+Tab", "Ctrl+Shift+F6 Tab… Enter"],
         Key::Tab(1) => &["Ctrl+1", "Ctrl+Shift+Tab", "Ctrl+Shift+F6 Tab… Enter"],
         Key::Tab(_) => &["Ctrl+Shift+F6 Shift+Tab… Enter"],
         Key::CloseTab(1) => &["Ctrl+Shift+F6 Tab… Enter", "Ctrl+Shift+F6 Tab… Delete"],
@@ -72,6 +72,7 @@ fn send(x: &mut Ui, keys: &str, to: Option<Key>) -> String {
             mods |= match held {
                 "Ctrl" => CTRL,
                 "Shift" => ModifiersState::SHIFT,
+                "Alt" => ModifiersState::ALT,
                 _ => panic!("{word}"),
             };
             name = rest;
@@ -215,6 +216,11 @@ const PLACES: &[Place] = &[
         "the menu of a tab",
         |_, _, _| {},
         "Ctrl+Shift+F6 Shift+Tab Shift+Tab Shift+F10",
+    ),
+    (
+        "the menu of λ",
+        |_, _, _| {},
+        "Ctrl+Shift+F6 End Tab Shift+F10",
     ),
     (
         "the menu of a link",
@@ -395,7 +401,8 @@ fn f13_to_f16_do_what_a_click_on_the_four_symbols_does() {
     let tmp = Folder::new();
     let places: &[Place] = &[
         ("the terminal", |_, _, _| {}, ""),
-        ("Root", |_, _, _| {}, "Ctrl+Tab"),
+        ("the console", |_, _, _| {}, "Ctrl+Tab"),
+        ("Root", |_, _, _| {}, "Ctrl+Shift+x"),
         ("hidden text", |_, _, _| {}, "Ctrl+Shift+`"),
         ("a page", page, ""),
         (
@@ -707,7 +714,7 @@ fn walk(x: &mut Ui, keys: &str) -> Vec<String> {
 #[test]
 fn tab_goes_over_what_is_seen_in_the_order_of_the_screen() {
     const CONTROLS: &str = "Show text, Minimise, Maximise, Close, Menu";
-    const TABS: &str = "Root, one, Close one, two, Close two";
+    const TABS: &str = "Console, one, Close one, two, Close two";
     type Open = fn(&mut Ui);
     let cases: [(&str, Open, String); 5] = [
         ("", |_| {}, format!("{CONTROLS}, {TABS}, New tab")),
@@ -923,7 +930,7 @@ fn a_tab_gets_its_name_in_a_field_like_the_address() {
     send(&mut x, "Ctrl+Shift+F6 End Tab F2 Delete", None);
     assert_eq!(
         (focus(&x), x.surfaces.address.is_none()),
-        ("Root".into(), true)
+        ("Console".into(), true)
     );
     // With other keys held these are other keys.
     send(&mut x, "Tab Shift+F2 Ctrl+Delete", None);

@@ -321,7 +321,7 @@ fn the_menu_of_a_tab_has_its_address_and_opens_away_from_the_row() {
         for (gone, left) in [(1, None), (2, Some(Owner::Menu))] {
             let (mut x, _h) = named();
             x.shell.as_mut().unwrap().choose_row_at(at);
-            x.select_id(0);
+            x.select_id(ROOT);
             show(&mut x);
             x.open_tab_menu(1);
             x.retire(gone);
@@ -330,11 +330,16 @@ fn the_menu_of_a_tab_has_its_address_and_opens_away_from_the_row() {
 
         // λ has nothing to rename or to close.
         let (mut x, _h) = open(0);
-        let menu = node(&x, Role::Menu, "Root");
-        assert_eq!(menu.children.len(), 1);
+        let menu = node(&x, Role::Menu, "Console");
+        assert_eq!(menu.description, "not started shell://");
+        assert_eq!(menu.children.len(), 2);
         assert_eq!(ask(&mut x, Role::MenuItem, "New tab…", Action::Press), "");
         show(&mut x);
         assert_eq!(focus(&x), "URL or profile");
+        let (mut x, _h) = open(0);
+        let commands = "Commands of Xiu";
+        assert_eq!(ask(&mut x, Role::MenuItem, commands, Action::Press), "");
+        assert_eq!(x.surfaces.active_id(), ROOT);
 
         // The row moves from under it: the menu goes, and that of the terminal stays where it was.
         let (mut x, _h) = open(1);

@@ -311,9 +311,9 @@ fn window_and_screen_geometry_selection_and_action_handoff() {
     let selected = request(&v, tabs.id, SELECT, "GetSelectedChild", "i", &[0]);
     let mut c = selected.cursor();
     c.string().unwrap();
-    assert_eq!(c.string().unwrap(), path(tabs.children[2]));
+    assert_eq!(c.string().unwrap(), path(tabs.children[1]));
     assert_eq!(
-        request(&v, tabs.id, SELECT, "SelectChild", "i", &[1])
+        request(&v, tabs.id, SELECT, "SelectChild", "i", &[0])
             .cursor()
             .u()
             .unwrap(),
@@ -328,7 +328,7 @@ fn window_and_screen_geometry_selection_and_action_handoff() {
         1
     );
     let mut asks = x.surfaces.access.wake();
-    assert!(asks.pop_front() == Some((tabs.children[1], Action::Select)));
+    assert!(asks.pop_front() == Some((tabs.children[0], Action::Select)));
     assert!(asks.pop_front() == Some((menu.id, Action::Press)));
 }
 

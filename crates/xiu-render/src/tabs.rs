@@ -23,7 +23,7 @@ const NAME_CELLS: [u32; 10] = [20, 16, 12, 8, 6, 4, 3, 2, 1, 0];
 /// The most cells of one text at the right.
 const TEXT_CELLS: u32 = 32;
 /// λ between two blanks, and its arrow.
-const ROOT_CELLS: u32 = 4;
+const LAMBDA_CELLS: u32 = 4;
 /// The button for a new tab: + between two blanks.
 const NEW_CELLS: u32 = 3;
 /// The most suggestions that are shown at once.
@@ -129,8 +129,9 @@ pub struct RowBlock<'a> {
 
 #[derive(Clone, Copy, Default)]
 pub struct TabBars<'a> {
-    /// Children in command order. The line shell always has its own λ button.
+    /// The sessions, in command order. The window's console is none of them: λ is its button.
     pub tabs: &'a [TabLabel<'a>],
+    /// The one in front: a tab, or the console, which is zero. Any other number when neither is.
     pub active: u64,
     /// The line in which an address or a name is typed. It covers the row, and nothing else is told meanwhile.
     pub address: Option<&'a str>,
@@ -200,8 +201,8 @@ pub(super) struct RowColours {
     remote: Rgb,
     remote_number: Rgb,
     remote_ink: Rgb,
-    /// The mark at λ while Root is in front.
-    root_mark: Rgb,
+    /// The block of λ while the console is in front: red in every set.
+    console: Tone,
     well: Tone,
     slab: Tone,
     tag: Tone,
@@ -221,7 +222,7 @@ const CLASSIC: RowColours = RowColours {
     remote: [120, 90, 200],
     remote_number: [245, 240, 255],
     remote_ink: [255, 255, 255],
-    root_mark: [0, 118, 156],
+    console: Tone::plain([190, 18, 24], [255, 255, 255]),
     well: Tone {
         ground: [18, 18, 18],
         quiet: [148, 148, 148],
@@ -251,7 +252,7 @@ const VIVID: RowColours = RowColours {
     remote: [215, 0, 135],
     remote_number: [255, 255, 255],
     remote_ink: [255, 255, 255],
-    root_mark: [0, 43, 54],
+    console: Tone::plain([200, 0, 20], [255, 255, 255]),
     well: Tone {
         ground: [0, 30, 38],
         quiet: [147, 161, 161],
@@ -281,7 +282,8 @@ const CONTRAST: RowColours = RowColours {
     remote: [255; 3],
     remote_number: [0; 3],
     remote_ink: [0; 3],
-    root_mark: [0; 3],
+    // The one colour here. It is told by its lightness too: the block is light while another is in front.
+    console: Tone::plain([178, 0, 0], [255; 3]),
     well: Tone {
         ground: [0; 3],
         quiet: [205; 3],
@@ -487,7 +489,7 @@ pub struct TabHits {
     message: Rect,
     sign: Rect,
     hint: Rect,
-    root: Rect,
+    lambda: Rect,
     new: Rect,
     first: usize,
     buttons: Vec<(u64, Rect)>,
@@ -607,8 +609,8 @@ impl TabHits {
     }
 
     fn row(&mut self, w: u32, col: u32, bars: TabBars<'_>) {
-        self.root = Rect {
-            width: w.min(ROOT_CELLS * col),
+        self.lambda = Rect {
+            width: w.min(LAMBDA_CELLS * col),
             ..self.strip
         };
         self.buttons.clear();
@@ -619,7 +621,7 @@ impl TabHits {
         };
         self.floor = u16::MAX;
         self.spare = None;
-        let mut room = (w - self.root.width) / col;
+        let mut room = (w - self.lambda.width) / col;
         let n = bars.tabs.len();
         let active = bars
             .tabs
@@ -660,7 +662,7 @@ impl TabHits {
             }
         }
         self.first = first;
-        let mut x = self.root.width;
+        let mut x = self.lambda.width;
         for (tab, cells) in bars.tabs[first..end].iter().zip(&widths[first..end]) {
             let width = (cells * col).min(w - x);
             if width > 0 {
@@ -697,7 +699,7 @@ impl TabHits {
         if self.covered {
             return None;
         }
-        if self.root.contains((x, y)) {
+        if self.lambda.contains((x, y)) {
             return Some(0);
         }
         self.buttons
@@ -744,7 +746,7 @@ impl TabHits {
 
     fn held(&self, id: u64) -> Option<Rect> {
         if id == 0 {
-            return (self.root.height > 0).then_some(self.root);
+            return (self.lambda.height > 0).then_some(self.lambda);
         }
         self.buttons
             .iter()
@@ -913,23 +915,31 @@ impl Labels<'_> {
         }
     }
 
-    /// λ on the block at the far left, and its arrow onto the bar.
-    fn root(&mut self, root: Rect, front: bool) {
+    /// The block of λ: red while the console is in front.
+    fn lambda_tone(&self, front: bool) -> Tone {
+        if front {
+            self.row.console
+        } else {
+            self.row.edge
+        }
+    }
+
+    /// λ on the block at the far left, and its arrow onto the bar. The letter is bold while the console is in
+    /// front, so that not only the colour tells it.
+    fn lambda(&mut self, lambda: Rect, front: bool) {
         let col = self.cell.width;
-        let tone = self.row.edge;
+        let tone = self.lambda_tone(front);
         let block = Rect {
-            width: root.width.min((ROOT_CELLS - 1) * col),
-            ..root
+            width: lambda.width.min((LAMBDA_CELLS - 1) * col),
+            ..lambda
         };
         self.fill(block, tone.ground, 1.);
-        if front {
-            self.edge(block, self.row.root_mark);
-        }
-        self.middle(block, "λ", Face::Bold, tone.bright);
+        let face = if front { Face::Bold } else { Face::Regular };
+        self.middle(block, "λ", face, tone.bright);
         let arrow = Rect {
-            x: root.x + block.width,
-            width: root.width - block.width,
-            ..root
+            x: lambda.x + block.width,
+            width: lambda.width - block.width,
+            ..lambda
         };
         self.label(arrow, SOLID, Face::Regular, tone.ground);
     }
@@ -1116,7 +1126,7 @@ impl Labels<'_> {
             self.note(place, text);
         }
         self.fill(hits.strip, self.row.bar, 1.);
-        self.root(hits.root, bars.active == 0);
+        self.lambda(hits.lambda, bars.active == 0);
         for (i, &(_, button)) in hits.buttons.iter().enumerate() {
             let index = hits.first + i;
             let tab = &bars.tabs[index];
@@ -1137,7 +1147,10 @@ impl Labels<'_> {
         }
         self.right(hits, bars.right);
         match bars.focus {
-            Some(Stop::Tab(0)) => self.frame(hits.root, self.row.edge.ground),
+            Some(Stop::Tab(0)) => {
+                let ground = self.lambda_tone(bars.active == 0).ground;
+                self.frame(hits.lambda, ground);
+            }
             Some(Stop::Tab(id)) => {
                 if let (Some(place), Some(tab)) =
                     (hits.button(id), bars.tabs.iter().find(|t| t.id == id))
@@ -1491,7 +1504,11 @@ mod tests {
                 Ground::Remote,
                 Ground::Edge,
             ];
-            for tone in grounds.map(|ground| set.tone(ground)) {
+            for tone in grounds
+                .map(|ground| set.tone(ground))
+                .into_iter()
+                .chain([set.console])
+            {
                 let inks = [Ink::Quiet, Ink::Bright, Ink::Calm, Ink::Warm, Ink::Hot];
                 pairs.extend(inks.map(|ink| (tone.ink(ink), tone.ground)));
             }
@@ -1501,7 +1518,7 @@ mod tests {
             }
             // What only marks a place is told apart from its ground, as the frame of the keys is.
             for (mark, ground) in [
-                (set.root_mark, set.edge.ground),
+                (set.console.ground, set.edge.ground),
                 (set.select, set.bar),
                 (set.remote, set.bar),
                 (set.edge.ground, set.bar),
@@ -1511,13 +1528,16 @@ mod tests {
                     "{mark:?} on {ground:?}"
                 );
             }
+            // λ is on red in every set while the console is in front, and on no red otherwise.
+            let red = |[r, g, b]: Rgb| r >= 150 && u32::from(r) > 5 * u32::from(g.max(b));
+            assert!(red(set.console.ground) && !red(set.edge.ground));
         }
         for set in [CLASSIC, VIVID] {
             // Another computer's colours are used for nothing else in the row.
             let mut others = vec![set.bar, set.number, set.name, set.warn, set.wait];
             others.push(set.select);
-            others.extend([set.select_number, set.root_mark]);
-            for tone in [set.well, set.slab, set.tag, set.edge] {
+            others.push(set.select_number);
+            for tone in [set.well, set.slab, set.tag, set.edge, set.console] {
                 others.extend([tone.ground, tone.quiet, tone.bright]);
                 others.extend(tone.heat);
             }
@@ -1759,6 +1779,56 @@ mod tests {
             if let Some(text) = message.or(status) {
                 let x = width - (text.len() as u32 + 1) * 10;
                 check(x, y - 14, text, Face::Regular, INK);
+            }
+        }
+    }
+
+    #[test]
+    fn lambda_is_bold_on_red_only_while_the_console_is_in_front() {
+        use crate::glyphs::FontSource;
+        use crate::snapshot::console_fixture::{StandIn, TestConsole, term};
+        let Some(gpu) = xiu_draw::headless_device() else {
+            return;
+        };
+        let mut scene = TestConsole::new(&gpu, &term(84, 6), 1., 5 * 512 * 512);
+        scene.painter.set_tab_bars(true);
+        let tabs = [tab(1, "one")];
+        let mask = |face| StandIn(1.).draw_for("λ", 10, 14, face).unwrap();
+        assert_ne!(mask(Face::Bold), mask(Face::Regular));
+        // The console, a tab, and what is neither.
+        for active in [0, 1, u64::MAX] {
+            let front = active == 0;
+            let bars = TabBars {
+                tabs: &tabs,
+                active,
+                ..Default::default()
+            };
+            scene.full_frame(
+                &gpu,
+                &term(84, 4),
+                crate::Widgets {
+                    tabs: Some(bars),
+                    ..Default::default()
+                },
+            );
+            let (width, height) = scene.size;
+            let pixels = scene.pixels(&gpu, false);
+            let at = |x: u32, y: u32| {
+                let at = ((y * width + x) * 4) as usize;
+                [pixels[at], pixels[at + 1], pixels[at + 2]]
+            };
+            let tone = if front { CLASSIC.console } else { CLASSIC.edge };
+            // λ stands in the middle of its three cells, in the last line.
+            let y = height - 14;
+            assert_eq!(at(2, y + 1), tone.ground, "{active}");
+            let face = if front { Face::Bold } else { Face::Regular };
+            for (i, value) in mask(face).iter().enumerate() {
+                let is = at(10 + i as u32 % 10, y + i as u32 / 10);
+                match value {
+                    255 => assert_eq!(is, tone.bright, "{active}: {i}"),
+                    0 => assert_eq!(is, tone.ground, "{active}: {i}"),
+                    _ => {}
+                }
             }
         }
     }

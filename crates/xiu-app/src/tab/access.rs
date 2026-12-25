@@ -7,7 +7,7 @@ use xiu_core::{
 use xiu_term::access::Text;
 
 pub(crate) struct Snapshot {
-    /// The tab, or zero for Root and the pages.
+    /// The tab or the console. Root and the pages have a number that no terminal has.
     pub id: u64,
     #[allow(dead_code, reason = "adapter query surface")]
     pub title: String,

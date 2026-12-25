@@ -245,6 +245,8 @@ impl<P> Xiu<P> {
                 route,
                 TabKey::Switch
                     | TabKey::Select(_)
+                    | TabKey::Console
+                    | TabKey::Commands
                     | TabKey::NewTab
                     | TabKey::Toggle
                     | TabKey::Close
@@ -465,7 +467,7 @@ mod tests {
         assert_eq!(x.route_stroke(&key, true, false), TabKey::Program);
         x.open_menu();
         assert_eq!(x.route_stroke(&key, false, false), TabKey::Widget);
-        x.switch_surface();
+        x.switch_root();
         assert_eq!(x.route_stroke(&key, false, false), TabKey::Root);
         assert!(x.clipboard.writes.unwrap().is_empty());
     }

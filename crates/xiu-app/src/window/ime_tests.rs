@@ -301,7 +301,7 @@ fn every_order_commits_once_in_the_search_field_the_address_and_the_line_shell()
             match owner {
                 "find" => x.open_find(),
                 "address" => x.ask_address(),
-                _ => x.select_id(0),
+                _ => x.select_id(ROOT),
             }
             replay(&mut x, order);
             let got = match owner {
@@ -401,7 +401,7 @@ fn a_composition_ended_by_a_switch_or_lost_focus_leaves_nothing_anywhere() {
                         here = 2;
                     }
                     "root" => {
-                        x.select_id(0);
+                        x.select_id(ROOT);
                         here = 0;
                     }
                     "menu" => {
@@ -651,7 +651,7 @@ fn the_field_being_edited_places_the_candidates() {
 #[test]
 fn the_line_shells_cursor_follows_the_input_methods_caret() {
     let mut x = ui(Harness::new(Kind::Linux).tab);
-    x.select_id(0);
+    x.select_id(ROOT);
     let col = |x: &Xiu<()>| x.shell.as_ref().unwrap().view().cursor.unwrap().col;
     let start = col(&x);
     for (range, cells) in [

@@ -197,8 +197,10 @@ fn the_row_and_the_address_in_its_place_share_presented_ids_and_leave_find_and_c
     scene.full_frame(&gpu, &grid, widgets);
     let pixels = scene.pixels(&gpu, false);
     let at = |x, y| pixel(&pixels, width, x, y);
-    // Root in front: the mark at λ, and no tab has a block.
-    assert_eq!(at(0, 118), select);
+    // The console in front: λ and its arrow are red, the letter is white, and no tab has a block.
+    let red = [190, 18, 24, 255];
+    assert_eq!((at(0, 118), at(29, 118), at(31, 118)), (red, red, red));
+    assert_eq!((at(15, 118), at(39, 112)), ([255; 4], bar));
     assert_eq!(at(501, 112), bar);
     // The preview against the right end and the hint at its block, each on a line above the row.
     assert_eq!((at(523, 104), at(537, 104)), (panel, ink));

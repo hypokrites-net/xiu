@@ -387,7 +387,7 @@ fn surfaces(x: &mut Ui, mut look: impl FnMut(&mut Ui, &str)) {
         }),
         ("Root", |x| {
             press(x, "Escape", NONE);
-            x.select_id(0);
+            x.select_id(ROOT);
             x.shell
                 .as_mut()
                 .unwrap()
@@ -510,10 +510,23 @@ fn each_role_has_its_type_its_patterns_and_its_properties() {
         Value::Text("running, shell://".into()),
     );
     has(&two, id::IS_SELECTED, Value::Bool(true));
-    has(&two, id::POSITION, Value::Int(3));
-    has(&two, id::SET_SIZE, Value::Int(3));
+    has(&two, id::POSITION, Value::Int(2));
+    has(&two, id::SET_SIZE, Value::Int(2));
     has(&two, id::ENABLED, Value::Bool(true));
     has(&two, id::FOCUSABLE, Value::Bool(false));
+    // λ is a button before the tabs, and says whether the console is in front.
+    let console = find(&root, "Console");
+    assert_eq!(looks(&console), (id::BUTTON, "Invoke".into()));
+    let next = step(&console, win::NavigateDirection_NextSibling).unwrap();
+    assert_eq!(name(&next), "Tabs");
+    let words = |front| Value::Text(format!("{front}, not started, shell://"));
+    has(&console, id::DESCRIPTION, words("not selected"));
+    x.select_id(CONSOLE);
+    show(&mut x);
+    has(&console, id::DESCRIPTION, words("selected"));
+    has(&two, id::IS_SELECTED, Value::Bool(false));
+    x.select_id(2);
+    show(&mut x);
     let circle = find(&root, "Show text");
     assert_eq!(looks(&circle), (id::BUTTON, "Toggle".into()));
     has(&circle, id::TOGGLE_STATE, Value::Int(1));

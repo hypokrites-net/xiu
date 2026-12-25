@@ -101,8 +101,8 @@ pub fn help_text(version: &str, pages: bool) -> String {
         "liminal-xiu {version}: Liminal 修, a terminal in a window of its own
 
 Usage:
-  liminal-xiu                open the window. The profiles of the startup list open as tabs,
-                             at first one with your shell
+  liminal-xiu                open the window with your shell in it. The profiles of the
+                             startup list open as tabs in front of it
   liminal-xiu --no-animation open it without the scheme moving behind the text{window}
   liminal-xiu --classic      draw Xiu as text inside this terminal (Classic mode)
   liminal-xiu --version      print the version and end
@@ -123,9 +123,11 @@ Usage:
                              character typed six times a second: drawn with --overlay), and print
                              what they cost
 
-Root is Xiu's own command line, the first tab, λ. Its commands include help, clear, echo, open, tab,
-profile, scheme, mystify and exit; help lists them all. From a tab, the program xiu gives most of them:
-xiu --help.
+The shell the window opens with is its console. It has no tab: λ at the left of the row of tabs goes
+there, and is red while it is in front. The tabs are the sessions you start or connect to.
+Root is Xiu's own command line. Menu, Commands of Xiu opens it, and so does Ctrl+Shift+X or xiu root.
+Its commands include help, clear, echo, open, tab, profile, scheme, mystify and exit; help lists them
+all. From a shell in the window, the program xiu gives most of them: xiu --help.
 The startup list holds the profiles that open with the window. It belongs to no single profile:
 \"profile set NAME startup work,default\" sets it, whatever NAME is, and \"profile list\" prints it.
 Four symbols sit in the upper-left corner, left to right: a circle, a triangle, a square and an X.

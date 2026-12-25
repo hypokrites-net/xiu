@@ -260,6 +260,11 @@ impl Menu {
     }
 }
 
+/// The way to Root, Xiu's own command line.
+fn commands_of_xiu() -> MenuItem {
+    MenuItem::new("xiu.root", "Commands of Xiu", Scope::Window, Action::Root)
+}
+
 /// The window menu. Sessions are local to this window.
 pub fn window_menu() -> Menu {
     let item = |id, label, action| MenuItem::new(id, label, Scope::Window, action);
@@ -278,7 +283,7 @@ pub fn window_menu() -> Menu {
         Identity::Menu,
         vec!["Menu".into()],
         vec![
-            item("xiu.root", "Root terminal", Action::Root),
+            commands_of_xiu(),
             view,
             item("xiu.help", "Help", Action::Help),
             sessions,
@@ -289,8 +294,8 @@ pub fn window_menu() -> Menu {
     )
 }
 
-/// The menu of a tab in the row: over its rows `lines` with what the row has no room for. λ has no name to
-/// give and does not close.
+/// The menu of a tab in the row: over its rows `lines` with what the row has no room for. λ, which is
+/// zero, is the console: it has no name to give and does not close, and the way to Root stands there.
 pub fn tab_menu(tab: u64, lines: Vec<String>) -> Menu {
     let item = |id, label, action| MenuItem::new(id, label, Scope::Tab, action);
     let mut items = Vec::new();
@@ -299,6 +304,8 @@ pub fn tab_menu(tab: u64, lines: Vec<String>) -> Menu {
         let mut close = item("xiu.tab.close", "Close tab", Action::CloseTab);
         close.capability = Some(Capability::Close);
         items.push(close);
+    } else {
+        items.push(commands_of_xiu());
     }
     items.push(MenuItem::new(
         "xiu.sessions.new",
@@ -1481,7 +1488,10 @@ mod tests {
             actions(&m),
             [Action::RenameTab, Action::CloseTab, Action::NewTab]
         );
-        assert_eq!(actions(&tab_menu(0, vec![])), [Action::NewTab]);
+        assert_eq!(
+            actions(&tab_menu(0, vec![])),
+            [Action::Root, Action::NewTab]
+        );
         assert_eq!(m.of_tab, Some(3));
     }
 
@@ -1568,7 +1578,7 @@ mod tests {
                 assert!(item.label.starts_with(shown.trim_end_matches('…')));
             }
         }
-        assert_eq!(g.row_text[0][0], "Root terminal");
+        assert_eq!(g.row_text[0][0], "Commands of Xiu");
         assert_eq!(g.row_text[1][0], "A view of ver…");
         assert_eq!(g.row_text[3][0], "Sessions & Pref…");
         // With room, a row with an arrow makes the panel wide enough for both.

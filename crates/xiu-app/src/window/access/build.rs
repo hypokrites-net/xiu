@@ -132,8 +132,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return Key::Address;
         }
         match s.active_id() {
-            0 if keys.exclusive || self.shell.is_none() => Key::Document(0),
-            0 => Key::Input,
+            ROOT if keys.exclusive || self.shell.is_none() => Key::Document(ROOT),
+            ROOT => Key::Input,
             id if s.find.is_some() && !keys.exclusive => Key::Find(id),
             id => Key::Document(id),
         }
@@ -177,9 +177,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .iter()
             .map(|r| xiu_core::text::cells(&r.text).map(|(_, label, width)| (label, width)));
         let content = Text::drawn(rows, grid.cols, view.cursor.map(|c| (c.row, c.col)));
-        let id = if page { 0 } else { self.surfaces.active_id() };
+        let id = if page {
+            ROOT
+        } else {
+            self.surfaces.active_id()
+        };
         let shell = self.shell.as_ref()?;
-        let reach = (id == 0 && !page)
+        let reach = (id == ROOT && !page)
             .then(|| shell.reach())
             .filter(|&(_, shown, total)| total > shown)
             .map(|(first, shown, total)| Reach {
@@ -201,7 +205,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     fn document_name(&self, key: Key) -> &str {
         match key {
-            Key::Document(0) => "Root",
+            Key::Document(ROOT) => "Commands of Xiu",
             Key::Page => "Keyboard",
             _ => self
                 .surfaces
@@ -301,11 +305,33 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .when(self.focused && self.key_owner(keys, false) == key)
     }
 
+    /// λ, a button of Xiu's own beside the tabs, then the tabs.
     fn tab_nodes(&self, d: &mut Draft, window: usize, frame: &Frame, free: bool) {
-        let mut list = Node::new(Role::TabList, "Tabs");
-        list.area = frame.bars.strip().and_then(area);
-        let list = d.add(Some(window), Key::Tabs, list);
+        let console = self.surfaces.tabs.console_info();
+        let mut node = Node::new(Role::Button, "Console");
         let active = self.surfaces.active_id();
+        // What the red ground of λ says to the eye.
+        let front = match active {
+            CONSOLE => "selected",
+            _ => "not selected",
+        };
+        node.describe(&format!("{front}, {}, {}", console.state, console.url));
+        let lambda = frame.bars.button(CONSOLE);
+        node.area = lambda.and_then(area);
+        node.state.disabled = !free;
+        node.allows = Allows::PRESS.when(free);
+        d.add(Some(window), Key::Tab(CONSOLE), node);
+        let mut list = Node::new(Role::TabList, "Tabs");
+        // Without λ, which is no tab.
+        list.area = frame.bars.strip().and_then(|row| {
+            let start = lambda.map_or(row.x, |l| l.x + l.width);
+            area(Rect {
+                x: start,
+                width: (row.x + row.width).saturating_sub(start),
+                ..row
+            })
+        });
+        let list = d.add(Some(window), Key::Tabs, list);
         let tab = |id: u64, name: &str| {
             let mut node = Node::new(Role::Tab, name);
             node.area = frame.bars.button(id).and_then(area);
@@ -314,7 +340,6 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             node.allows = Allows::SELECT.when(free);
             node
         };
-        d.add(Some(list), Key::Tab(0), tab(0, "Root"));
         for slot in &self.surfaces.tabs.order {
             let label = slot.label();
             let mut node = tab(slot.id, label.title);
@@ -377,7 +402,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         .is_some_and(|s| s.content.origin.is_some() && !s.content.concealed),
             );
         let document = d.add(Some(window), key, node);
-        let Some(shell) = self.shell.as_ref().filter(|_| id == 0) else {
+        let Some(shell) = self.shell.as_ref().filter(|_| id == ROOT) else {
             return;
         };
         if keys.exclusive {

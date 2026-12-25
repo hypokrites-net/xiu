@@ -153,6 +153,8 @@ pub fn ended_line(how: Ended, at: &str) -> String {
 
 /// What the tab's chrome offers once its shell ended.
 pub const ENDED_HINT: &str = "Enter: start again · Ctrl+Shift+W: close";
+/// The same where nothing closes it: in the window's own console.
+pub const RESTART_HINT: &str = "Enter: start again";
 
 #[cfg(test)]
 mod tests {

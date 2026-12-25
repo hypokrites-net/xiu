@@ -72,8 +72,8 @@ impl Blink {
         }
     }
 
-    pub(super) fn retain_tab(&mut self, id: u64) {
-        if self.cursor.is_some_and(|cursor| cursor.tab != id) {
+    pub(super) fn retain_tab(&mut self, id: Option<u64>) {
+        if self.cursor.is_some_and(|cursor| Some(cursor.tab) != id) {
             self.restart();
         }
     }
@@ -214,7 +214,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 mod tests {
     use super::*;
     use crate::tab::tests::Harness;
-    use crate::window::{FrameInput, tests::ui};
+    use crate::window::{FrameInput, ROOT, tests::ui};
     use winit::event::Ime;
     use xiu_pty::lifecycle::Kind;
     use xiu_term::Config;
@@ -410,7 +410,7 @@ mod tests {
         x.select_id(2);
         x.select_id(1);
         assert!(on(&mut x, 2126));
-        x.select_id(0);
+        x.select_id(ROOT);
         assert_eq!(frame(&mut x, 2125), FrameInput::Root);
         assert_eq!(x.surfaces.blink_wait(2125, None, true, true), (false, None));
     }

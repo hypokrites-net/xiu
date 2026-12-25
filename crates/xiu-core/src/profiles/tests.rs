@@ -80,6 +80,7 @@ fn defaults_and_every_setting_survive_a_roundtrip() {
         p.list()
             .contains("dev (default)  wsl://\nStartup tabs  dev,default,dev")
     );
+    assert!(Profiles::default().list().ends_with("\nStartup tabs  none"));
     assert!(
         p.show("dev")
             .unwrap()

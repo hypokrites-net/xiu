@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::sync::LazyLock;
 
-use super::{ActiveEventLoop, Effect, Front, Keyboard, Shell, UserEvent, Xiu, change_title};
+use super::{ActiveEventLoop, Effect, Front, Keyboard, ROOT, Shell, UserEvent, Xiu, change_title};
 #[path = "command_server/mod.rs"]
 mod command_server;
 use command_server::{Dispatcher, Server};
@@ -92,7 +92,7 @@ pub(super) fn event(xiu: &mut Xiu, event_loop: &ActiveEventLoop, event: UserEven
             let ids: Vec<_> = xiu.surfaces.tabs.order.iter().map(|s| s.id).collect();
             xiu.pause_questions(xiu.started.elapsed().as_millis() as u64);
             if let Some(shell) = &mut xiu.shell {
-                shell.set_tabs(xiu.surfaces.tabs.summaries());
+                xiu.surfaces.tabs.tell(shell);
             }
             if let Some(shell) = &mut xiu.shell
                 && let Some(change) = HOST.with_borrow(|host| {
@@ -133,7 +133,7 @@ fn sync_request<P: Clone + Send + Sync + 'static>(xiu: &mut Xiu<P>, target: Opti
     let target = target.unwrap_or_else(|| xiu.surfaces.active_id());
     if let Some(title) = xiu.shell.as_mut().and_then(Shell::take_title) {
         let title = xiu_term::clean_title(&title);
-        if target == 0 {
+        if target == ROOT {
             HOST.with_borrow_mut(|host| host.root_title = Some(title));
         } else if let Some(slot) = xiu.surfaces.tabs.by_id_mut(target) {
             slot.set_title(title);
@@ -259,9 +259,12 @@ mod tests {
         request(&mut x, 1, "demo");
         x.tab_wake(1);
         assert_eq!(x.surfaces.tabs.current().unwrap().title(), "demo");
-        x.select_id(0);
-        request(&mut x, 0, "root");
+        x.select_id(ROOT);
+        request(&mut x, ROOT, "root");
         request(&mut x, 1, "hidden");
+        // The console is a terminal like a tab's, and its title is its own.
+        request(&mut x, 0, "tools");
+        assert_eq!(x.surfaces.tabs.console_info().title, "tools");
         assert_eq!(x.surfaces.tabs.summaries()[0].title, "hidden");
         x.select_id(1);
         assert_eq!(x.surfaces.tabs.current().unwrap().label().title, "hidden");

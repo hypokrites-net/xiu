@@ -98,7 +98,10 @@ impl Surfaces {
             _ => pointer.rested()?,
         };
         let text = match stop {
-            Stop::Tab(0) => "Root, the window's own command line".into(),
+            Stop::Tab(CONSOLE) => {
+                let state = self.tabs.console_info().state;
+                format!("Console  ·  {state}  ·  Ctrl+Alt+Home")
+            }
             Stop::Tab(id) => self.tab_lines(id)?.join("  ·  "),
             _ => "New tab  ·  Ctrl+Shift+T".into(),
         };
@@ -180,8 +183,12 @@ impl Surfaces {
                 .widget()
                 .is_some_and(|w| w.identity == Identity::Reserved(Reserved::Trust));
         Some(match host {
-            TabKey::Switch if !ctx.tab_exists => TabKey::Widget,
-            TabKey::Toggle | TabKey::Switch | TabKey::Select(_) | TabKey::Close => host,
+            TabKey::Toggle
+            | TabKey::Switch
+            | TabKey::Select(_)
+            | TabKey::Console
+            | TabKey::Commands
+            | TabKey::Close => host,
             TabKey::Paste if trust => TabKey::Paste,
             _ if trust
                 && stroke.mods == ModifiersState::CONTROL

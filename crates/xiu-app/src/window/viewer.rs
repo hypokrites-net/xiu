@@ -1,6 +1,6 @@
 //! Terminal output and an explicit local viewer gesture have separate entry
 //! points. In particular the wake queue cannot dispatch an OS link action.
-use super::{Xiu, copy::Clipboard};
+use super::{Xiu, copy::Clipboard, tabs::ROOT};
 use crate::tab::{Tab, session_action};
 use std::sync::{Arc, Mutex, PoisonError};
 use url::Url;
@@ -147,8 +147,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// What a worker tells when nothing opened the target of `action`.
     fn report(&self, action: &ViewerAction) -> impl FnOnce(&'static str) + Send + 'static + use<P> {
         let (told, events) = (self.unopened.clone(), self.events.clone());
+        // A page is no terminal's.
         let tab = if self.html_visible() {
-            0
+            ROOT
         } else {
             self.surfaces.active_id()
         };
@@ -928,7 +929,7 @@ mod tests {
         }
         // Another tab takes the question away with its link.
         x.follow_link(1, link(evil, "https://bank.test"));
-        x.select_id(0);
+        x.select_id(ROOT);
         assert!(x.surfaces.menu.is_none() && x.menu_link.is_none());
     }
 
@@ -1010,9 +1011,9 @@ mod tests {
         x.focused = false;
         request(&mut x);
         x.focused = true;
-        x.switch_surface();
+        x.switch_root();
         request(&mut x);
-        x.switch_surface();
+        x.switch_root();
         assert_eq!(x.clipboard.text(), None);
         request(&mut x);
         assert_eq!(x.clipboard.text().as_deref(), Some("A\nB"));
@@ -1029,7 +1030,7 @@ mod tests {
         let mut x = ui(first.tab);
         x.clipboard.writes = Some(Vec::new());
         x.surfaces.tabs.as_mut().unwrap().toggle_osc52();
-        x.select_id(0);
+        x.select_id(ROOT);
         let id = x.surfaces.tabs.push("shell://", "Shell");
         let second = Harness::numbered(id, Kind::Conpty);
         x.surfaces.attach(second.tab);

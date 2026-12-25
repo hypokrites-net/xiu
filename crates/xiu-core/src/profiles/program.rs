@@ -104,11 +104,11 @@ impl Profile {
 }
 
 impl Profiles {
+    /// How often a program starts with the window: the default profile's in the console, and once for each
+    /// time that the profile stands in the startup list.
     fn opens_with_window(&self, name: &str) -> usize {
-        if self.startup.is_empty() {
-            return usize::from(self.default == name);
-        }
-        self.startup.iter().filter(|n| *n == name).count()
+        let listed = self.startup.iter().filter(|n| *n == name).count();
+        usize::from(self.default == name) + listed
     }
 
     /// The programs that start by this collection and did not by `before`: under a name that had

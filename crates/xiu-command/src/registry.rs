@@ -227,8 +227,11 @@ pub fn complete(
             [name, rest @ ..] => {
                 if let Some(cmd) = crate::local_commands().find(|cmd| cmd.help.name == [*name]) {
                     tabs = cmd.takes_tab() && rest.is_empty();
+                    if tabs {
+                        choices.push("console");
+                    }
                     if let [n] = rest
-                        && crate::builtin::number(n).is_some()
+                        && crate::builtin::terminal(n).is_some()
                     {
                         choices.extend(cmd.choices().iter().map(|(name, _)| *name));
                     }
@@ -368,6 +371,21 @@ mod tests {
                 );
             }
         }
+        // The console has no number, only its name.
+        let words = ["zoom", "console", "in"].map(str::to_owned);
+        let (cmd, rest) = local.lookup_handler(&words).unwrap();
+        assert_eq!(
+            cmd.parse(rest),
+            Ok(LocalAction::Terminal(crate::CONSOLE, Larger))
+        );
+        assert_eq!(
+            complete(local.help(), "copy ", &values),
+            ["console", "1", "2"]
+        );
+        assert_eq!(
+            complete(local.help(), "zoom console ", &values),
+            ["in", "out", "reset"]
+        );
         for line in [
             "preferences extra",
             "copy",

@@ -67,8 +67,9 @@ target/release/liminal-xiu          # Linux
 target\release\liminal-xiu.exe      # Windows
 ```
 
-The window opens with one tab and your shell in it: Windows PowerShell on Windows, the shell of your account on Linux.
-`Ctrl+Shift+T` and then `Enter` open another tab. **Menu**, at the top left, has the settings.
+The window opens with your shell in it: Windows PowerShell on Windows, the shell of your account on Linux.
+`Ctrl+Shift+T` and then `Enter` open a tab, and `λ` at the bottom left leads back. **Menu**, at the top left, has the
+settings.
 [docs/GUIDE.md](docs/GUIDE.md) explains the rest.
 
 To try Xiu without leaving settings behind, let it keep them in a folder that you delete afterwards:

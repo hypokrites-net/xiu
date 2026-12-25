@@ -16,6 +16,7 @@ struct Fake {
     title: Option<String>,
     times: Option<bool>,
     tabs: Vec<TabInfo>,
+    console: Option<TabInfo>,
     requests: Vec<TabRequest>,
     profiles: Vec<String>,
     scene_resets: usize,
@@ -177,6 +178,9 @@ impl Context for Fake {
     fn tabs(&self) -> &[TabInfo] {
         &self.tabs
     }
+    fn console(&self) -> Option<&TabInfo> {
+        self.console.as_ref()
+    }
     fn request_tab(&mut self, request: TabRequest) -> bool {
         if self.refuse_tabs {
             return false;
@@ -241,7 +245,7 @@ fn usage(text: &str) -> String {
     format!("usage: {text}\n")
 }
 
-const TAB: &str = "tab [<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]";
+const TAB: &str = "tab [list|<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]";
 
 #[test]
 fn every_builtin_answers_each_argument_shape_with_one_status_and_text() {
@@ -348,8 +352,13 @@ fn every_builtin_answers_each_argument_shape_with_one_status_and_text() {
             &["tab", "jump"],
             Usage,
             "",
-            "tab: unknown verb; say next, prev, new, close, rename or a tab number\nusage: tab [<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]\n",
+            "tab: unknown verb; say list, next, prev, new, close, rename or a tab number\nusage: tab [list|<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]\n",
         ),
+        (&["tab", "list", "x"], Usage, "", &usage(TAB)),
+        (&["root"], Done, "", ""),
+        (&["root", "x"], Usage, "", &usage("root")),
+        (&["console"], Done, "", ""),
+        (&["console", "1"], Usage, "", &usage("console")),
         (&["tab", "new", "shell://"], Done, "", ""),
         (&["open"], Usage, "", &usage("open <url>")),
         (&["open", "  "], Usage, "", &usage("open <url>")),
@@ -461,8 +470,8 @@ fn help_for_an_unknown_command_lists_the_valid_ones_without_echoing_controls() {
     assert_eq!(status, Status::Usage);
     assert_eq!(
         out.stderr,
-        "help: no such command: zap\u{fffd}; commands: backend, help, mystify, opacity, open, overlay, \
-         profile, row, scene, scheme, tab, times, title, version\n"
+        "help: no such command: zap\u{fffd}; commands: backend, console, help, mystify, opacity, open, \
+         overlay, profile, root, row, scene, scheme, tab, times, title, version\n"
     );
 }
 
@@ -481,6 +490,38 @@ fn the_local_scheme_shorthand_shares_the_usage_path() {
         Status::Done
     );
     assert_eq!(out.stdout, "scheme: ball\n");
+}
+
+#[test]
+fn the_console_is_listed_apart_from_the_tabs_and_is_gone_to_by_name() {
+    let registry = builtins();
+    let mut ctx = Fake::new();
+    ctx.console = Some(TabInfo {
+        title: "default".into(),
+        url: "shell://".into(),
+        state: "running",
+    });
+    ctx.tabs.truncate(1);
+    for words in [&["tab"][..], &["tab", "list"]] {
+        let (status, out) = run_in(&registry, &mut ctx, words);
+        assert_eq!(status, Status::Done);
+        assert_eq!(
+            out.stdout,
+            "console  default  shell://  running\n1  t1  shell://  running\n"
+        );
+    }
+    ctx.tabs.clear();
+    let (_, out) = run_in(&registry, &mut ctx, &["tab", "list"]);
+    assert_eq!(out.stdout, "console  default  shell://  running\nno tabs\n");
+    // It has no number, so no command for a tab reaches it.
+    for words in [&["tab", "0"][..], &["tab", "close", "0"]] {
+        assert_eq!(run_in(&registry, &mut ctx, words).0, Status::Usage);
+    }
+    assert!(ctx.requests.is_empty());
+    for words in [&["console"], &["root"]] {
+        assert_eq!(run_in(&registry, &mut ctx, words).0, Status::Done);
+    }
+    assert_eq!(ctx.requests, [TabRequest::Console, TabRequest::Root]);
 }
 
 #[test]
