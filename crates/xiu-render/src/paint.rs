@@ -23,6 +23,7 @@ use crate::cells::prepare_cells;
 use crate::cells::{CellInstance, CellLayers, CellLook, Grid};
 use crate::console::{Console, Painted, PanelPass, Repaint, row_band, view_damage};
 use crate::glyphs::{Face, GlyphSource, bitmap_for, console_strike, key_for};
+use crate::tube::TubePass;
 use crate::view_term::ViewTerm;
 use crate::viewport::{Row, RowCache, TermExtras, Viewport};
 use crate::{scene, toggle};
@@ -47,11 +48,16 @@ pub struct Schemes {
 /// No scheme on a normalized target can exceed white. Cap that white to
 /// linear 0.04 (about sRGB 57), below the default text's 4.5:1 limit.
 fn dim_vertices(srgb: bool) -> Vec<f32> {
-    let alpha = if srgb { 0.96 } else { 1.0 - 56.0 / 255.0 };
+    let alpha = dim_alpha(srgb);
     [[-1., -1.], [3., -1.], [-1., 3.]]
         .into_iter()
         .flat_map(|[x, y]| [x, y, 0., 0., 0., alpha])
         .collect()
+}
+
+/// How much of a scheme is covered under the text.
+fn dim_alpha(srgb: bool) -> f32 {
+    if srgb { 0.96 } else { 1.0 - 56.0 / 255.0 }
 }
 
 /// The background.
@@ -518,7 +524,8 @@ impl Depth {
 pub struct Painter {
     glyphs: Box<dyn GlyphSource>,
     settings: ConsoleSettings,
-    widget_layers: Option<[xiu_draw::text::Text; 2]>,
+    /// The bars first, then a layer for each open pop-up, the lowest first.
+    widget_layers: Vec<xiu_draw::text::Text>,
     frame_glyphs: [HashMap<Box<str>, FrameEntry>; 4],
     back: RowText,
     text: RowText,
@@ -530,12 +537,21 @@ pub struct Painter {
     depth: Option<Depth>,
     pose: Pose,
     refresh: bool,
+    /// The level the text is drawn at while it is switched on or off ([`crate::tube`]); none at
+    /// rest, then the panel is drawn as ever.
+    tube: Option<f64>,
+    /// Made at the first switch.
+    tube_pass: Option<TubePass>,
     anisotropy: u16,
     max_side: u32,
     pub(crate) submitted: Option<(Camera, HitGrid)>,
     symbols: Option<(Chrome, (u32, u32), f64)>,
     pub(crate) high_contrast: bool,
+    pub(crate) row_look: chrome::RowLook,
     pub(crate) defer_symbols: bool,
+    /// A page is drawn between the ground and the text: while the text is switched on or off
+    /// it is drawn after the page ([`Painter::tube_after_page`]), and covers it where it is lit.
+    pub(crate) tube_over_page: bool,
     #[cfg(test)]
     pub(crate) force_nearest: bool,
     #[cfg(test)]
@@ -582,7 +598,7 @@ impl Painter {
         Painter {
             glyphs,
             settings: ConsoleSettings::default(),
-            widget_layers: None,
+            widget_layers: Vec::new(),
             frame_glyphs: Default::default(),
             back: RowText::new(device, cache, format, Layer::Back),
             text: RowText::new(device, cache, format, Layer::Text),
@@ -594,12 +610,16 @@ impl Painter {
             depth: None,
             pose: Pose::FLAT,
             refresh: true,
+            tube: None,
+            tube_pass: None,
             anisotropy: 1,
             max_side: device.limits().max_texture_dimension_2d,
             submitted: None,
             symbols: None,
             high_contrast: false,
+            row_look: chrome::RowLook::default(),
             defer_symbols: false,
+            tube_over_page: false,
             #[cfg(test)]
             force_nearest: false,
             #[cfg(test)]
@@ -647,6 +667,12 @@ impl Painter {
 
     pub(crate) fn set_post_pass(&mut self, post: Option<Box<dyn scene::PostPass>>) {
         self.scene.set_post_pass(post);
+    }
+
+    /// The level the text is drawn at from the next frame on ([`crate::tube`]); none: at rest.
+    /// Level 1 is the clear picture, so it too is at rest: the panel as ever, pixel for pixel.
+    pub fn set_tube(&mut self, level: Option<f64>) {
+        self.tube = level.filter(|level| *level < 1.0);
     }
 
     pub fn cell(&self) -> CellSize {
@@ -927,6 +953,29 @@ impl Painter {
         self.backdrop.draw(&mut pass);
     }
 
+    /// Whether the text is being switched on or off in this frame ([`crate::tube`]).
+    #[cfg(any(test, feature = "page"))]
+    pub(crate) fn switching(&self) -> bool {
+        self.tube.is_some()
+    }
+
+    /// The text switched on or off over a page: drawn after the page's own commands, so the
+    /// page is seen around the lit area until the text is there, and again as it goes.
+    #[cfg(any(test, feature = "page"))]
+    pub(crate) fn tube_after_page(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+    ) {
+        if !(self.switching() && self.tube_over_page) {
+            return;
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.draw_panel(&mut encoder, target, true, true);
+        queue.submit([encoder.finish()]);
+    }
+
     /// A page submits its own commands between the panel and window chrome.
     #[cfg(feature = "page")]
     pub(crate) fn symbols_after_page(
@@ -988,7 +1037,8 @@ impl Painter {
                 target,
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             );
-        } else if dim {
+        } else if dim && self.tube.is_none() {
+            // While the text is switched, its own pass dims the scheme, under the lit area only.
             let dimmer = self.scheme_dim.get_or_insert_with(|| {
                 let mut dimmer = Backdrop::new(device, self.format);
                 dimmer.prepare(device, queue, &dim_vertices(self.format.is_srgb()));
@@ -1026,7 +1076,36 @@ impl Painter {
         {
             self.recorded.uniform_writes = usize::from(_wrote);
         }
-        self.draw_panel(&mut encoder, target, flat);
+        let tube = self.tube.is_some();
+        if let (Some(level), Some(depth)) = (self.tube, &self.depth) {
+            let dim = if self.tube_over_page {
+                1.
+            } else if scheme.is_some() {
+                dim_alpha(self.format.is_srgb())
+            } else {
+                0.
+            };
+            let console = self.console.as_ref().unwrap();
+            let switching = self
+                .tube_pass
+                .get_or_insert_with(|| TubePass::new(device, self.format));
+            switching.prepare(
+                device,
+                queue,
+                self.panel.transform(),
+                (&console.view, console.texture.width()),
+                level,
+                depth.size,
+                self.scale,
+                dim,
+            );
+            switching.add_up(&mut encoder);
+            #[cfg(test)]
+            self.recorded.passes.push("columns");
+        }
+        if !(tube && self.tube_over_page) {
+            self.draw_panel(&mut encoder, target, flat, tube);
+        }
         if !self.defer_symbols {
             self.draw_symbols(&mut encoder, target);
         }
@@ -1119,6 +1198,7 @@ impl Painter {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         flat: bool,
+        tube: bool,
     ) {
         self.scene.record(encoder, target, |encoder, target| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1145,10 +1225,15 @@ impl Painter {
                 pass.draw(0..4, 0..1);
             }
             let console = self.console.as_ref().unwrap();
-            self.panel.draw(&mut pass, console, flat);
+            match &self.tube_pass {
+                Some(switching) if tube => switching.draw(&mut pass),
+                _ => self.panel.draw(&mut pass, console, flat),
+            }
         });
         #[cfg(test)]
-        self.recorded.passes.push("panel");
+        self.recorded
+            .passes
+            .push(if tube { "tube" } else { "panel" });
     }
 
     /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
@@ -1316,6 +1401,9 @@ impl Painter {
                     self.panel
                         .create_console(device, self.format, desired, self.anisotropy),
                 );
+            if let Some(switching) = &mut self.tube_pass {
+                switching.forget();
+            }
             self.painted = None;
         }
         let raster = Raster::new(size, desired);
@@ -1418,6 +1506,12 @@ impl Painter {
         );
         self.view_term = Some(adapter);
         changed
+    }
+
+    /// Whether the pass of the switch was ever made.
+    #[cfg(test)]
+    pub(crate) fn tube_made(&self) -> bool {
+        self.tube_pass.is_some()
     }
 
     #[cfg(test)]

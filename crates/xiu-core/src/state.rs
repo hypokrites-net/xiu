@@ -1,5 +1,5 @@
 //! Where the window's place is kept, per OS account: the registry on Windows
-//! (HKCU\Software\Liminal\Xiu, values `place` and `scheme`), the XDG state folder on Linux
+//! (HKCU\Software\Liminal\Xiu, values `place`, `scheme` and `effect`), the XDG state folder on Linux
 //! (liminal-xiu/window.toml). `LIMINAL_XIU_STATE` names a folder that is used instead, on either
 //! OS, for checks and tests. Everything is behind [`PlaceStore`], with [`MemoryStore`] standing in
 //! for tests, and the registry behind [`Registry`], so no test writes the user's registry or
@@ -38,6 +38,35 @@ pub trait PlaceStore {
     fn save(&self, place: &WindowPlace) -> io::Result<()>;
     fn load_scheme(&self) -> io::Result<Option<String>>;
     fn save_scheme(&self, name: &str) -> io::Result<()>;
+    /// The setting of the row of tabs, as the shell gave it to keep: lower-case words. A store that keeps none
+    /// has none, and the row is then as Xiu comes.
+    fn load_row(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+    fn save_row(&self, _row: &str) -> io::Result<()> {
+        Ok(())
+    }
+    /// Whether the text is switched on and off as a tube television does it
+    /// ([`crate::overlay::Tube`]): the value `effect`, `on` or `off`, beside the place and the
+    /// scheme. None when nothing (readable) is kept: then it is on.
+    fn load_effect(&self) -> io::Result<Option<bool>> {
+        Ok(None)
+    }
+}
+
+/// Whether `row` is what a store keeps for the row of tabs: a few words of lower-case letters, digits and `-`.
+fn row_words(row: &str) -> bool {
+    let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b' ';
+    !row.is_empty() && row.len() <= 256 && row.bytes().all(word)
+}
+
+/// The value of `effect` as it is kept: `on` or `off`.
+fn effect_value(value: &str) -> Option<bool> {
+    match value.trim().trim_matches('"') {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// A store in memory: what tests use, and what Xiu falls back to with nowhere to keep it.
@@ -45,6 +74,7 @@ pub trait PlaceStore {
 pub struct MemoryStore {
     kept: Mutex<Option<WindowPlace>>,
     scheme: Mutex<Option<String>>,
+    row: Mutex<Option<String>>,
 }
 
 impl MemoryStore {
@@ -54,6 +84,18 @@ impl MemoryStore {
 }
 
 impl PlaceStore for MemoryStore {
+    fn load_row(&self) -> io::Result<Option<String>> {
+        Ok(self.row.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    fn save_row(&self, row: &str) -> io::Result<()> {
+        if !row_words(row) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        *self.row.lock().unwrap_or_else(|e| e.into_inner()) = Some(row.into());
+        Ok(())
+    }
+
     fn load_scheme(&self) -> io::Result<Option<String>> {
         Ok(self
             .scheme
@@ -186,8 +228,16 @@ fn whole_lines(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn scheme_line(line: &str) -> Option<&str> {
+    value_line(line, "scheme")
+}
+
+fn row_line(line: &str) -> Option<&str> {
+    value_line(line, "row")
+}
+
+fn value_line<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let (key, value) = line.split_once('=')?;
-    (key.trim() == "scheme").then(|| value.trim().trim_matches('"'))
+    (key.trim() == name).then(|| value.trim().trim_matches('"'))
 }
 
 impl FolderStore {
@@ -260,6 +310,35 @@ fn place_key(key: &str) -> bool {
 }
 
 impl PlaceStore for FolderStore {
+    fn load_row(&self) -> io::Result<Option<String>> {
+        let text = self.read_state()?.unwrap_or_default();
+        let kept = whole_lines(&text).find_map(row_line);
+        Ok(kept.filter(|row| row_words(row)).map(str::to_owned))
+    }
+
+    fn save_row(&self, row: &str) -> io::Result<()> {
+        if !row_words(row) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut text = String::new();
+        for line in whole_lines(&self.editable_state()?).filter(|line| row_line(line).is_none()) {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str(&format!("row = \"{row}\"\n"));
+        self.write_state(text, None)
+    }
+
+    fn load_effect(&self) -> io::Result<Option<bool>> {
+        // A line somebody typed in, and often the last one without its end: it is read all
+        // the same (a value that was cut off is neither `on` nor `off`).
+        let text = self.read_state()?.unwrap_or_default();
+        Ok(text.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "effect").then(|| effect_value(value))?
+        }))
+    }
+
     fn load_scheme(&self) -> io::Result<Option<String>> {
         let text = self.read_state()?.unwrap_or_default();
         Ok(whole_lines(&text).find_map(scheme_line).map(str::to_owned))
@@ -371,6 +450,25 @@ impl<R: Registry> RegistryStore<R> {
 }
 
 impl<R: Registry> PlaceStore for RegistryStore<R> {
+    fn load_row(&self) -> io::Result<Option<String>> {
+        let kept = self.registry.read_string("row")?;
+        Ok(kept.filter(|row| row_words(row)))
+    }
+
+    fn save_row(&self, row: &str) -> io::Result<()> {
+        if !row_words(row) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.registry.write_string("row", row)
+    }
+
+    fn load_effect(&self) -> io::Result<Option<bool>> {
+        Ok(self
+            .registry
+            .read_string("effect")?
+            .and_then(|value| effect_value(&value)))
+    }
+
     fn load_scheme(&self) -> io::Result<Option<String>> {
         self.registry.read_string("scheme")
     }
@@ -654,6 +752,115 @@ mod tests {
             assert_eq!(store.load_scheme().unwrap().as_deref(), Some("none"));
             assert_eq!(store.load().unwrap(), Some(place()));
         }
+    }
+
+    #[test]
+    fn the_rows_setting_is_kept_beside_the_place_and_the_scheme_in_every_store() {
+        let temp = TempFolder::new();
+        let folder = FolderStore::new(&temp.0);
+        let registry = RegistryStore::new(InMemoryRegistry::default());
+        let memory = MemoryStore::new();
+        for store in [&folder as &dyn PlaceStore, &registry, &memory] {
+            assert_eq!(store.load_row().unwrap(), None);
+            store.save_row("classic load date time host").unwrap();
+            store.save(&place()).unwrap();
+            store.save_scheme("ball").unwrap();
+            assert_eq!(
+                store.load_row().unwrap().as_deref(),
+                Some("classic load date time host")
+            );
+            // the newest is the one kept, and neither of the others is touched by it
+            store.save_row("vivid").unwrap();
+            assert_eq!(store.load_row().unwrap().as_deref(), Some("vivid"));
+            assert_eq!(store.load_scheme().unwrap().as_deref(), Some("ball"));
+            assert_eq!(store.load().unwrap(), Some(place()));
+            // Only a few lower-case words are kept: nothing that could be more than a list of names.
+            let long = "a".repeat(257);
+            for bad in [
+                "",
+                "Vivid",
+                "vivid\nx = 1",
+                "vivid \"host\"",
+                "a=b",
+                long.as_str(),
+            ] {
+                assert!(store.save_row(bad).is_err(), "{bad:?}");
+            }
+            assert_eq!(store.load_row().unwrap().as_deref(), Some("vivid"));
+        }
+        // The file has one line for it, and what is there that is no such list is not taken for one.
+        let text = fs::read_to_string(folder.file()).unwrap();
+        assert_eq!(text.matches("row = ").count(), 1);
+        assert!(text.contains("row = \"vivid\"\n") && text.contains("scheme = \"ball\"\n"));
+        fs::write(folder.file(), text.replace("\"vivid\"", "\"VIVID; x\"")).unwrap();
+        assert_eq!(folder.load_row().unwrap(), None);
+        assert_eq!(folder.load_scheme().unwrap().as_deref(), Some("ball"));
+        let kept = InMemoryRegistry::default();
+        kept.values
+            .borrow_mut()
+            .insert("row".into(), "Not\u{1b}Words".into());
+        assert_eq!(RegistryStore::new(kept).load_row().unwrap(), None);
+        // A store that keeps no such setting has none, and takes one without keeping it.
+        struct Bare;
+        impl PlaceStore for Bare {
+            fn load(&self) -> io::Result<Option<WindowPlace>> {
+                Ok(None)
+            }
+            fn save(&self, _: &WindowPlace) -> io::Result<()> {
+                Ok(())
+            }
+            fn load_scheme(&self) -> io::Result<Option<String>> {
+                Ok(None)
+            }
+            fn save_scheme(&self, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        Bare.save_row("vivid").unwrap();
+        assert_eq!(Bare.load_row().unwrap(), None);
+    }
+
+    #[test]
+    fn the_effect_is_read_beside_the_place_and_the_scheme_and_kept_by_both() {
+        let temp = TempFolder::new();
+        let folder = FolderStore::new(&temp.0);
+        assert_eq!(folder.load_effect().unwrap(), None, "nothing kept: on");
+        fs::create_dir_all(&temp.0).unwrap();
+        fs::write(folder.file(), "effect = \"off\"\n").unwrap();
+        assert_eq!(folder.load_effect().unwrap(), Some(false));
+        // a move of the window and a change of the scheme keep it
+        folder.save(&place()).unwrap();
+        folder.save_scheme("ball").unwrap();
+        assert_eq!(folder.load_effect().unwrap(), Some(false));
+        assert_eq!(folder.load().unwrap(), Some(place()));
+        assert_eq!(folder.load_scheme().unwrap().as_deref(), Some("ball"));
+        fs::write(folder.file(), "effect = on\n").unwrap();
+        assert_eq!(folder.load_effect().unwrap(), Some(true));
+        // typed in as the last line, without its end, and in Windows' line ends
+        fs::write(folder.file(), "scheme = \"ball\"\neffect = \"off\"").unwrap();
+        assert_eq!(folder.load_effect().unwrap(), Some(false));
+        fs::write(folder.file(), "effect = \"off\"\r\nscheme = \"ball\"\r\n").unwrap();
+        assert_eq!(folder.load_effect().unwrap(), Some(false));
+        fs::write(folder.file(), "effect = \"of").unwrap();
+        assert_eq!(folder.load_effect().unwrap(), None, "cut off: on");
+        fs::write(folder.file(), "effect = \"sometimes\"\n").unwrap();
+        assert_eq!(
+            folder.load_effect().unwrap(),
+            None,
+            "neither on nor off: on"
+        );
+        let registry = InMemoryRegistry::default();
+        assert_eq!(RegistryStore::new(registry).load_effect().unwrap(), None);
+        let registry = InMemoryRegistry::default();
+        registry
+            .values
+            .borrow_mut()
+            .insert("effect".into(), "off".into());
+        assert_eq!(
+            RegistryStore::new(registry).load_effect().unwrap(),
+            Some(false)
+        );
+        assert_eq!(MemoryStore::new().load_effect().unwrap(), None);
     }
 
     #[test]

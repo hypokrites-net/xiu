@@ -358,6 +358,7 @@ impl Tree {
                 (s.modal, "modal"),
                 (s.password, "password"),
                 (s.expands, "opens"),
+                (s.expanded == Some(true), "expanded"),
                 (n.area.is_none(), "unseen"),
                 (n.allows.has(Allows::PRESS), "+press"),
                 (n.allows.has(Allows::SELECT), "+select"),

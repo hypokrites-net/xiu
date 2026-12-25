@@ -437,3 +437,7 @@ mod tests {
         assert!(x.surfaces.find.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "popups_tests.rs"]
+mod popups_tests;

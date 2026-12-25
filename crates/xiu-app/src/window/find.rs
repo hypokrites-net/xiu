@@ -265,6 +265,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     | TabKey::Toggle
                     | TabKey::Close
                     | TabKey::ResetScene
+                    | TabKey::Control(_)
             )
         {
             TabKey::Find

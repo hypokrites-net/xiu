@@ -184,6 +184,13 @@ pub struct Shell {
     schemes: Vec<(String, String)>,
     scheme: Option<String>,
     scheme_changed: bool,
+    /// The row of tabs (`row`): the plug-ins that the app has for its right side and its sets of colours, each in
+    /// the app's order; the plug-ins that stand there, in their order, and the set in use (saved by the app).
+    row_plugins: Vec<String>,
+    row_colour_sets: Vec<String>,
+    row: Vec<String>,
+    row_colours: usize,
+    row_changed: bool,
     /// Consumed once by the window, regardless of the input path.
     requested_title: Option<String>,
     requested_times: Option<bool>,
@@ -266,6 +273,11 @@ impl Shell {
             schemes: Vec::new(),
             scheme: None,
             scheme_changed: false,
+            row_plugins: Vec::new(),
+            row_colour_sets: Vec::new(),
+            row: Vec::new(),
+            row_colours: 0,
+            row_changed: false,
             requested_title: None,
             requested_times: None,
             requested_scene: None,
@@ -345,6 +357,51 @@ impl Shell {
     /// The scheme to draw behind the text (`scheme set` changes it); none when the app gave none.
     pub fn scheme(&self) -> Option<&str> {
         self.scheme.as_deref()
+    }
+
+    /// What the app has for the row of tabs: the plug-ins for its right side and its sets of colours, and what
+    /// was `kept` of the person's choice, as [`Shell::take_row_change`] gave it. Without that, or when it names
+    /// what the app does not have, all plug-ins stand there in the app's order, in the first set of colours.
+    pub fn set_row(&mut self, plugins: &[&str], colour_sets: &[&str], kept: Option<&str>) {
+        self.row_plugins = plugins.iter().map(|name| name.to_string()).collect();
+        self.row_colour_sets = colour_sets.iter().map(|name| name.to_string()).collect();
+        self.row_changed = false;
+        let mut words = kept.unwrap_or_default().split_whitespace();
+        let colours = words
+            .next()
+            .and_then(|kept| colour_sets.iter().position(|set| *set == kept));
+        let row: Vec<String> = words.map(str::to_string).collect();
+        match colours {
+            Some(colours) if self.row_known(&row) => (self.row, self.row_colours) = (row, colours),
+            _ => (self.row, self.row_colours) = (self.row_plugins.clone(), 0),
+        }
+    }
+
+    fn row_known(&self, row: &[String]) -> bool {
+        let mut seen = Vec::new();
+        row.iter().all(|name| {
+            let fresh = !seen.contains(&name);
+            seen.push(name);
+            fresh && self.row_plugins.contains(name)
+        })
+    }
+
+    /// The plug-ins at the right of the row of tabs in their order, and the name of the row's set of colours
+    /// (empty when the app gave none).
+    pub fn row(&self) -> (&[String], &str) {
+        let colours = self.row_colour_sets.get(self.row_colours);
+        (&self.row, colours.map_or("", String::as_str))
+    }
+
+    /// The row's setting to keep after an explicit, valid command: the set of colours, then the plug-ins.
+    pub fn take_row_change(&mut self) -> Option<String> {
+        std::mem::take(&mut self.row_changed).then(|| {
+            let (row, colours) = self.row();
+            std::iter::once(colours)
+                .chain(row.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
     }
 
     /// Native window preference to save after an explicit, valid command.
@@ -1179,6 +1236,68 @@ mod tests {
         assert_eq!(cut("a\n"), ["a", ""]);
         assert_eq!(cut("\n\n"), ["", "", ""]);
         assert_eq!(cut("a\r\n"), ["a", ""]);
+    }
+
+    #[test]
+    fn the_row_of_tabs_is_set_by_name_and_only_a_valid_change_is_given_to_keep() {
+        let plugins = ["load", "date", "time", "host"];
+        let sets = ["classic", "vivid"];
+        let is = |s: &Shell| {
+            let (row, colours) = s.row();
+            format!("{} / {colours}", row.join(" "))
+        };
+        // A shell that was told nothing has no row to set.
+        let mut s = shell();
+        assert_eq!(is(&s), " / ");
+        type_line(&mut s, "row set time");
+        assert_eq!(s.take_row_change(), None);
+        // As the app comes: every plug-in in its order, in the first set of colours.
+        s.set_row(&plugins, &sets, None);
+        assert_eq!(is(&s), "load date time host / classic");
+        assert_eq!(s.take_row_change(), None);
+        type_line(&mut s, "row");
+        assert_eq!(s.take_row_change(), None, "asking changes nothing");
+        type_line(&mut s, "row set host time");
+        assert_eq!(is(&s), "host time / classic");
+        assert_eq!(s.take_row_change().as_deref(), Some("classic host time"));
+        assert_eq!(s.take_row_change(), None, "a change is given once");
+        type_line(&mut s, "row colours vivid");
+        assert_eq!(s.take_row_change().as_deref(), Some("vivid host time"));
+        // An unknown name, a name twice or colours that do not exist change nothing.
+        for refused in [
+            "row set host weather",
+            "row set host host",
+            "row colours neon",
+            "row set",
+        ] {
+            type_line(&mut s, refused);
+            assert_eq!(
+                (is(&s).as_str(), s.take_row_change()),
+                ("host time / vivid", None)
+            );
+        }
+        type_line(&mut s, "row set none");
+        assert_eq!(is(&s), " / vivid");
+        assert_eq!(s.take_row_change().as_deref(), Some("vivid"));
+        assert_eq!(
+            outputs(&s).last().map(String::as_str),
+            Some("row: none (colours: vivid)")
+        );
+        // What was kept is taken whole or not at all.
+        for (kept, row) in [
+            ("vivid host time", "host time / vivid"),
+            ("classic", " / classic"),
+            ("vivid", " / vivid"),
+            ("classic host weather", "load date time host / classic"),
+            ("neon host", "load date time host / classic"),
+            ("host time", "load date time host / classic"),
+            ("vivid host host", "load date time host / classic"),
+            ("", "load date time host / classic"),
+        ] {
+            s.set_row(&plugins, &sets, Some(kept));
+            assert_eq!(is(&s), row, "{kept:?}");
+            assert_eq!(s.take_row_change(), None);
+        }
     }
 
     #[test]

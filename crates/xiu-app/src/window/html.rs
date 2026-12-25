@@ -214,7 +214,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     .insert(stroke.code.clone(), RepeatIn::Never);
                 Some(route)
             }
-            TabKey::Toggle | TabKey::ResetScene | TabKey::Font(_) => Some(route),
+            TabKey::Toggle | TabKey::ResetScene | TabKey::Font(_) | TabKey::Control(_) => {
+                Some(route)
+            }
             _ => {
                 self.html_key(stroke);
                 Some(TabKey::Consumed)

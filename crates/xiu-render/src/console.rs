@@ -524,6 +524,11 @@ impl PanelPass {
         }
     }
 
+    /// The panel's transform, for a pass that draws the console in the panel's place.
+    pub(crate) fn transform(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
     pub(crate) fn update(&mut self, queue: &wgpu::Queue, camera: &Camera) -> bool {
         let mut wrote = false;
         self.uniform.update(camera, |bytes| {

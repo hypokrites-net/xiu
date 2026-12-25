@@ -20,6 +20,10 @@ struct Fake {
     profiles: Vec<String>,
     scene_resets: usize,
     refuse_tabs: bool,
+    row: Vec<String>,
+    row_plugins: Vec<String>,
+    row_colours: usize,
+    row_colour_sets: Vec<String>,
 }
 
 impl Fake {
@@ -31,6 +35,9 @@ impl Fake {
                 ("lines".into(), "lines".into()),
             ],
             active: Some("ball".into()),
+            row: vec!["load".into(), "host".into()],
+            row_plugins: ["load", "date", "time", "host"].map(String::from).into(),
+            row_colour_sets: ["classic", "vivid"].map(String::from).into(),
             mystify: true,
             tabs: (1..=3)
                 .map(|i| TabInfo {
@@ -46,7 +53,9 @@ impl Fake {
     /// Anything a command could have changed, for the Query check.
     fn changes(&self) -> String {
         format!(
-            "{:?} {} {} {:?} {:?} {:?} {:?} {}",
+            "{:?} {} {:?} {} {} {:?} {:?} {:?} {:?} {}",
+            self.row,
+            self.row_colours,
             self.active,
             self.mystify,
             self.overlay,
@@ -86,6 +95,33 @@ impl Context for Fake {
             self.active = found;
         }
         ok
+    }
+    fn row(&self) -> &[String] {
+        &self.row
+    }
+    fn row_plugins(&self) -> &[String] {
+        &self.row_plugins
+    }
+    fn set_row(&mut self, plugins: &[String]) -> bool {
+        let once = |name| plugins.iter().filter(|other| *other == name).count() == 1;
+        let known = plugins
+            .iter()
+            .all(|name| self.row_plugins.contains(name) && once(name));
+        if known {
+            self.row = plugins.to_vec();
+        }
+        known
+    }
+    fn row_colours(&self) -> &str {
+        &self.row_colour_sets[self.row_colours]
+    }
+    fn row_colour_sets(&self) -> &[String] {
+        &self.row_colour_sets
+    }
+    fn set_row_colours(&mut self, name: &str) -> bool {
+        let found = self.row_colour_sets.iter().position(|set| set == name);
+        self.row_colours = found.unwrap_or(self.row_colours);
+        found.is_some()
     }
     fn mystify(&self) -> bool {
         self.mystify
@@ -393,7 +429,7 @@ fn help_for_an_unknown_command_lists_the_valid_ones_without_echoing_controls() {
     assert_eq!(
         out.stderr,
         "help: no such command: zap\u{fffd}; commands: backend, help, mystify, open, overlay, \
-         profile, scene, scheme, tab, times, title, version\n"
+         profile, row, scene, scheme, tab, times, title, version\n"
     );
 }
 
@@ -569,4 +605,61 @@ impl Command for Probe {
     fn run(&self, _: &mut dyn Context, _: &[String], _: &mut dyn Output) -> Status {
         Status::Done
     }
+}
+
+#[test]
+fn row_shows_sets_and_refuses_plug_ins_and_colours_by_name() {
+    let registry = builtins();
+    let mut ctx = Fake::new();
+    let run = |ctx: &mut Fake, words: &[&str]| {
+        let (status, out) = run_in(&registry, ctx, words);
+        (status, out.stdout, out.stderr)
+    };
+    let done = |text: &str| (Status::Done, format!("{text}\n"), String::new());
+    let failed = |text: &str| (Status::Failed, String::new(), format!("{text}\n"));
+    assert_eq!(
+        run(&mut ctx, &["row"]),
+        done("row: load host (colours: classic)")
+    );
+    assert_eq!(
+        run(&mut ctx, &["row", "set", "time", "date"]),
+        done("row: time date (colours: classic)")
+    );
+    assert_eq!(ctx.row, ["time", "date"]);
+    // A name that no plug-in has is refused whole, with the names there are, and without its control characters.
+    assert_eq!(
+        run(&mut ctx, &["row", "set", "host", "weather\u{1b}"]),
+        failed("row: no plug-in called weather\u{fffd} (there are: load, date, time, host)")
+    );
+    assert_eq!(
+        run(&mut ctx, &["row", "set", "host", "time", "host"]),
+        failed("row: a plug-in can stand there once")
+    );
+    assert_eq!(ctx.row, ["time", "date"]);
+    assert_eq!(
+        run(&mut ctx, &["row", "colours", "vivid"]),
+        done("row: time date (colours: vivid)")
+    );
+    assert_eq!(
+        run(&mut ctx, &["row", "colours", "neon"]),
+        failed("row: no colours called neon (there are: classic, vivid)")
+    );
+    assert_eq!(ctx.row_colours, 1);
+    // An empty right side is asked for by name.
+    assert_eq!(
+        run(&mut ctx, &["row", "set", "none"]),
+        done("row: none (colours: vivid)")
+    );
+    assert!(ctx.row.is_empty());
+    for wrong in [
+        &["row", "set"][..],
+        &["row", "colours"],
+        &["row", "colours", "vivid", "classic"],
+        &["row", "paint"],
+        &["row", "load"],
+    ] {
+        let usage = usage("row [set NAME...|none] | [colours NAME]");
+        assert_eq!(run(&mut ctx, wrong), (Status::Usage, String::new(), usage));
+    }
+    assert!(ctx.row.is_empty() && ctx.row_colours == 1);
 }

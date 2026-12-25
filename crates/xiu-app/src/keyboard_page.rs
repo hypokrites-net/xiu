@@ -27,6 +27,10 @@ pub(crate) enum Choice {
     Keyboard,
     Preferences,
     Item(usize),
+    /// The cross of a panel, or a pop-up under it: one step back.
+    Close,
+    /// Beside every pop-up: all of them close.
+    Outside,
     Layout(Layout),
 }
 
@@ -55,6 +59,14 @@ pub struct KeyboardPage {
     scroll: usize,
     max_scroll: usize,
     height: usize,
+    /// The chart as a panel on the text, as it was last shown, and the lines it showed.
+    sheet: Option<(xiu_core::menu::Layout, Vec<ViewRow>)>,
+    /// The chart was opened from Root's Menu page, where Esc leads back.
+    from_menu: bool,
+    /// The settings were left by one step back: Esc, the cross or Done.
+    stepped_back: bool,
+    /// A press and its release lay beside every pop-up.
+    outside: bool,
 }
 
 impl KeyboardPage {
@@ -66,12 +78,60 @@ impl KeyboardPage {
         self.page == Page::Keyboard
     }
 
+    /// Whether the open page is a panel that lies on the text, which stays to be seen.
+    pub fn floats(&self) -> bool {
+        matches!(self.page, Page::Preferences | Page::Keyboard)
+    }
+
+    /// Whether the settings were just left by one step back. Asked once.
+    pub fn take_step_back(&mut self) -> bool {
+        std::mem::take(&mut self.stepped_back)
+    }
+
+    /// Whether a click lay beside every pop-up of the page. Asked once.
+    pub fn take_outside(&mut self) -> bool {
+        std::mem::take(&mut self.outside)
+    }
+
+    /// The pop-ups of the page that lies on the text, as they were last shown.
+    fn shown_over(&self) -> Option<&xiu_core::menu::Layout> {
+        match self.page {
+            Page::Preferences => self.panel.as_ref()?.presented.as_ref(),
+            Page::Keyboard => self.sheet.as_ref().map(|(layout, _)| layout),
+            _ => None,
+        }
+    }
+
+    /// One step back from the chart: to the settings it was opened from, to Root's Menu page,
+    /// or to the text when a command or a shortcut opened it.
+    fn leave_keyboard(&mut self) {
+        if self.panel.is_some() {
+            self.preferences();
+        } else if self.from_menu {
+            self.show(Page::Menu);
+        } else {
+            self.show(Page::Closed);
+        }
+    }
+
+    /// Whether the open page takes the place of the text.
+    pub fn covers(&self) -> bool {
+        self.active() && !self.floats()
+    }
+
     fn show(&mut self, page: Page) {
         *self = Self {
             sessions_focused: page != Page::Closed && self.sessions_focused,
+            // Where the pointer is stays known from one page to the next.
+            mouse: self.mouse.filter(|_| page != Page::Closed),
             page,
             ..Self::default()
         };
+    }
+
+    /// Where the window saw the pointer last, for a page that opens under it.
+    pub fn pointer_is_at(&mut self, point: Option<(f64, f64)>) {
+        self.mouse = point;
     }
 
     pub fn open_keyboard(&mut self) {
@@ -103,10 +163,12 @@ impl KeyboardPage {
             (Page::Menu, "Enter" | "NumpadEnter" | "Space") if self.sessions_focused => {
                 self.preferences();
             }
-            (Page::Menu, "Enter" | "NumpadEnter" | "Space") => self.open_keyboard(),
+            (Page::Menu, "Enter" | "NumpadEnter" | "Space") => {
+                self.open_keyboard();
+                self.from_menu = true;
+            }
             (Page::Menu, "Escape") => self.show(Page::Closed),
-            (Page::Keyboard, "Escape") if self.panel.is_some() => self.preferences(),
-            (Page::Keyboard, "Escape") => self.show(Page::Menu),
+            (Page::Keyboard, "Escape") => self.leave_keyboard(),
             (Page::Keyboard, "Home") => return Layout::ALL.first().copied(),
             (Page::Keyboard, "End") => return Layout::ALL.last().copied(),
             (
@@ -150,22 +212,43 @@ impl KeyboardPage {
         match choice {
             Choice::Keyboard => {
                 self.sessions_focused = false;
+                let from_menu = self.page == Page::Menu;
                 self.open_keyboard();
+                self.from_menu = from_menu;
             }
             Choice::Preferences => {
                 self.sessions_focused |= self.page == Page::Menu;
                 self.preferences();
             }
             Choice::Item(index) => self.clicked = Some(index),
+            Choice::Close if self.page == Page::Keyboard => self.leave_keyboard(),
+            Choice::Close => self.clicked = Some(usize::MAX),
+            Choice::Outside => self.outside = true,
             Choice::Layout(layout) => return Some(layout),
         }
         None
     }
 
     fn target(&self, at: (f64, f64), cell: CellSize, margins: Margins) -> Option<Choice> {
-        if self.page == Page::Preferences {
-            let layout = self.panel.as_ref()?.presented.as_ref()?;
-            return xiu_core::menu::hit(layout, at).map(Choice::Item);
+        use xiu_core::menu::Spot;
+        let mut margins = margins;
+        if self.page == Page::Preferences || self.sheet.is_some() {
+            // The topmost pop-up has its rows, its labels and its cross. One under it is a
+            // step back, and beside them all is the way out of all.
+            let layout = self.shown_over()?;
+            match (xiu_core::menu::spot(layout, at), self.page) {
+                (None, _) => return Some(Choice::Outside),
+                (Some(Spot::Cross), _) => return Some(Choice::Close),
+                (Some(Spot::Row(0, row)), Page::Preferences) => return Some(Choice::Item(row)),
+                (Some(Spot::Panel(0)), Page::Keyboard) => {
+                    // The labels are in the lines under the heading, cell by cell.
+                    let first = layout.title.get(1)?;
+                    margins.left = first.x;
+                    margins.top = first.y;
+                }
+                (Some(Spot::Row(0, _) | Spot::Panel(0)), _) => return None,
+                (Some(_), _) => return Some(Choice::Close),
+            }
         }
         let x = at.0 - f64::from(margins.left);
         let y = at.1 - f64::from(margins.top);
@@ -254,6 +337,15 @@ impl KeyboardPage {
     }
 
     fn scroll_by(&mut self, rows: isize) {
+        // The wheel moves a panel only with the pointer on it: the text under it is not the
+        // panel's, and takes no wheel while the panel is open.
+        let on_panel = self
+            .shown_over()
+            .zip(self.mouse)
+            .is_some_and(|(layout, at)| layout.panel.contains(at));
+        if self.shown_over().is_some() && !on_panel && self.touch.is_none() {
+            return;
+        }
         if self.page == Page::Preferences
             && let Some(panel) = &mut self.panel
         {
@@ -274,19 +366,15 @@ impl KeyboardPage {
         layout: Layout,
         notice: Option<&str>,
     ) -> Option<View> {
-        if !self.active() {
+        // The panel of settings lies on the text, which the caller draws as it is.
+        if !self.active() || self.page == Page::Preferences {
             return None;
         }
         let cols = grid.0.max(1);
         self.height = grid.1.max(1);
         self.prepared.clear();
         let mut rows = Vec::new();
-        if self.page == Page::Preferences {
-            // The xiu-draw chrome pass paints the menu after this page.
-            if let Some(notice) = notice {
-                line(&mut rows, cols, notice, LineKind::Output);
-            }
-        } else if self.page == Page::Menu {
+        if self.page == Page::Menu {
             line(&mut rows, cols, "Menu", LineKind::Banner);
             let label = |name: &str, focused| {
                 if focused {
@@ -308,77 +396,9 @@ impl KeyboardPage {
             );
         } else {
             line(&mut rows, cols, "Keyboard", LineKind::Banner);
-            if self.panel.is_some() {
-                self.choices(
-                    &mut rows,
-                    cols,
-                    [(
-                        Choice::Preferences,
-                        "[Back to Sessions & Preferences]".into(),
-                    )],
-                );
-            }
-            let options = Layout::ALL.into_iter().map(|l| {
-                let name = l.label();
-                let label = if l == layout {
-                    format!("[{name}]")
-                } else {
-                    name.to_owned()
-                };
-                (Choice::Layout(l), label)
-            });
-            self.choices(&mut rows, cols, options);
-            if let Some(notice) = notice {
-                line(&mut rows, cols, notice, LineKind::Output);
-            }
-            line(
-                &mut rows,
-                cols,
-                "← → change layout    Esc back",
-                LineKind::Output,
-            );
-            let heading = if layout == Layout::System {
-                "Physical positions · System"
-            } else {
-                layout.label()
-            };
-            line(&mut rows, cols, heading, LineKind::Banner);
-            for (index, codes) in ROWS.iter().enumerate() {
-                let mut keys = " ".repeat([0, 2, 3, 4, 12].get(index).copied().unwrap_or(0));
-                for &code in *codes {
-                    let label = keycap(layout, code, self.mods);
-                    if self.held.iter().any(|k| k == code) {
-                        keys.push_str(&format!("⟨{label}⟩"));
-                    } else {
-                        keys.push_str(&format!("[{label}]"));
-                    }
-                }
-                line(&mut rows, cols, &keys, LineKind::Output);
-            }
-            line(&mut rows, cols, "Key scanner", LineKind::Banner);
-            if self.events.is_empty() {
-                line(
-                    &mut rows,
-                    cols,
-                    "Press a key. Bytes show PTY encoding.",
-                    LineKind::Output,
-                );
-            }
-            for event in &self.events {
-                line(&mut rows, cols, event, LineKind::Output);
-            }
+            self.chart(&mut rows, cols, layout, notice);
         }
-        self.max_scroll = rows.len().saturating_sub(self.height);
-        self.scroll = self.scroll.min(self.max_scroll);
-        // Freeze the visible row numbers with this layout. A scroll, DPI
-        // change or profile edit may still be waiting for a successful draw.
-        self.prepared.retain_mut(|t| {
-            let Some(row) = t.row.checked_sub(self.scroll) else {
-                return false;
-            };
-            t.row = row;
-            row < self.height
-        });
+        self.settle(rows.len());
         let rows = rows
             .into_iter()
             .skip(self.scroll)
@@ -389,6 +409,91 @@ impl KeyboardPage {
             cursor: None,
             underlines: Vec::new(),
         })
+    }
+
+    /// The lines under the heading of the Keyboard page: the layouts to choose, the chart of the
+    /// keys and what the scanner saw.
+    fn chart(
+        &mut self,
+        rows: &mut Vec<ViewRow>,
+        cols: usize,
+        layout: Layout,
+        notice: Option<&str>,
+    ) {
+        if self.panel.is_some() {
+            self.choices(
+                rows,
+                cols,
+                [(
+                    Choice::Preferences,
+                    "[Back to Sessions & Preferences]".into(),
+                )],
+            );
+        }
+        let options = Layout::ALL.into_iter().map(|l| {
+            let name = l.label();
+            let label = if l == layout {
+                format!("[{name}]")
+            } else {
+                name.to_owned()
+            };
+            (Choice::Layout(l), label)
+        });
+        self.choices(rows, cols, options);
+        if let Some(notice) = notice {
+            line(rows, cols, notice, LineKind::Output);
+        }
+        line(
+            rows,
+            cols,
+            "← → change layout    Esc back",
+            LineKind::Output,
+        );
+        let heading = if layout == Layout::System {
+            "Physical positions · System"
+        } else {
+            layout.label()
+        };
+        line(rows, cols, heading, LineKind::Banner);
+        for (index, codes) in ROWS.iter().enumerate() {
+            let mut keys = " ".repeat([0, 2, 3, 4, 12].get(index).copied().unwrap_or(0));
+            for &code in *codes {
+                let label = keycap(layout, code, self.mods);
+                if self.held.iter().any(|k| k == code) {
+                    keys.push_str(&format!("⟨{label}⟩"));
+                } else {
+                    keys.push_str(&format!("[{label}]"));
+                }
+            }
+            line(rows, cols, &keys, LineKind::Output);
+        }
+        line(rows, cols, "Key scanner", LineKind::Banner);
+        if self.events.is_empty() {
+            line(
+                rows,
+                cols,
+                "Press a key. Bytes show PTY encoding.",
+                LineKind::Output,
+            );
+        }
+        for event in &self.events {
+            line(rows, cols, event, LineKind::Output);
+        }
+    }
+
+    /// The lines scroll as far as `total` of them leave room, and the labels to click are
+    /// where they are in the lines that show. Freeze the visible row numbers with this layout:
+    /// a scroll, DPI change or profile edit may still be waiting for a successful draw.
+    fn settle(&mut self, total: usize) {
+        self.max_scroll = total.saturating_sub(self.height);
+        self.scroll = self.scroll.min(self.max_scroll);
+        self.prepared.retain_mut(|t| {
+            let Some(row) = t.row.checked_sub(self.scroll) else {
+                return false;
+            };
+            t.row = row;
+            row < self.height
+        });
     }
 
     pub fn frame_done(&mut self, outcome: FrameOutcome) {

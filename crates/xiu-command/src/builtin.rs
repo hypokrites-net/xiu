@@ -117,7 +117,7 @@ pub fn builtins() -> Registry {
     );
     add(
         &["overlay"],
-        "shows or hides the text (also Ctrl+Shift+`)",
+        "shows or hides the text (also F13 and Ctrl+Shift+`)",
         "overlay [on|off|toggle]",
         Act,
         overlay,
@@ -227,6 +227,14 @@ pub fn builtins() -> Registry {
         "profile delete <name>",
         Act,
         |ctx, args, out| profile(ctx, "delete", args, out),
+    );
+    // New commands go here, at the end: an older command keeps its number in the audit records.
+    add(
+        &["row"],
+        "shows or sets what stands at the right of the row of tabs, and the row's colours",
+        ROW_USAGE,
+        Act,
+        row,
     );
     registry
 }
@@ -680,6 +688,53 @@ fn overlay(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Resu
     };
     ctx.set_overlay(on);
     line(out, if on { "overlay: on" } else { "overlay: off" })
+}
+
+pub(crate) const ROW_VERBS: [&str; 2] = ["set", "colours"];
+const ROW_USAGE: &str = "row [set NAME...|none] | [colours NAME]";
+
+/// The right side of the row of tabs is a list of plug-ins by name, in their order.
+fn row(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
+    match args {
+        [] => {}
+        [verb, names @ ..] if verb == "set" && !names.is_empty() => {
+            let none = matches!(names, [only] if only == "none");
+            if !ctx.set_row(if none { &[] } else { names }) {
+                let known = ctx.row_plugins();
+                let why = match names.iter().find(|name| !known.contains(name)) {
+                    Some(unknown) => format!(
+                        "row: no plug-in called {} (there are: {})",
+                        shown(unknown),
+                        known.join(", ")
+                    ),
+                    None => "row: a plug-in can stand there once".into(),
+                };
+                return error(out, Status::Failed, &why);
+            }
+        }
+        [verb, name] if verb == "colours" => {
+            if !ctx.set_row_colours(name) {
+                return error(
+                    out,
+                    Status::Failed,
+                    &format!(
+                        "row: no colours called {} (there are: {})",
+                        shown(name),
+                        ctx.row_colour_sets().join(", ")
+                    ),
+                );
+            }
+        }
+        _ => return wrong(),
+    }
+    let plugins = match ctx.row() {
+        [] => "none".into(),
+        plugins => plugins.join(" "),
+    };
+    line(
+        out,
+        &format!("row: {plugins} (colours: {})", ctx.row_colours()),
+    )
 }
 
 fn scheme_list(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {

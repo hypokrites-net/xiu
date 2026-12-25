@@ -251,6 +251,7 @@ impl<P> Xiu<P> {
                     | TabKey::ResetScene
                     | TabKey::Copy
                     | TabKey::Menu
+                    | TabKey::Control(_)
             )
         {
             TabKey::Mark

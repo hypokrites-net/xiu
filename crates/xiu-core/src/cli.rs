@@ -129,13 +129,13 @@ xiu --help.
 The startup list holds the profiles that open with the window. It belongs to no single profile:
 \"profile set NAME startup work,default\" sets it, whatever NAME is, and \"profile list\" prints it.
 Four symbols sit in the upper-left corner, left to right: a circle, a triangle, a square and an X.
-The red circle hides the text and the grey one shows it (click or tap it, or press
+The red circle hides the text and the grey one shows it (click or tap it, or press F13 or
 Ctrl+Shift+`). The window opens with it shown; while it is hidden, nothing typed reaches the tab.
 The other three are the window's controls: the green triangle minimises the window, the blue square
 maximises it or restores it (two offset squares while maximised), and the yellow X closes it; the
-one under the mouse brightens. A finger held on the triangle, the square or the X for half a second
-or longer is a long press and does nothing. The window is moved by its top strip (a double click
-there maximises or restores it) and resized from its edges.
+one under the mouse brightens. F14, F15 and F16 press these three. A finger held on the triangle,
+the square or the X for half a second or longer is a long press and does nothing. The window is
+moved by its top strip (a double click there maximises or restores it) and resized from its edges.
 
 Environment:
   LIMINAL_XIU_BACKEND=vulkan|gl   try that renderer only (Vulkan first, then OpenGL, unless said)
@@ -428,6 +428,9 @@ mod tests {
         ));
         // the restore mark, the hover
         assert!(flat.contains("the one under the mouse brightens."));
+        // each has a key
+        assert!(flat.contains("(click or tap it, or press F13 or Ctrl+Shift+`)"));
+        assert!(flat.contains("F14, F15 and F16 press these three."));
         assert!(!flat.contains(" grey and do nothing"));
         // a long press
         assert!(flat.contains(

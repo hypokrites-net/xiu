@@ -12,10 +12,10 @@ use winit::event::{DeviceId, ElementState, MouseButton};
 /// until the focus is there. A new kind of node does not compile without its line.
 fn ways(key: Key, node: &Node) -> &'static [&'static str] {
     match key {
-        Key::Control(Symbol::Circle) => &["Ctrl+Shift+`", "Ctrl+Shift+F6 Enter Esc"],
-        Key::Control(Symbol::Triangle | Symbol::Square | Symbol::Cross) => {
-            &["Ctrl+Shift+F6 Tab… Enter Esc"]
-        }
+        Key::Control(Symbol::Circle) => &["F13", "Ctrl+Shift+`", "Ctrl+Shift+F6 Enter Esc"],
+        Key::Control(Symbol::Triangle) => &["F14", "Ctrl+Shift+F6 Tab… Enter Esc"],
+        Key::Control(Symbol::Square) => &["F15", "Ctrl+Shift+F6 Tab… Enter Esc"],
+        Key::Control(Symbol::Cross) => &["F16", "Ctrl+Shift+F6 Tab… Enter Esc"],
         Key::Control(Symbol::Menu) => &["Ctrl+Shift+F6 End Enter", "Ctrl+Shift+F6 Tab… Space"],
         Key::Tab(0) => &["Ctrl+Tab", "Ctrl+Shift+F6 Tab… Enter"],
         Key::Tab(1) => &["Ctrl+1", "Ctrl+Shift+Tab", "Ctrl+Shift+F6 Tab… Enter"],
@@ -348,12 +348,207 @@ fn every_click_has_keys_that_do_the_same() {
                         !shortcut || guide.contains(chord),
                         "{chord} is not in the guide"
                     );
+                    // The key of a symbol stands in the table of the symbols.
+                    let own = SYMBOL_KEYS.iter().any(|(key, _)| *key == chord);
+                    assert!(
+                        !own || guide.contains(&format!("| `{chord}` |")),
+                        "{chord} is not in the guide"
+                    );
                 }
             }
         }
         assert!(pressed > 0, "{}: nothing to press", place.0);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+const SYMBOL_KEYS: [(&str, Symbol); 4] = [
+    ("F13", Symbol::Circle),
+    ("F14", Symbol::Triangle),
+    ("F15", Symbol::Square),
+    ("F16", Symbol::Cross),
+];
+
+/// The middle of a symbol on the screen.
+fn symbol_at(x: &Ui, symbol: Symbol) -> (f64, f64) {
+    let t = tree(x);
+    let is = |n: &&Node| t.key(n.id).unwrap().0 == Key::Control(symbol);
+    middle(t.nodes.iter().find(is).unwrap().area.unwrap())
+}
+
+/// F13 to F16 leave the window that a click on their symbol leaves, wherever the other shortcuts
+/// of the window work.
+#[test]
+fn f13_to_f16_do_what_a_click_on_the_four_symbols_does() {
+    let tmp = Folder::new();
+    let places: &[Place] = &[
+        ("the terminal", |_, _, _| {}, ""),
+        ("Root", |_, _, _| {}, "Ctrl+Tab"),
+        ("hidden text", |_, _, _| {}, "Ctrl+Shift+`"),
+        ("a page", page, ""),
+        (
+            "a program that fills the screen",
+            |x, h, _| feed(h, x, b"\x1b[?1049h"),
+            "",
+        ),
+        (
+            "a program that still runs",
+            |_, h, _| *h.running.lock().unwrap() = None,
+            "",
+        ),
+        ("a search", |_, _, _| {}, "Ctrl+Shift+F"),
+        ("marked text", |_, _, _| {}, "Ctrl+Shift+M"),
+        ("an address", |_, _, _| {}, "Ctrl+Shift+T"),
+    ];
+    for place in places {
+        for (name, symbol) in SYMBOL_KEYS {
+            let what = format!("{name} from {}", place.0);
+            let (mut x, h) = at(place, &tmp);
+            let before = left(&mut x, &h, String::new(), false);
+            let middle = symbol_at(&x, symbol);
+            let did = click(&mut x, middle, MouseButton::Left);
+            let clicked = left(&mut x, &h, did, false);
+            assert_ne!(before, clicked, "{what}: the click does nothing");
+            let (mut x, h) = at(place, &tmp);
+            let did = send(&mut x, name, None);
+            let typed = left(&mut x, &h, did, false);
+            assert_eq!(typed, clicked, "{what}");
+        }
+    }
+    // With the marks of Ctrl+Shift+F6 too. A click takes them away, the key leaves them where
+    // nothing else changes.
+    let unmarked = |x: &mut Ui, h: &[Harness], did: String| left(x, h, did, false).replace('>', "");
+    for start in [
+        "Ctrl+Shift+F6",
+        "Ctrl+Shift+F6 End",
+        "Ctrl+Shift+F6 End Tab Tab",
+    ] {
+        for (name, symbol) in SYMBOL_KEYS {
+            let what = format!("{name} after {start}");
+            let (mut x, h) = named();
+            let before = unmarked(&mut x, &h, String::new());
+            send(&mut x, start, None);
+            let marked = focus(&x);
+            assert_ne!(marked, "two");
+            let middle = symbol_at(&x, symbol);
+            let did = click(&mut x, middle, MouseButton::Left);
+            let clicked = unmarked(&mut x, &h, did);
+            assert_ne!(before, clicked, "{what}: the click does nothing");
+            let (mut x, h) = named();
+            send(&mut x, start, None);
+            let did = send(&mut x, name, None);
+            assert_eq!(unmarked(&mut x, &h, did), clicked, "{what}");
+            if matches!(symbol, Symbol::Triangle | Symbol::Square) {
+                assert_eq!(focus(&x), marked, "{what}");
+            }
+        }
+    }
+}
+
+/// Held with another key they are the keys that they were: nothing of the window's.
+#[test]
+fn f13_to_f16_with_another_key_held_press_no_symbol() {
+    for (name, _) in SYMBOL_KEYS {
+        for mods in [
+            ModifiersState::SHIFT,
+            CTRL,
+            BOTH,
+            ModifiersState::ALT,
+            ModifiersState::SUPER,
+        ] {
+            let (mut x, h) = named();
+            let before = left(&mut x, &h, String::new(), false);
+            let did = press(&mut x, name, mods).to_owned();
+            assert_eq!(left(&mut x, &h, did, false), before, "{name} {mods:?}");
+        }
+    }
+}
+
+/// A held key acts once: its repeats and its end do nothing, whatever the press opened.
+#[test]
+fn a_held_key_of_a_symbol_presses_it_once() {
+    type Open = fn(&mut Ui, &Harness);
+    let cases: [(&str, Open); 4] = [
+        ("the terminal", |_, _| {}),
+        ("a program that still runs", |_, h| {
+            *h.running.lock().unwrap() = None
+        }),
+        ("an address", |x, _| x.ask_address()),
+        ("the marks", |x, _| {
+            send(x, "Ctrl+Shift+F6 End", None);
+        }),
+    ];
+    for (what, open) in cases {
+        for (name, symbol) in SYMBOL_KEYS {
+            let what = format!("{name} in {what}");
+            let (mut x, h) = named();
+            open(&mut x, &h[1]);
+            show(&mut x);
+            let mut key = stroke(name, name);
+            assert!(x.ring_key(&key).is_none(), "{what}");
+            let route = x.route_stroke(&key, false, false);
+            assert_eq!(route, TabKey::Control(symbol), "{what}");
+            finish(&mut x, Step::Control(symbol.action()));
+            let once = left(&mut x, &h, String::new(), false);
+            key.repeat = true;
+            for _ in 0..3 {
+                assert!(x.ring_key(&key).is_none(), "{what}");
+                let route = x.route_stroke(&key, false, false);
+                assert_eq!(route, TabKey::Consumed, "{what} held");
+            }
+            (key.repeat, key.pressed) = (false, false);
+            assert!(x.ring_key(&key).is_none(), "{what}");
+            let route = x.route_stroke(&key, false, false);
+            assert_eq!(route, TabKey::Consumed, "{what} let go");
+            assert_eq!(left(&mut x, &h, String::new(), false), once, "{what}");
+        }
+    }
+}
+
+/// A menu, a question and the settings have the keys, and a program that was given the whole
+/// keyboard has them too.
+#[test]
+fn f13_to_f16_stay_away_from_a_question_and_go_to_a_program_with_the_whole_keyboard() {
+    let tmp = Folder::new();
+    for name in [
+        "the menu of the window",
+        "its Help",
+        "the settings",
+        "the on-screen keyboard",
+        "the menu of the terminal",
+        "the question of a paste",
+        "the question of a close",
+        "a program that asks for the keyboard",
+        "the menu over a page",
+    ] {
+        let place = PLACES.iter().find(|place| place.0 == name).unwrap();
+        for (key, _) in SYMBOL_KEYS {
+            let (mut x, h) = at(place, &tmp);
+            let before = left(&mut x, &h, String::new(), false);
+            let did = send(&mut x, key, None);
+            assert_eq!(left(&mut x, &h, did, false), before, "{key} in {name}");
+        }
+    }
+    let (mut x, h) = named();
+    feed(&h[1], &mut x, b"\x1b]20463;xiu-keyboard;1;scan\x07");
+    show(&mut x);
+    send(&mut x, "Up Enter", None);
+    assert!(recv(&h[1].writes).starts_with(b"#xiu-keyboard-v1 scan "));
+    let before = left(&mut x, &h, String::new(), false);
+    for (key, _) in SYMBOL_KEYS {
+        let (_, exclusive, alternate) = x.key_state(0);
+        assert!(exclusive);
+        let route = x.route_stroke(&stroke(key, key), exclusive, alternate);
+        assert_eq!(route, TabKey::Program, "{key}");
+        let did = send(&mut x, key, None);
+        // The scan tells its program each key in hexadecimal digits.
+        let told = format!("press physical={key} ");
+        let told: String = told.bytes().map(|b| format!("{b:02x}")).collect();
+        let got = String::from_utf8(recv(&h[1].writes)).unwrap();
+        assert!(got.contains(&told), "{key}: {got}");
+        let _ = h[1].writes.try_iter().count();
+        assert_eq!(left(&mut x, &h, did, false), before, "{key}");
+    }
 }
 
 /// Whether the next letter gets through to the program of the tab in front.

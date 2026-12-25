@@ -1,9 +1,11 @@
 //! What a screen reader learns about the pages, and what it can do there. Every action is one
 //! that a click on a row, the arrows or typing do too, and needs a page that was drawn.
 use super::{Choice, KeyboardPage, Page};
+use xiu_core::grid::Margins;
 use xiu_core::line::LineEditor;
 use xiu_core::menu::{self, Menu, preferences::Stage};
-use xiu_core::shell::Shell;
+use xiu_core::scene::Grid;
+use xiu_core::shell::{Shell, View};
 use xiu_term::layout::Layout;
 
 /// A choice of the Menu or the Keyboard page.
@@ -30,6 +32,8 @@ pub(crate) enum Shown<'a> {
         name: &'static str,
         offers: Vec<Offer>,
         scrolls: bool,
+        /// The panel the page is drawn as, on the text, with its lines under the heading.
+        sheet: Option<&'a menu::Layout>,
     },
 }
 
@@ -86,7 +90,35 @@ impl KeyboardPage {
                 })
                 .collect(),
             scrolls: self.max_scroll > 0,
+            sheet: self.sheet.as_ref().map(|(layout, _)| layout),
         })
+    }
+
+    /// The lines of the chart as the panel shows them and where: read in place of the text
+    /// under the panel, which is not the page's.
+    pub fn spoken_sheet(&self, cell: xiu_core::grid::CellSize) -> Option<(View, Grid)> {
+        let (layout, lines) = self
+            .sheet
+            .as_ref()
+            .filter(|_| self.page == Page::Keyboard)?;
+        let first = layout.title.get(1)?;
+        let grid = Grid {
+            cell,
+            margins: Margins {
+                left: first.x,
+                top: first.y,
+                right: 0,
+                bottom: 0,
+            },
+            cols: (first.width / cell.width.max(1)) as usize,
+            rows: layout.title.len() - 1,
+        };
+        let view = View {
+            rows: lines.clone(),
+            cursor: None,
+            underlines: Vec::new(),
+        };
+        Some((view, grid))
     }
 
     /// A label wider than the window goes on in the rows below.

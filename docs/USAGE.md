@@ -80,6 +80,9 @@ A value of several words is one word for your shell: `xiu profile set ubuntu arg
 | `xiu scheme list` | lists the moving pictures behind the text, and marks the present one |
 | `xiu scheme set NAME\|none` | chooses one |
 | `xiu mystify [on\|off]` | starts and stops its movement |
+| `xiu row` | shows the plug-ins at the right of [the row of tabs](GUIDE.md#the-row-of-tabs) and its colours |
+| `xiu row set NAME...\|none` | chooses the plug-ins and their order: `load`, `date`, `time`, `host` |
+| `xiu row colours classic\|vivid` | chooses the colours of the row |
 | `xiu profile list` | lists the profiles, the default and the startup list |
 | `xiu profile show NAME` | shows the settings of a profile, and the startup list |
 | `xiu profile set NAME FIELD VALUE` | changes a [setting](GUIDE.md#profiles) |

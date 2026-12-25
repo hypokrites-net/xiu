@@ -9,9 +9,10 @@
 //! Ctrl+Shift+`; the text starts visible. While hidden, nothing typed reaches the shell and the
 //! input method is off. Beside it are the window's controls (`xiu_core::controls`): a green
 //! triangle minimises the window, a blue square maximises it or restores it, and a yellow X closes
-//! it, the way the OS's close request goes (the place kept, a clean exit). The window has no OS
-//! title bar or frame: it is moved by dragging its top strip (a double click there maximises or
-//! restores it) and resized from a border along its edges.
+//! it, the way the OS's close request goes (the place kept, a clean exit). F13 to F16 press the
+//! four, from left to right, as a click does. The window has no OS title bar or frame: it is
+//! moved by dragging its top strip (a double click there maximises or restores it) and resized
+//! from a border along its edges.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -91,6 +92,7 @@ mod html;
 mod ime_tests;
 mod programs;
 mod ring;
+mod row;
 mod scene_input;
 mod tabs;
 mod viewer;
@@ -126,6 +128,10 @@ pub(crate) struct Surfaces {
     pub(crate) front: Front,
     /// The tab a frame is being prepared from; still set afterwards when that panicked.
     preparing: Option<u64>,
+    /// The overlay is hidden, but its text is still drawn: it is going off (`visuals`).
+    fading: bool,
+    /// The root's text as it was last drawn while shown: what is drawn of it while it goes off.
+    root_shown: Option<xiu_core::shell::View>,
     attempted: bool,
     sessions: Sessions,
     menu: Option<Menu>,
@@ -133,6 +139,8 @@ pub(crate) struct Surfaces {
     find: Option<find::Find>,
     mark: Option<copy::Mark>,
     times: Option<u64>,
+    /// The right side of the row of tabs, and the programs in the tabs.
+    pub(crate) row: row::Row,
 }
 
 impl Surfaces {
@@ -185,6 +193,11 @@ impl Surfaces {
             let began = Instant::now();
             let modes = s.term.modes();
             let held = tab.io.held(now, s.term.synchronized_update());
+            if held && !shown {
+                // Its picture is held back, so nothing of it can be drawn going off: it is gone
+                // at once, as it was before the text went off like a tube television's.
+                self.fading = false;
+            }
             let phase = self.blink.sample(
                 now,
                 id,
@@ -197,7 +210,7 @@ impl Surfaces {
                 cursor_visible: modes.cursor_visible,
                 blink_on: phase.on,
             });
-            match frame_input(shown, self.front, look) {
+            match frame_input(shown || self.fading, self.front, look) {
                 FrameInput::Tab(look) => {
                     self.preparing.replace(id);
                     // Search the exact generation being prepared, including output
@@ -220,7 +233,10 @@ impl Surfaces {
                         matches: find.map_or(&[], |f| f.matches.as_slice()),
                         current_match: find.and_then(|f| f.current_match()),
                     };
-                    self.access.prepare(id, &s.term, &extras);
+                    if shown {
+                        // A reader is told of text that is shown, not of text going off.
+                        self.access.prepare(id, &s.term, &extras);
+                    }
                     let prepared = prepare(renderer, &s.term, look, &extras);
                     self.blink.drew(phase);
                     self.preparing = None;
@@ -249,6 +265,23 @@ impl Surfaces {
             }
             FrameInput::Root => FrameInput::Root,
             FrameInput::Hold => FrameInput::Hold,
+        }
+    }
+}
+
+impl Surfaces {
+    /// The root's text while it goes off: as it was last drawn while shown.
+    fn root_fading(&self) -> Option<xiu_core::shell::View> {
+        self.root_shown.clone().filter(|_| self.fading)
+    }
+
+    /// The root's frame was drawn from `view`, the root's own text if `own` (shown, and no page
+    /// over it): kept for the moment in which it goes off, and no longer than that.
+    fn root_drawn(&mut self, view: xiu_core::shell::View, own: bool) {
+        if own && self.front == Front::Root {
+            self.root_shown = Some(view);
+        } else if !self.fading {
+            self.root_shown = None;
         }
     }
 }
@@ -365,6 +398,11 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     startup_error: Option<String>,
     /// Whether the animation starts on (`--no-animation`: off); the shell's `mystify` after.
     animation: bool,
+    /// The text switched on and off as a tube television does it (`visuals`): none until the
+    /// first frame, which starts at rest.
+    tube: Option<overlay::Tube>,
+    /// Whether that is wanted at all: the window's kept `effect`, on unless it says off.
+    tube_effect: bool,
     /// The animation's time is counted from here.
     started: Instant,
     /// Whether the OS says the window cannot be seen (covered, or on another desktop).
@@ -391,6 +429,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         order: Vec<RenderBackend>,
         animation: bool,
     ) -> Self {
+        // kept beside the place and the scheme; on where nothing is kept
+        let tube_effect = store.load_effect().ok().flatten().unwrap_or(true);
         Xiu {
             events,
             visuals: os::VisualSettings::default(),
@@ -447,6 +487,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             exit_code: 0,
             startup_error: None,
             animation,
+            tube: None,
+            tube_effect,
             started: Instant::now(),
             occluded: false,
             pointer: Pointer::new(Layout::default(), os::double_click()),
@@ -838,6 +880,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 {
                     self.keyboard.root_notice(&[notice.into()]);
                 }
+                let kept = self.store.load_row().unwrap_or_else(|e| {
+                    log::warn!("cannot read the setting of the row of tabs: {e}");
+                    None
+                });
+                shell.set_row(&row::names(), &row::COLOURS.map(|c| c.0), kept.as_deref());
                 renderer.set_schemes(schemes);
                 renderer.set_tab_bars(true);
                 self.shell = Some(shell);
@@ -919,12 +966,24 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// Shows or hides the shell's text (the circle, its shortcut; the `overlay` command does it
     /// in the shell).
     fn toggle_overlay(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(effect) = self.switch_overlay() {
+            self.after(event_loop, effect);
+        }
+    }
+
+    /// The switch itself. With the keyboard's page open it is not played as a tube television's:
+    /// the page was in the window, not the text, and the page goes at once.
+    fn switch_overlay(&mut self) -> Option<Effect> {
+        let page = self.keyboard.page.active();
         self.keyboard.dismiss();
-        let Some(shell) = &mut self.shell else { return };
+        let shell = self.shell.as_mut()?;
         let effect = shell.toggle_overlay();
         let shown = if shell.overlay() { "shown" } else { "hidden" };
         log::info!("the overlay is {shown}");
-        self.after(event_loop, effect);
+        if page {
+            self.end_tube();
+        }
+        Some(effect)
     }
 
     /// The input method follows the shell's text: off while it is hidden, so nothing is composed
@@ -1020,6 +1079,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         {
             self.keyboard.root_notice(&[notice.into()]);
         }
+        self.keep_row();
         self.keep_profiles();
         let Some(renderer) = &mut self.renderer else {
             return;
@@ -1042,12 +1102,17 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn sync_surfaces(&mut self) {
-        if !self.keyboard.page.active()
-            && let Some(parent) = self.surfaces.preferences_parent.take()
-            && self.pointer.focus.symbol() == Some(controls::Symbol::Menu)
-            && self.surfaces.owner().is_none()
-        {
-            self.surfaces.menu = Some(parent);
+        if !self.keyboard.page.active() {
+            // One step back from the settings shows the menu they were opened from. Closed
+            // another way, by a click beside them or with the text, that menu is gone too.
+            let back = self.keyboard.page.take_step_back();
+            if let Some(parent) = self.surfaces.preferences_parent.take()
+                && back
+                && self.surfaces.owner().is_none()
+            {
+                self.surfaces.menu = Some(parent);
+                self.widget_pointer.layout = None;
+            }
         }
         if !self.surfaces.attempted && self.size().is_some() {
             self.startup(&tabs::Launchers::native());
@@ -1337,6 +1402,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             self.occluded,
         ) {
             renderer.pause_scheme();
+            self.end_tube();
             log::trace!("not drawn: hidden, minimised or without a size");
             return;
         }
@@ -1347,6 +1413,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.set_blink_interval(self.visuals.visual_preferences());
         let now = self.started.elapsed().as_millis() as u64;
         let visuals = self.frame_visuals(now);
+        let tube = self.tube_level(now);
         let mut animation = visuals.animation;
         let chrome = self
             .pointer
@@ -1360,11 +1427,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .hover_for(self.drop_target().map(|tab| tab.id));
         let renderer = self.renderer.as_mut().unwrap();
         renderer.set_high_contrast(visuals.high_contrast);
+        renderer.set_row_look(self.surfaces.row.look());
         renderer.set_scene(pose, self.motion.refresh);
+        renderer.set_tube(tube);
         let mut read = None;
+        // Under the panel of settings the tab is drawn and goes on living, without the keys.
         let frame = self.surfaces.frame(
-            shown && !self.keyboard.page.active(),
-            self.focused,
+            shown && !self.keyboard.page.covers(),
+            self.focused && !self.keyboard.page.active(),
             now,
             renderer,
             |renderer, term, look, extras| {
@@ -1384,8 +1454,20 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     flash_at,
                     bars,
                     drop_hover.or(self.motion.hover.as_deref()),
-                    |renderer, widgets| {
-                        renderer.present_prepared(prepared, animation, chrome, widgets)
+                    |renderer, widgets| match &self.shell {
+                        Some(shell) if self.keyboard.page.floats() && widgets.menu.is_none() => {
+                            self.keyboard.render_floating(
+                                shell,
+                                renderer,
+                                surfaces.preferences_parent.as_ref(),
+                                now,
+                                widgets,
+                                |renderer, widgets| {
+                                    renderer.present_prepared(prepared, animation, chrome, widgets)
+                                },
+                            )
+                        }
+                        _ => renderer.present_prepared(prepared, animation, chrome, widgets),
                     },
                 );
                 (cursor, outcome, view)
@@ -1394,14 +1476,22 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let (outcome, cursor, tab_view) = match frame {
             FrameInput::Root => {
                 let Some(shell) = &self.shell else { return };
-                let view =
-                    if shown && self.surfaces.front == Front::Tab && !self.keyboard.page.active() {
-                        // A failed-session notice needs the same opaque ground as the chrome.
-                        animation = None;
-                        self.surfaces.tabs.current().unwrap().notice()
-                    } else {
-                        self.keyboard.view(shell, now)
-                    };
+                let fading = self.surfaces.fading;
+                if !shown && !fading {
+                    // Nothing of the text is drawn, so no switch of it either (one that a tab
+                    // holding its picture back has just cut short).
+                    renderer.set_tube(None);
+                }
+                let page = self.keyboard.page.covers();
+                let view = if (shown || fading) && self.surfaces.front == Front::Tab && !page {
+                    // A failed-session notice needs the same opaque ground as the chrome.
+                    animation = None;
+                    self.surfaces.tabs.current().unwrap().notice()
+                } else if let Some(last) = self.surfaces.root_fading() {
+                    last
+                } else {
+                    self.keyboard.view(shell, now)
+                };
                 let outcome = self.surfaces.draw_chrome(
                     renderer,
                     &mut self.widget_pointer,
@@ -1409,14 +1499,16 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     bars,
                     None,
                     |renderer, widgets| {
-                        if self.keyboard.page.in_preferences() && widgets.menu.is_none() {
-                            self.keyboard.page.render_preferences(
+                        if self.keyboard.page.floats() && widgets.menu.is_none() {
+                            self.keyboard.render_floating(
                                 shell,
                                 renderer,
-                                &view,
-                                animation,
-                                chrome,
-                                widgets.tabs,
+                                self.surfaces.preferences_parent.as_ref(),
+                                now,
+                                widgets,
+                                |renderer, widgets| {
+                                    renderer.render_with_widgets(&view, animation, chrome, widgets)
+                                },
                             )
                         } else {
                             renderer.render_with_widgets(&view, animation, chrome, widgets)
@@ -1424,7 +1516,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     },
                 );
                 read = self.surfaces.access.connected().then(|| view.clone());
-                (outcome, view.cursor, None)
+                if fading && read.is_some() {
+                    // A reader is told what the hidden root shows, not the text going off.
+                    read = Some(self.keyboard.view(shell, now));
+                }
+                let drawn = (outcome, view.cursor, None);
+                self.surfaces.root_drawn(view, shown && !page);
+                drawn
             }
             FrameInput::Tab((cursor, outcome, view)) => (outcome, cursor, Some(view)),
             FrameInput::Hold => {
@@ -1460,7 +1558,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             Next::Nothing => {
                 // the animation's next frame: presenting waits for the display (vsync)
                 let presented = outcome == FrameOutcome::Presented;
-                if keeps_drawing(animating, presented, !self.occluded) {
+                let switching = self.tube.is_some_and(|tube| tube.moving());
+                if keeps_drawing(animating || switching, presented, !self.occluded) {
                     window.request_redraw();
                 }
             }
@@ -1779,7 +1878,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             && !ctx.page
             && !matches!(
                 route,
-                TabKey::Toggle | TabKey::Switch | TabKey::Select(_) | TabKey::Close
+                TabKey::Toggle
+                    | TabKey::Switch
+                    | TabKey::Select(_)
+                    | TabKey::Close
+                    | TabKey::Control(_)
             ) {
             TabKey::Address
         } else {
@@ -1803,6 +1906,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         | TabKey::NewTab
                         | TabKey::Switch
                         | TabKey::Select(_)
+                        | TabKey::Control(_)
                 ))
         {
             let repeat_in = match (route, widget) {
@@ -1857,11 +1961,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn open_preferences(&mut self) {
-        self.surfaces.preferences_parent = self
-            .surfaces
-            .menu
-            .take()
-            .filter(|_| self.pointer.focus.symbol() == Some(controls::Symbol::Menu));
+        self.surfaces.preferences_parent = self.surfaces.menu.take();
         self.widget_pointer.layout = None;
         if self.surfaces.preferences_parent.is_none() {
             self.surfaces.address = None;
@@ -1870,6 +1970,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.cancel_composition();
         self.keyboard.dismiss();
         self.keyboard.page.preferences();
+        self.keyboard.page.pointer_is_at(self.widget_pointer.point);
         self.transfer_owner();
     }
 
@@ -1988,6 +2089,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             self.cancel_pointer();
             return Pointed::Widget(outcome);
         }
+        if matches!(event, WindowEvent::CursorMoved { .. })
+            && self.widget_pointer.hover(&mut self.surfaces, now as u64)
+        {
+            self.redraw_scene();
+        }
         let page = self.surfaces.owner().is_none() && self.keyboard.page.active();
         if page
             && let Some(shell) = &mut self.shell
@@ -1999,9 +2105,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 WindowEvent::Touch(t) => Some((t.location.x, t.location.y)),
                 _ => self.widget_pointer.point,
             };
+            let beside = self.keyboard.page.take_outside();
             if point
                 .is_some_and(|(x, y)| self.pointer.layout().zone(x, y) == controls::Zone::Content)
             {
+                if beside {
+                    // Beside the panel and all it lies on: they close, down to the text.
+                    self.keyboard.dismiss();
+                }
                 return Pointed::Taken;
             }
             self.sync_surfaces();
@@ -2051,6 +2162,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::Toggle => self.toggle_overlay(event_loop),
+            TabKey::Control(symbol) => {
+                self.act(event_loop, ring::pressed(symbol));
+                self.follow_overlay();
+            }
             TabKey::Switch => {
                 if stroke.mods.shift_key() {
                     self.cycle(true, true);
@@ -2267,6 +2382,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
             let now = self.started.elapsed().as_millis() as u64;
             let mut redraw = self.keyboard.tick(now);
             redraw |= self.motion.tick(now);
+            redraw |= self.widget_pointer.tick(&mut self.surfaces, now);
             redraw |= self.flush_file_drop(now);
             let rebuild = self.rebuild.due().map(|due| due.as_millis() as u64 + 1);
             let mut deadline = [self.keyboard.deadline(), self.motion.wheel_idle, rebuild]
@@ -2274,6 +2390,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 .flatten()
                 .min();
             redraw |= self.tell_unopened(now);
+            self.sync_row();
             redraw |= self.poll_html(now, &mut deadline);
             redraw |= self.move_html(now, self.window_seen(), &mut deadline);
             if let Some((id, target)) = self.poll_tabs(now, &mut redraw, &mut deadline) {
@@ -2286,6 +2403,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
             deadline = deadline
                 .into_iter()
                 .chain(self.motion.scroll_deadline())
+                .chain(self.widget_pointer.rest_deadline())
                 .min();
             let (blink_redraw, deadline) = self.blink_wait(now, deadline);
             if redraw {
@@ -2448,6 +2566,15 @@ impl ApplicationHandler<UserEvent> for Xiu {
             WindowEvent::CursorEntered { .. } => log::debug!("pointer entered"),
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 if self.surfaces.owner().is_some() {
+                    let rows = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => -f64::from(y),
+                        winit::event::MouseScrollDelta::PixelDelta(p) => {
+                            -p.y / (self.pointer.layout().scale * 24.)
+                        }
+                    };
+                    if self.widget_pointer.wheel(&mut self.surfaces, rows) {
+                        self.after(event_loop, Effect::Redraw);
+                    }
                     return;
                 }
                 if self.keyboard.page.active() {
@@ -2561,6 +2688,7 @@ pub fn run(animation: bool, page: Option<std::path::PathBuf>) -> Result<i32, Sta
         log::warn!("end-session: signal bridge unavailable");
     });
     let mut xiu = Xiu::new(events, store, order, animation);
+    xiu.start_row();
     xiu.html.open_first(page);
     xiu.profiles = ProfileStore::of_account(|k| std::env::var_os(k));
     #[cfg(target_os = "linux")]
@@ -2806,6 +2934,13 @@ pub(crate) mod tests {
             assert!(x.shell.as_ref().unwrap().profiles().get("修").is_some());
             press(&mut x, "Escape");
             assert!(!x.keyboard.page.active());
+            // One step back: the menu the settings were opened from, on their row. Esc once
+            // more leaves the menu for what was there before.
+            let back = x.surfaces.widget().expect("the menu is back");
+            assert_eq!(back.items[back.focus].action, menu::Action::Preferences);
+            let outcome = x.surfaces.widget_key(&stroke("Escape", "Escape"), 0, None);
+            x.answer_widget(0, outcome);
+            assert_eq!(x.surfaces.owner(), None);
             assert_eq!(x.shown(), shown);
             assert_eq!(x.surfaces.attempted, shown);
             assert_eq!(x.surfaces.active_id(), id);

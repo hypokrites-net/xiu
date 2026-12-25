@@ -448,6 +448,15 @@ impl Surfaces {
         }
     }
 
+    /// A menu that an open pop-up was opened from: the same owner, its own place in the chain.
+    fn panel_below(&self, parent: &xiu_core::menu::Menu) -> Panel {
+        Panel {
+            owner: self.widget_ticket(),
+            depth: parent.depth(),
+            at: parent.at,
+        }
+    }
+
     fn panel_key(&self) -> Key {
         Key::Panel(self.panel())
     }
@@ -503,7 +512,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
         let keys = self.access_keys(now);
         self.surfaces.publish_access(frame.panel);
-        let drawn = view.and_then(|view| self.drawn_text(view, frame));
+        // The chart of the keyboard lies on the text as a panel: its lines are the page's, at
+        // their own place, and the text under it is not told as the page's.
+        let drawn = match self.keyboard.page.spoken_sheet(frame.cell) {
+            Some((lines, place)) => self.drawn_text(&lines, frame, Some(place)),
+            None => view.and_then(|view| self.drawn_text(view, frame, None)),
+        };
         self.surfaces.access.draw(drawn);
         self.surfaces.access.trees += 1;
         let draft = self.access_tree(view, frame, keys);

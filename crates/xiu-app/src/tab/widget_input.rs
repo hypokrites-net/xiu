@@ -2,7 +2,13 @@
 use super::*;
 use winit::event::{ElementState, MouseButton, TouchPhase};
 use xiu_core::controls::{Symbol, Zone};
-use xiu_core::menu::{self, Identity, Menu, MenuOutcome, Reserved};
+use xiu_core::menu::{self, Identity, Menu, MenuKey, MenuOutcome, Reserved, Spot};
+
+/// How long the pointer rests on a row before its submenu opens, and on a row of a parent
+/// before the submenus beside it close: one may cross other rows on the way into a submenu.
+pub(super) const REST_MS: u64 = 300;
+/// The cross of a panel, among the ids of its rows.
+const CROSS: &str = "xiu.panel.cross";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Owner {
@@ -26,6 +32,19 @@ impl Surfaces {
         let layout = menu.map(|m| renderer.menu_layout(m));
         let tab = self.tabs.as_ref().filter(|_| self.front == Front::Tab);
         let labels: Vec<_> = self.tabs.order.iter().map(|s| s.label()).collect();
+        let blocks = self.row_blocks();
+        let items: Vec<Vec<_>> = blocks
+            .iter()
+            .map(|block| block.items.iter().map(|item| item.drawn()).collect())
+            .collect();
+        let right: Vec<_> = blocks
+            .iter()
+            .zip(&items)
+            .map(|(block, items)| xiu_render::RowBlock {
+                ground: block.ground,
+                items,
+            })
+            .collect();
         let cols = renderer.size().0 / renderer.cell().width.max(1);
         let reserve = labels
             .iter()
@@ -47,6 +66,7 @@ impl Surfaces {
                     .or(self.page_notice.as_deref())
                     .or(self.page_name.as_deref()),
                 focus: focus.current(),
+                right: &right,
             }),
             menu: menu.zip(layout.as_ref()),
             find: bar.as_deref(),
@@ -178,8 +198,20 @@ pub(super) struct WidgetPointer {
     /// Where the last presented frame has the tabs and the address bar.
     pub(super) bars: xiu_render::TabHits,
     drawn: Option<(Owner, u64)>,
-    rows: Vec<&'static str>,
-    press: Option<(Option<u64>, u64, &'static str)>,
+    /// The rows of each drawn pop-up, the topmost first.
+    rows: Vec<Vec<&'static str>>,
+    /// The finger, the question, the steps back to the pop-up and the row.
+    press: Option<(Option<u64>, u64, usize, &'static str)>,
+    /// The row the pointer rests on, as steps back and id, the row the keys were on then, and
+    /// when the rest takes effect.
+    rest: Option<(usize, &'static str, usize, u64)>,
+    /// The part of a row the wheel has turned since the last whole one.
+    wheel_part: f64,
+}
+
+/// The pop-up `back` steps below `menu`.
+fn below(menu: &Menu, back: usize) -> Option<&Menu> {
+    std::iter::successors(Some(menu), |m| m.parent()).nth(back)
 }
 
 impl WidgetPointer {
@@ -207,10 +239,133 @@ impl WidgetPointer {
     pub(super) fn presented(&mut self, surfaces: &Surfaces, layout: Option<menu::Layout>) {
         self.layout = layout;
         self.drawn = surfaces.widget_ticket();
-        self.rows.clear();
-        if let Some(menu) = surfaces.widget() {
-            self.rows.extend(menu.items.iter().map(|i| i.id));
+        self.rows = std::iter::successors(surfaces.widget(), |m| m.parent())
+            .map(|m| m.items.iter().map(|i| i.id).collect())
+            .collect();
+    }
+
+    /// The row or the cross under `point`, as steps back, row and id: only of pop-ups that
+    /// are still what the last frame showed.
+    fn aim(
+        &self,
+        surfaces: &Surfaces,
+        point: Option<(f64, f64)>,
+    ) -> Option<(usize, usize, &'static str)> {
+        let menu = surfaces.widget()?;
+        if self.drawn != surfaces.widget_ticket() || self.rows.len() != menu.depth() + 1 {
+            return None;
         }
+        match menu::spot(self.layout.as_ref()?, point?)? {
+            Spot::Cross => Some((0, usize::MAX, CROSS)),
+            Spot::Panel(_) => None,
+            Spot::Row(back, row) => {
+                let item = below(menu, back)?.items.get(row)?;
+                (self.rows.get(back)?.get(row) == Some(&item.id)).then_some((back, row, item.id))
+            }
+        }
+    }
+
+    /// The pointer moved over a menu. A row of the topmost pop-up has the focus at once. A
+    /// row that opens a submenu, or a row of a parent, counts once the pointer rested on it.
+    ///
+    /// Only where a list of commands is the topmost pop-up. A question is answered by a press or
+    /// by the keys, never by a pointer that passes over it, and under Help the menu waits.
+    pub(super) fn hover(&mut self, surfaces: &mut Surfaces, now: u64) -> bool {
+        let plain = surfaces
+            .widget()
+            .is_some_and(|m| m.identity == Identity::Menu);
+        let aim = self
+            .aim(surfaces, self.point)
+            .filter(|_| plain && surfaces.owner() == Some(Owner::Menu) && self.press.is_none());
+        let Some((back, row, id)) = aim.filter(|aim| aim.2 != CROSS) else {
+            self.rest = None;
+            return false;
+        };
+        // Rows that do not all fit move under the focus: there the focus stays with the keys
+        // and the wheel, or the rows would run from under the pointer.
+        let all_drawn = self.layout.as_ref().is_some_and(|l| l.first_item == 0)
+            && self.rows.first().map(Vec::len) == self.layout.as_ref().map(|l| l.rows.len());
+        let Some(menu) = surfaces.widget_mut() else {
+            return false;
+        };
+        let Some(item) = below(menu, back).and_then(|m| m.items.get(row)) else {
+            return false;
+        };
+        let leads = below(menu, back).is_some_and(|m| m.focus == row);
+        let waits = item.enabled.is_ok()
+            && if back == 0 {
+                !item.children.is_empty()
+            } else {
+                !leads
+            };
+        let moves = back == 0 && item.enabled.is_ok() && !leads && all_drawn;
+        if moves {
+            menu.focus = row;
+        }
+        if !waits {
+            self.rest = None;
+        } else if !matches!(self.rest, Some((b, i, f, _)) if (b, i, f) == (back, id, menu.focus)) {
+            self.rest = Some((back, id, menu.focus, now + REST_MS));
+        }
+        moves
+    }
+
+    pub(super) fn rest_deadline(&self) -> Option<u64> {
+        self.rest.map(|(_, _, _, due)| due)
+    }
+
+    /// The pointer has rested: back to the pop-up it is on, to that row, and into its submenu.
+    pub(super) fn tick(&mut self, surfaces: &mut Surfaces, now: u64) -> bool {
+        let Some((back, id, focus, _)) = self.rest.filter(|(_, _, _, due)| now >= *due) else {
+            return false;
+        };
+        self.rest = None;
+        if self.aim(surfaces, self.point).map(|(b, _, i)| (b, i)) != Some((back, id)) {
+            return false;
+        }
+        // A key that moved since then has the last word.
+        let Some(menu) = surfaces.widget_mut().filter(|m| m.focus == focus) else {
+            return false;
+        };
+        let Some(row) = below(menu, back).and_then(|m| m.items.iter().position(|i| i.id == id))
+        else {
+            return false;
+        };
+        menu.back(back);
+        menu.focus = row;
+        if !menu.items[row].children.is_empty() {
+            menu::activate(menu, row);
+        }
+        self.layout = None;
+        true
+    }
+
+    /// The wheel over an open menu, `rows` down, parts of a row kept for the next turn: only the
+    /// topmost pop-up moves, and only with the pointer on it. Nothing below it takes the wheel,
+    /// and a question none at all: its answer is not moved by a wheel.
+    pub(super) fn wheel(&mut self, surfaces: &mut Surfaces, rows: f64) -> bool {
+        let on_top = self.point.zip(self.layout.as_ref()).is_some_and(|(p, l)| {
+            matches!(
+                menu::spot(l, p),
+                Some(Spot::Row(0, _) | Spot::Panel(0) | Spot::Cross)
+            )
+        });
+        let Some(menu) = surfaces
+            .widget_mut()
+            .filter(|m| on_top && (m.identity == Identity::Menu || m.scrolls()))
+        else {
+            self.wheel_part = 0.;
+            return false;
+        };
+        let total = self.wheel_part + rows;
+        let whole = total.trunc();
+        self.wheel_part = total - whole;
+        if whole == 0. {
+            return false;
+        }
+        let rows = whole as isize;
+        menu.scroll(if menu.scrolls() { 3 * rows } else { rows });
+        true
     }
 
     /// Use the layout of the last presented frame. A drag across rows never
@@ -253,21 +408,16 @@ impl WidgetPointer {
             ),
             _ => return None,
         };
-        let ticket @ (owner, generation) = surfaces.widget_ticket()?;
-        let row = point.and_then(|p| menu::hit(self.layout.as_ref()?, p));
+        let (owner, generation) = surfaces.widget_ticket()?;
+        // Any pop-up of the chain takes the press, the topmost under the point first.
+        let over = point.and_then(|p| menu::spot(self.layout.as_ref()?, p));
+        let aim = self.aim(surfaces, point);
         let menu = surfaces.widget_mut()?;
-        let id = row
-            .filter(|_| self.drawn == Some(ticket))
-            .and_then(|i| {
-                menu.items
-                    .get(i)
-                    .filter(|item| Some(&item.id) == self.rows.get(i))
-            })
-            .map(|item| item.id);
         if begin {
-            self.press = id.map(|id| (finger, generation, id));
+            self.press = aim.map(|(back, _, id)| (finger, generation, back, id));
+            self.rest = None;
         }
-        if row.is_none()
+        if over.is_none()
             && point.is_some_and(|(x, y)| {
                 matches!(
                     controls.zone(x, y),
@@ -279,15 +429,21 @@ impl WidgetPointer {
         }
         if end {
             let pressed = self.press.take();
-            if let (Some(i), Some(id)) = (row, id)
-                && pressed == Some((finger, generation, id))
+            if let Some((back, row, id)) = aim
+                && pressed == Some((finger, generation, back, id))
             {
-                return Some(menu::activate(menu, i));
+                if id == CROSS {
+                    return Some(menu::key_in(menu, MenuKey::Escape, self.layout.as_ref()));
+                }
+                // A row of a parent: back to that parent first, then what the row says.
+                menu.back(back);
+                return Some(menu::activate(menu, row));
             }
             if owner == Owner::Menu
-                && row.is_none()
+                && over.is_none()
                 && pressed.is_none()
-                && point.is_some_and(|p| self.layout.as_ref().is_some_and(|l| !l.panel.contains(p)))
+                && point.is_some()
+                && self.layout.is_some()
             {
                 return Some(MenuOutcome::Back);
             }

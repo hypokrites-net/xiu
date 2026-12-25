@@ -126,14 +126,20 @@ impl TestConsole {
                 count: boxes.clone(),
             },
         );
-        let mut painter = Painter::new(
-            &gpu.device,
-            &gpu.queue,
-            &cache,
-            FORMAT,
-            Box::new(source),
-            scale,
-        );
+        Self::with_glyphs(gpu, term, scale, cache, Box::new(source), boxes)
+    }
+
+    /// With the letters of `source`: the stand-in's for a reference, a font's for a picture to
+    /// look at.
+    pub(crate) fn with_glyphs(
+        gpu: &HeadlessDevice,
+        term: &Term,
+        scale: f64,
+        cache: GlyphCache,
+        source: Box<dyn GlyphSource>,
+        boxes: Rc<Cell<usize>>,
+    ) -> Self {
+        let mut painter = Painter::new(&gpu.device, &gpu.queue, &cache, FORMAT, source, scale);
         painter.set_anisotropy(gpu.anisotropy);
         let cell = painter.cell();
         let margins = painter.margins();

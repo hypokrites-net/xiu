@@ -151,10 +151,12 @@ fn profile_font_rebuilds_the_grid_and_chrome_together() {
                 title: "000",
                 url: "000",
                 state: "0",
+                place: crate::Place::Here,
             }],
             active: 7,
             message: None,
             focus: None,
+            right: &[],
         }),
         find: Some("000"),
         ..Default::default()
@@ -211,9 +213,10 @@ fn profile_font_rebuilds_the_grid_and_chrome_together() {
     );
     assert_eq!((grid.margins.left, grid.margins.top), (12, 72));
     assert_eq!(presented.tabs.tab_hit(41., 40.), Some(0));
-    assert_eq!(presented.tabs.tab_hit(51., 71.), Some(7));
+    assert_eq!(presented.tabs.tab_hit(67., 71.), Some(0));
+    assert_eq!(presented.tabs.tab_hit(68., 71.), Some(7));
     assert!(presented.tabs.address_hit(20., f64::from(height - 36)));
-    assert_eq!(pixel(&pixels, width, 51, 71), [120, 170, 230, 255]);
+    assert_eq!(pixel(&pixels, width, 80, 71), [0, 118, 156, 255]);
     assert_eq!(pixel(&pixels, width, 0, height - 36), [28, 33, 42, 255]);
     assert_eq!(camera.cell_at((12., 71.), grid), None);
     assert_eq!(camera.cell_at((12., 72.), grid), Some((0, 0)));

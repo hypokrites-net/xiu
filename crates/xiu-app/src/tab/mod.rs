@@ -331,6 +331,11 @@ impl Tab {
         self.life.phase() == Phase::Ended
     }
 
+    /// The name of the program that this tab started, as the row of tabs shows it while nothing else runs.
+    pub(crate) fn shell_name(&self) -> &str {
+        xiu_pty::running::program_name(&self.program)
+    }
+
     pub(crate) fn accepts_input(&self) -> bool {
         !self.failed
             && match self.ssh {

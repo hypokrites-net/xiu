@@ -73,11 +73,13 @@ pub(super) fn show_at(x: &mut Ui, scale: f64) -> Option<(Camera, Grid)> {
         FrameInput::Root => Some(x.keyboard.view(shell, 0)),
     };
     let place = |menu: &Menu| menu_layout(menu, size, cell, scale);
-    if x.keyboard.page.in_preferences() && x.surfaces.widget().is_none() {
+    if x.keyboard.page.floats() && x.surfaces.widget().is_none() {
+        let keys = (x.keyboard.layout(0), None);
+        let under = x.surfaces.preferences_parent.as_ref();
         x.keyboard
             .page
-            .draw_preferences(shell, size.0 / cell.width, |menu| {
-                (FrameOutcome::Presented, place(menu))
+            .draw_floating(shell, under, keys, (size, cell, scale), |_, _| {
+                FrameOutcome::Presented
             });
     }
     let layout = x.surfaces.widget().map(place);
@@ -90,6 +92,7 @@ pub(super) fn show_at(x: &mut Ui, scale: f64) -> Option<(Camera, Grid)> {
         active: x.surfaces.active_id(),
         message: None,
         focus: x.pointer.focus.current(),
+        right: &[],
     };
     let bars = if shown {
         TabHits::new(size, cell, scale, bars)
@@ -247,6 +250,9 @@ pub(super) fn press(x: &mut Ui, name: &str, mods: ModifiersState) -> &'static st
             x.widget_pointer.layout.as_ref(),
         )),
         TabKey::Toggle => Step::Control(Action_::ToggleOverlay),
+        TabKey::Control(symbol) => ring::pressed(symbol)
+            .action
+            .map_or(Step::Done, Step::Control),
         route => {
             match route {
                 TabKey::Find => x.find_key(&key),
@@ -359,6 +365,10 @@ pub(super) fn named() -> (Ui, Vec<Harness>) {
     let (mut x, h) = two();
     feed(&h[0], &mut x, b"\x1b]2;one\x07behind");
     feed(&h[1], &mut x, b"\x1b]2;two\x07front");
+    // The row names a tab by the program that was found in it.
+    for (slot, program) in x.surfaces.tabs.order.iter_mut().zip(["one", "two"]) {
+        slot.set_program(Some(program));
+    }
     show(&mut x);
     x.surfaces.access.take_changes();
     (x, h)
@@ -433,13 +443,55 @@ fn the_menu_its_panels_and_help() {
     MenuItem "Close window" +press +focus
 "#;
     same(&mut x, &[BEHIND, TABS_BEHIND, under, NEW_BEHIND, menu]);
+    let menu_alone = &menu.replace(">MenuItem \"Root", "MenuItem \"Root").replace(
+        "    MenuItem \"View\" opens",
+        "    >MenuItem \"View\" opens",
+    );
     press(&mut x, "v", NONE);
     press(&mut x, "ArrowRight", NONE);
+    // The menu stays, under its submenu: its rows are told without the keys, and the row that
+    // leads on as open.
+    let below = |open: &str| {
+        let rows = [
+            "Root terminal",
+            "View",
+            "Help",
+            "Sessions & Preferences",
+            "New tab…",
+            "Close window",
+        ];
+        let mut said = String::from("  Menu \"Menu\"\n");
+        for row in rows {
+            let state = match (row == open, row == "View") {
+                (true, _) => " opens expanded",
+                (false, true) => " opens",
+                (false, false) => "",
+            };
+            said += &format!("    MenuItem {row:?}{state}\n");
+        }
+        said
+    };
     let view = r#"  Menu "View" modal
     >MenuItem "Show/hide text" +press +focus
 "#;
-    same(&mut x, &[BEHIND, TABS_BEHIND, under, NEW_BEHIND, view]);
+    let parent = below("View");
+    same(
+        &mut x,
+        &[BEHIND, TABS_BEHIND, under, NEW_BEHIND, &parent, view],
+    );
+    let (menu, view) = (node(&x, Role::Menu, "Menu"), node(&x, Role::Menu, "View"));
+    assert!(!menu.state.modal && view.state.modal);
+    // each where it is drawn: the submenu beside its row, on the parent's edge
+    let (was, is) = (menu.area.unwrap(), view.area.unwrap());
+    assert!(is.0.0 > was.0.0 && is.0.0 < was.1.0 && is.1.0 > was.1.0);
+    let row = node(&x, Role::MenuItem, "View");
+    assert_eq!(row.state.expanded, Some(true));
+    assert_eq!(row.area.unwrap().0.1, is.0.1);
     press(&mut x, "Escape", NONE);
+    same(
+        &mut x,
+        &[BEHIND, TABS_BEHIND, under, NEW_BEHIND, menu_alone],
+    );
     press(&mut x, "h", NONE);
     press(&mut x, "Enter", NONE);
     press(&mut x, "End", NONE);
@@ -453,7 +505,11 @@ fn the_menu_its_panels_and_help() {
     let help = format!(
         "  Dialog \"Help\" modal +scroll\n    Label {cut:?}\n    >Button \"OK\" +press +focus\n"
     );
-    same(&mut x, &[BEHIND, TABS_BEHIND, under, NEW_BEHIND, &help]);
+    let parent = below("Help");
+    same(
+        &mut x,
+        &[BEHIND, TABS_BEHIND, under, NEW_BEHIND, &parent, &help],
+    );
 }
 
 #[test]
@@ -590,6 +646,31 @@ fn the_keyboard_page_and_its_menu_offer_what_they_draw() {
 }
 
 #[test]
+fn the_lines_of_the_chart_of_the_keyboard_are_read_where_its_panel_shows_them() {
+    for scale in [1., 2.] {
+        let (mut x, _h) = named();
+        x.keyboard.page.open_keyboard();
+        x.transfer_owner();
+        show_at(&mut x, scale);
+        // The panel lies on the text, in the middle of the window, not in its place.
+        let page = node(&x, Role::Page, "Keyboard");
+        let ((l, t), (r, b)) = page.area.expect("the panel has its place");
+        assert!(l > 0. && t > 0., "{:?}", page.area);
+        // Its first letter is read under the heading, where the first label is drawn.
+        let lines = page.text.as_ref().expect("the lines are the page's text");
+        let first = lines.rectangle(0).unwrap();
+        assert!(
+            l < first.0.0 && first.1.0 <= r,
+            "{first:?} in {:?}",
+            page.area
+        );
+        assert!(t + 16. * scale <= first.0.1 && first.1.1 <= b, "{first:?}");
+        let label = node(&x, Role::Choice, "System").area.unwrap();
+        assert_eq!(label.0, first.0, "scale {scale}");
+    }
+}
+
+#[test]
 fn root_a_tab_that_failed_messages_and_hidden_text() {
     let (mut x, h) = named();
     press(&mut x, "Tab", CTRL);
@@ -616,7 +697,8 @@ fn root_a_tab_that_failed_messages_and_hidden_text() {
         x.tab_wake(2);
     }
     show(&mut x);
-    let ended = node(&x, Role::Tab, "two");
+    // A tab whose program ended is named by the shell that it was.
+    let ended = node(&x, Role::Tab, "shell");
     assert!(ended.state.ended && !ended.state.failed && ended.state.selected == Some(true));
     let id = x.surfaces.tabs.push("ssh://dev@example.test", "SSH");
     show(&mut x);
@@ -1198,7 +1280,15 @@ fn every_place_is_the_drawn_one_at_each_scale() {
                     assert_eq!(zone, controls::Zone::Symbol(symbol));
                 }
                 Key::CloseTab(_) => assert_eq!(Some(hit), n.parent),
-                Key::Tabs => assert_eq!(is.get(hit).unwrap().parent, Some(n.id)),
+                // The tabs are as wide as their names: the middle of the row is a tab's or the row's own.
+                Key::Tabs => {
+                    let over = is.get(hit).unwrap();
+                    assert!(
+                        over.id == n.id || over.parent == Some(n.id),
+                        "{}",
+                        over.name
+                    );
+                }
                 _ => assert_eq!(hit, n.id, "{}", n.name),
             }
         }
@@ -1374,9 +1464,14 @@ fn each_change_is_told_once() {
     let focus = |c: &&Change| matches!(c, Change::Focus(_));
     assert_eq!(told_late.iter().filter(focus).count(), 1);
     assert_eq!(told_late.last(), Some(&Change::Focus(Some(document))));
+    // Another program in a tab is another name for it. A title that its program sets is not: the row does not
+    // show it.
     feed(&h[0], &mut x, b"\x1b]2;uno\x07");
-    let tab = id(&x, Role::Tab, "one");
-    let close = id(&x, Role::Button, "Close one");
+    assert_eq!(changes(&mut x), []);
+    x.surfaces.tabs.order[0].set_program(Some("uno"));
+    show(&mut x);
+    let tab = id(&x, Role::Tab, "uno");
+    let close = id(&x, Role::Button, "Close uno");
     assert_eq!(changes(&mut x), [Change::Name(tab), Change::Name(close)]);
 }
 

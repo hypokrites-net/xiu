@@ -155,6 +155,83 @@ impl Follow {
     }
 }
 
+/// How long the text takes to come on, in milliseconds: an old tube television's switch-on, from
+/// the beam's dot to the clear picture ([`Tube`]). Under half a second, the beam included.
+pub const TUBE_ON_MS: u64 = 450;
+
+/// How long the text takes to go off, in milliseconds: exactly the same backwards.
+pub const TUBE_OFF_MS: u64 = 450;
+
+/// How the text comes and goes when the overlay is switched: not from one frame to the next but as
+/// an old tube television does it, over [`TUBE_ON_MS`] or [`TUBE_OFF_MS`]. Only a level is kept
+/// here, from 0 (dark) to 1 (the clear picture); what a level looks like is xiu-render's. The time
+/// is given from outside, in milliseconds, so every moment can be asked for.
+///
+/// Nothing waits for it: the overlay itself (the keys' gate) is switched at once, the level
+/// follows. Switched again half-way, it turns round from the level it has, so no picture jumps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tube {
+    /// What the level goes to, or rests at.
+    shown: bool,
+    /// The level it turned at and when, while it moves; none at rest.
+    turned: Option<(f64, u64)>,
+}
+
+impl Tube {
+    /// At rest, as for an overlay that is `shown`.
+    pub fn new(shown: bool) -> Self {
+        Tube {
+            shown,
+            turned: None,
+        }
+    }
+
+    /// The level at `now`: 0 dark, 1 the clear picture.
+    pub fn level(&self, now: u64) -> f64 {
+        let end = if self.shown { 1.0 } else { 0.0 };
+        let Some((from, at)) = self.turned else {
+            return end;
+        };
+        let passed = now.saturating_sub(at) as f64;
+        if self.shown {
+            (from + passed / TUBE_ON_MS as f64).min(1.0)
+        } else {
+            (from - passed / TUBE_OFF_MS as f64).max(0.0)
+        }
+    }
+
+    /// The overlay is `shown` at `now`: the level to draw while it moves, none at rest (then
+    /// nothing of it is drawn at all). A change of `shown` starts it, or turns it round from where
+    /// it is. Without `motion` (the system asks for less of it, or the effect is turned off) it
+    /// goes straight to the end, also from half-way.
+    pub fn follow(&mut self, shown: bool, now: u64, motion: bool) -> Option<f64> {
+        if !motion {
+            *self = Tube::new(shown);
+            return None;
+        }
+        if shown != self.shown {
+            let level = self.level(now);
+            self.shown = shown;
+            self.turned = Some((level, now));
+        }
+        let level = self.level(now);
+        if level == if self.shown { 1.0 } else { 0.0 } {
+            self.turned = None;
+        }
+        self.turned.map(|_| level)
+    }
+
+    /// Whether the text is still to be drawn although the overlay is hidden: it is going off.
+    pub fn going_off(&self) -> bool {
+        !self.shown && self.turned.is_some()
+    }
+
+    /// Whether it moves: the next frame is wanted.
+    pub fn moving(&self) -> bool {
+        self.turned.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +337,120 @@ mod tests {
         assert_eq!(f.now(false), None);
         let mut shown = Follow::new(true);
         assert_eq!(shown.now(false), Some(false));
+    }
+
+    #[test]
+    fn the_tube_comes_on_and_goes_off_in_under_half_a_second() {
+        const { assert!(TUBE_ON_MS <= 450 && TUBE_OFF_MS <= 450) };
+        let mut t = Tube::new(false);
+        assert_eq!(
+            t.follow(false, 0, true),
+            None,
+            "at rest nothing is drawn of it"
+        );
+        assert!(!t.moving() && !t.going_off());
+        // switched on at 1000: the level rises evenly, and at the end it rests
+        assert_eq!(t.follow(true, 1000, true), Some(0.0));
+        assert!(t.moving() && !t.going_off());
+        assert_eq!(t.follow(true, 1000 + TUBE_ON_MS / 2, true), Some(0.5));
+        let late = t.follow(true, 999 + TUBE_ON_MS, true).unwrap();
+        assert!((late - (TUBE_ON_MS - 1) as f64 / TUBE_ON_MS as f64).abs() < 1e-12);
+        assert_eq!(
+            t.follow(true, 1000 + TUBE_ON_MS, true),
+            None,
+            "the end is the still picture"
+        );
+        assert_eq!(t.level(1000 + TUBE_ON_MS), 1.0);
+        assert!(!t.moving());
+        assert_eq!(t.follow(true, 9000, true), None);
+        // switched off: the same backwards
+        assert_eq!(t.follow(false, 10_000, true), Some(1.0));
+        assert!(t.going_off(), "the text is still drawn while it goes off");
+        assert_eq!(t.follow(false, 10_000 + TUBE_OFF_MS / 2, true), Some(0.5));
+        assert_eq!(t.follow(false, 10_000 + TUBE_OFF_MS, true), None);
+        assert_eq!(t.level(10_000 + TUBE_OFF_MS), 0.0);
+        assert!(!t.going_off() && !t.moving());
+    }
+
+    #[test]
+    fn switched_again_half_way_the_tube_turns_round_from_where_it_is() {
+        let mut t = Tube::new(false);
+        t.follow(true, 0, true);
+        let before = t.follow(true, 180, true).unwrap();
+        assert!((before - 180.0 / TUBE_ON_MS as f64).abs() < 1e-12);
+        // off at 180: the same level in that frame, then down at the off speed
+        assert_eq!(t.follow(false, 180, true), Some(before), "no jump");
+        assert!(t.going_off());
+        let later = t.follow(false, 270, true).unwrap();
+        assert!(
+            (later - (before - 90.0 / TUBE_OFF_MS as f64)).abs() < 1e-12,
+            "{later}"
+        );
+        // and on again: up from there, never from the start
+        assert_eq!(t.follow(true, 270, true), Some(later));
+        let up = t.follow(true, 315, true).unwrap();
+        assert!((up - (later + 45.0 / TUBE_ON_MS as f64)).abs() < 1e-12);
+        // again and again in the same millisecond: the level stays where it is
+        for i in 0..9 {
+            assert_eq!(t.follow(i % 2 == 0, 315, true), Some(up), "{i}");
+        }
+        // a clock that goes backwards never moves it past its ends
+        let mut back = Tube::new(true);
+        back.follow(false, 500, true);
+        assert_eq!(back.follow(false, 100, true), Some(1.0));
+    }
+
+    #[test]
+    fn turned_round_at_any_moment_it_rests_within_one_full_direction() {
+        // from the last switch to rest never more than 450 ms, wherever it was turned
+        for first in [false, true] {
+            for turn in 0..=TUBE_ON_MS.max(TUBE_OFF_MS) {
+                let mut t = Tube::new(first);
+                t.follow(!first, 0, true);
+                t.follow(first, turn, true);
+                let most = if first { TUBE_ON_MS } else { TUBE_OFF_MS };
+                assert!(most <= 450);
+                assert_eq!(t.follow(first, turn + most, true), None, "{first} {turn}");
+                // and it is not there early either: it goes the way back at its own speed,
+                // still moving a millisecond before that way is done
+                let mut back = Tube::new(first);
+                back.follow(!first, 0, true);
+                let from = back.follow(first, turn, true);
+                let way = from.map_or(0.0, |level| if first { 1.0 - level } else { level });
+                let due = (way * most as f64).ceil() as u64;
+                if due >= 2 {
+                    assert!(
+                        back.follow(first, turn + due - 2, true).is_some(),
+                        "{first} {turn}: there before {due} ms"
+                    );
+                }
+                assert_eq!(back.follow(first, turn + due + 1, true), None);
+                // turned a second time in the middle of the way back: again within 450 ms
+                let mut twice = Tube::new(first);
+                twice.follow(!first, 0, true);
+                twice.follow(first, turn, true);
+                twice.follow(!first, turn + 60, true);
+                assert_eq!(twice.follow(!first, turn + 60 + 450, true), None);
+            }
+        }
+    }
+
+    #[test]
+    fn without_motion_the_tube_goes_straight_to_the_end() {
+        let mut t = Tube::new(false);
+        assert_eq!(t.follow(true, 0, false), None);
+        assert_eq!(t.level(0), 1.0);
+        assert_eq!(t.follow(false, 5, false), None);
+        assert_eq!(t.level(5), 0.0);
+        assert!(!t.moving() && !t.going_off());
+        // half-way, motion is taken away (the desktop's setting changed): at the end at once
+        t.follow(true, 100, true);
+        assert_eq!(t.follow(true, 300, true).map(|l| l > 0.0), Some(true));
+        assert_eq!(t.follow(true, 301, false), None);
+        assert_eq!(t.level(301), 1.0);
+        t.follow(false, 400, true);
+        assert!(t.going_off());
+        assert_eq!(t.follow(false, 450, false), None);
+        assert!(!t.going_off() && t.level(450) == 0.0);
     }
 }

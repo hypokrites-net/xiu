@@ -550,6 +550,34 @@ impl Context for Shell {
         self.scheme_changed = true;
         true
     }
+    fn row(&self) -> &[String] {
+        &self.row
+    }
+    fn row_plugins(&self) -> &[String] {
+        &self.row_plugins
+    }
+    fn set_row(&mut self, plugins: &[String]) -> bool {
+        let known = self.row_known(plugins);
+        if known {
+            self.row = plugins.to_vec();
+            self.row_changed = true;
+        }
+        known
+    }
+    fn row_colours(&self) -> &str {
+        Shell::row(self).1
+    }
+    fn row_colour_sets(&self) -> &[String] {
+        &self.row_colour_sets
+    }
+    fn set_row_colours(&mut self, name: &str) -> bool {
+        let Some(found) = self.row_colour_sets.iter().position(|set| set == name) else {
+            return false;
+        };
+        self.row_colours = found;
+        self.row_changed = true;
+        true
+    }
     fn mystify(&self) -> bool {
         self.animation()
     }
@@ -791,6 +819,7 @@ mod tests {
             ("profile new".into(), Act),
             ("profile set".into(), Act),
             ("profile show".into(), Act),
+            ("row".into(), Act),
             ("scene".into(), Act),
             ("scheme".into(), Query),
             ("scheme list".into(), Query),

@@ -158,8 +158,16 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     /// The text of a frame that was not drawn from a terminal: Root, a page or the notice of a
     /// tab that has no terminal.
-    pub(super) fn drawn_text(&self, view: &View, frame: &Frame) -> Option<Drawn> {
+    ///
+    /// `place` is where the rows are when that is not the grid of the frame.
+    pub(super) fn drawn_text(
+        &self,
+        view: &View,
+        frame: &Frame,
+        place: Option<Grid>,
+    ) -> Option<Drawn> {
         let (camera, grid) = frame.panel?;
+        let grid = place.unwrap_or(grid);
         let page = self.keyboard.page.active();
         if !self.focused || !self.shown() && !page || self.keyboard.page.in_preferences() {
             return None;
@@ -310,7 +318,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         for slot in &self.surfaces.tabs.order {
             let label = slot.label();
             let mut node = tab(slot.id, label.title);
-            node.describe(&if label.url.starts_with("ssh://") {
+            node.describe(&if label.place != xiu_render::Place::Here {
                 format!("remote, {}", label.state)
             } else {
                 label.state.into()
@@ -466,12 +474,44 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
-    /// The menu or the question that has the keys.
+    /// The menu or the question that has the keys, after the menus it was opened from: each
+    /// open pop-up with its rows, the lowest first, and in each the row that leads on as
+    /// expanded.
     fn panel_nodes(&self, d: &mut Draft, window: usize) {
         let s = &self.surfaces;
         let (Some(menu), Some(layout)) = (s.widget(), &self.widget_pointer.layout) else {
             return;
         };
+        let mut below: Vec<_> = std::iter::successors(menu.parent(), |m| m.parent())
+            .zip(layout.chain().skip(1))
+            .collect();
+        below.reverse();
+        for (parent, place) in below {
+            let name = parent.title_lines.first().map_or("Terminal menu", |s| s);
+            let mut node = Node::new(Role::Menu, name);
+            node.area = area(place.panel);
+            let of = s.panel_below(parent);
+            let panel = d.add(Some(window), Key::Panel(of), node);
+            for (i, item) in parent.items.iter().enumerate() {
+                let role = match item.spoken.checked {
+                    Some(_) => Role::Switch,
+                    None => Role::MenuItem,
+                };
+                let mut node = Node::new(role, item.name());
+                node.shortcut = item.spoken.shortcut;
+                node.state.checked = item.spoken.checked;
+                // The row that leads to the pop-up above this one is open, whatever it opened.
+                let leads = i == parent.focus;
+                node.state.expands = leads || !item.children.is_empty();
+                node.state.expanded = leads.then_some(true);
+                node.area = row(place, i);
+                if let Err(reason) = item.enabled {
+                    node.state.disabled = true;
+                    node.describe(reason);
+                }
+                d.add(Some(panel), Key::Item(of, item.id), node);
+            }
+        }
         let is_menu = menu.identity == Identity::Menu;
         // The words in full when they were drawn in full, and else as they were cut.
         let whole = layout.title_text.concat() == menu.title_lines.concat();
@@ -584,9 +624,26 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 name,
                 offers,
                 scrolls,
+                sheet,
             } => {
+                // On the text as a panel, the labels are in its lines under the heading.
+                let cells = |row: usize, col: usize, height: usize, width: usize| match sheet {
+                    None => frame.cells(row, col, height, width),
+                    Some(panel) => {
+                        let line = panel.title.get(1 + row)?;
+                        area(Rect {
+                            x: line.x + col as u32 * frame.cell.width,
+                            y: line.y,
+                            width: width as u32 * frame.cell.width,
+                            height: height as u32 * frame.cell.height,
+                        })
+                    }
+                };
                 let mut node = Node::new(Role::Page, name);
-                node.area = frame.grid();
+                node.area = match sheet {
+                    Some(panel) => area(panel.panel),
+                    None => frame.grid(),
+                };
                 node.text = self.surfaces.access.text(Key::Page);
                 node.state.disabled = !free;
                 node.allows = Allows::SCROLL.when(free && scrolls);
@@ -602,7 +659,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     node.state.disabled = !free;
                     node.area = offer
                         .cells
-                        .and_then(|(row, col, height, width)| frame.cells(row, col, height, width));
+                        .and_then(|(row, col, height, width)| cells(row, col, height, width));
                     let act = match offer.choice {
                         Choice::Layout(_) => Allows::SELECT,
                         _ => Allows::PRESS,

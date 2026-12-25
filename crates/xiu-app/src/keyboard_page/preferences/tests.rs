@@ -236,11 +236,21 @@ fn the_menu_edits_one_field_and_returns_from_the_live_keyboard_section() {
     assert!(kb.page.scanning());
     press(&mut kb, &mut shell, "ArrowRight");
     assert_eq!(kb.saved(), xiu_term::layout::Layout::Us);
+    // The chart lies on the text: the lines are the page's own, and the text stays the shell's.
+    let chart = kb.page.view(shell.grid(), kb.saved(), None).unwrap();
     assert!(
-        kb.view(&shell, 0)
+        chart
             .rows
             .iter()
             .any(|r| r.text.contains("Back to Sessions"))
+    );
+    assert!(kb.page.floats());
+    let under = kb.view(&shell, 0);
+    assert!(
+        under
+            .rows
+            .iter()
+            .all(|r| !r.text.contains("Back to Sessions"))
     );
     press(&mut kb, &mut shell, "Escape");
     assert!(kb.page.in_preferences() && kb.page.events.is_empty());

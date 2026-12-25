@@ -141,10 +141,12 @@ fn session_preferences_share_the_presented_profile_rows_and_focus() {
                     title: "build",
                     url: "shell://",
                     state: "running",
+                    place: crate::Place::Here,
                 }],
                 active: 7,
                 message: None,
                 focus: None,
+                right: &[],
             }),
             menu: Some((menu, &layout)),
             ..Default::default()
@@ -312,7 +314,9 @@ fn close_question_covers_the_grid_and_marks_the_panel_in_red_italic() {
     let pixels = scene.pixels(&gpu, false);
     let probe = |x, y| pixel(&pixels, scene.size.0, x, y);
     let panel = layout.panel;
-    assert_eq!(probe(panel.x - 1, panel.y), [17, 94, 66, 255]);
+    // Around the panel its edge, and past the edge and the shadow the grid as it is.
+    assert_eq!(probe(panel.x - 1, panel.y), [112, 122, 138, 255]);
+    assert_eq!(probe(panel.x - 12, panel.y), [17, 94, 66, 255]);
     assert_eq!(probe(panel.x, panel.y), [28, 33, 42, 255]);
     assert_eq!(probe(layout.focus.x, layout.focus.y), [120, 170, 230, 255]);
     let mark_x = panel.x + cell.width;

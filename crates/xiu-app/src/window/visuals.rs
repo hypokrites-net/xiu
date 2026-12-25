@@ -7,6 +7,38 @@ pub(super) struct FrameVisuals {
 }
 
 impl<P: Clone + Send + Sync + 'static> Xiu<P> {
+    /// The level the text is drawn at in the frame at `now` (milliseconds) while the overlay is
+    /// switched on or off as a tube television does it, none at rest
+    /// (`xiu_core::overlay::Tube`). It follows the overlay however that was switched (the
+    /// circle, its shortcut, the `overlay` command); the overlay itself, the keys' gate, is
+    /// switched at once and waits for nothing here. While the text goes off it is still the
+    /// frame's picture ([`super::Surfaces`]' `fading`). Not at all where the system asks for less
+    /// motion, with `--no-animation`, or with the window's `effect` kept as off: then the text
+    /// comes and goes from one frame to the next, also from half-way. Nor while the keyboard's
+    /// page is open (it is in the window, not the text), nor going off for a tab that holds its
+    /// picture back: the last frame could draw nothing of it, so it is gone at once.
+    pub(super) fn tube_level(&mut self, now: u64) -> Option<f64> {
+        let shown = self.shown();
+        let motion = self.animation
+            && self.tube_effect
+            && !self.visuals.visual_preferences().reduced_motion
+            && !self.keyboard.page.active();
+        let tube = self.tube.get_or_insert(xiu_core::overlay::Tube::new(shown));
+        if tube.going_off() && !self.surfaces.fading {
+            *tube = xiu_core::overlay::Tube::new(shown);
+        }
+        let level = tube.follow(shown, now, motion);
+        self.surfaces.fading = tube.going_off();
+        level
+    }
+
+    /// A switch of the text that nobody sees (the window hidden or minimised, a page over the
+    /// text) is at its end at once: the next frame that is drawn is the still picture.
+    pub(super) fn end_tube(&mut self) {
+        self.tube = None;
+        self.surfaces.fading = false;
+    }
+
     pub(super) fn frame_visuals(&self, now: u64) -> FrameVisuals {
         let preferences = self.visuals.visual_preferences();
         FrameVisuals {
@@ -63,5 +95,285 @@ mod tests {
         assert!(!frame.high_contrast);
         assert!(frame.animation.is_some());
         assert_eq!(frame.flash_at, Some(2));
+    }
+
+    use crate::window::{FrameInput, Xiu};
+    use xiu_core::overlay::{TUBE_OFF_MS, TUBE_ON_MS};
+
+    /// What the frame at `now` is drawn from: the tab (true), or the root's view.
+    fn draws_tab(x: &mut Xiu<()>, now: u64) -> bool {
+        let shown = x.shown() && !x.keyboard.page.active();
+        let frame = x
+            .surfaces
+            .frame(shown, true, now, &mut (), |_, _, _, _| (), |_, (), _| ());
+        frame == FrameInput::Tab(())
+    }
+
+    fn shown_ui() -> Xiu<()> {
+        let mut x = ui(Harness::new(Kind::Linux).tab);
+        x.shell.as_mut().unwrap().set_overlay(true);
+        // as a window started without --no-animation
+        x.animation = true;
+        x
+    }
+
+    #[test]
+    fn the_circle_switches_the_keys_at_once_and_the_picture_follows_like_a_tube() {
+        let mut x = shown_ui();
+        // the first frame starts at rest: no effect at the start of the program
+        assert_eq!(x.tube_level(0), None);
+        assert!(draws_tab(&mut x, 0));
+        // off at 1000: the keys' gate is shut at once, the text is still drawn while it goes
+        x.shell.as_mut().unwrap().toggle_overlay();
+        assert!(!x.shown(), "nothing waits for the effect");
+        assert_eq!(x.tube_level(1000), Some(1.0));
+        assert!(x.surfaces.fading);
+        assert!(
+            draws_tab(&mut x, 1000),
+            "the living text is what is pressed"
+        );
+        let half = x.tube_level(1000 + TUBE_OFF_MS / 2).unwrap();
+        assert!((half - 0.5).abs() < 1e-9, "{half}");
+        assert!(draws_tab(&mut x, 1000 + TUBE_OFF_MS / 2));
+        // pressed again half-way: shown at once, and up from the level it has
+        x.shell.as_mut().unwrap().toggle_overlay();
+        assert!(x.shown());
+        assert_eq!(x.tube_level(1000 + TUBE_OFF_MS / 2), Some(half), "no jump");
+        assert!(!x.surfaces.fading);
+        assert!(draws_tab(&mut x, 1000 + TUBE_OFF_MS / 2));
+        // within one full direction it is at rest: no level, no pass
+        assert_eq!(x.tube_level(1000 + TUBE_OFF_MS / 2 + TUBE_ON_MS), None);
+        // off to the end: then the root's empty view is drawn, as before
+        x.shell.as_mut().unwrap().toggle_overlay();
+        assert_eq!(x.tube_level(5000), Some(1.0));
+        assert_eq!(x.tube_level(5000 + TUBE_OFF_MS), None);
+        assert!(!x.surfaces.fading);
+        assert!(!draws_tab(&mut x, 5000 + TUBE_OFF_MS));
+    }
+
+    #[test]
+    fn the_window_reads_the_kept_setting_when_it_is_made() {
+        struct Kept(Option<bool>);
+        impl xiu_core::state::PlaceStore for Kept {
+            fn load(&self) -> std::io::Result<Option<xiu_core::WindowPlace>> {
+                Ok(None)
+            }
+            fn save(&self, _: &xiu_core::WindowPlace) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn load_scheme(&self) -> std::io::Result<Option<String>> {
+                Ok(None)
+            }
+            fn save_scheme(&self, _: &str) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn load_effect(&self) -> std::io::Result<Option<bool>> {
+                Ok(self.0)
+            }
+        }
+        for (kept, effect) in [(None, true), (Some(true), true), (Some(false), false)] {
+            let wakes = WakeSender::new((), |_, _| true);
+            let x = crate::window::Xiu::<()>::new(wakes, Box::new(Kept(kept)), vec![], true);
+            assert_eq!(x.tube_effect, effect, "{kept:?}");
+        }
+    }
+
+    #[test]
+    fn less_motion_no_animation_or_the_kept_setting_switch_from_one_frame_to_the_next() {
+        // the desktop asks for less motion, also half-way through a switch
+        let mut x = shown_ui();
+        assert_eq!(x.tube_level(0), None);
+        x.shell.as_mut().unwrap().toggle_overlay();
+        assert_eq!(x.tube_level(10), Some(1.0));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let events = WakeSender::new(tx, |tx, event| tx.send(event).is_ok());
+        let reduced = VisualPreferences {
+            high_contrast: false,
+            reduced_motion: true,
+        };
+        x.visuals.clone().publish(reduced, &events);
+        assert_eq!(x.tube_level(20), None, "straight to the end");
+        assert!(!x.surfaces.fading && !draws_tab(&mut x, 20));
+        x.shell.as_mut().unwrap().toggle_overlay();
+        assert_eq!(x.tube_level(30), None);
+        assert!(draws_tab(&mut x, 30));
+        // and with motion allowed again it is back
+        x.visuals
+            .clone()
+            .publish(VisualPreferences::default(), &events);
+        x.shell.as_mut().unwrap().toggle_overlay();
+        assert_eq!(x.tube_level(40), Some(1.0));
+        assert_eq!(x.tube_level(40 + TUBE_OFF_MS), None);
+
+        // a window nobody sees (hidden, minimised) is at the end at once, from half-way too
+        let mut x = shown_ui();
+        assert_eq!(x.tube_level(0), None);
+        x.shell.as_mut().unwrap().toggle_overlay();
+        assert_eq!(x.tube_level(100), Some(1.0));
+        assert!(x.tube_level(200).is_some_and(|level| level < 1.0) && x.surfaces.fading);
+        x.end_tube();
+        assert!(!x.surfaces.fading);
+        assert_eq!(x.tube_level(210), None, "seen again: the still picture");
+        assert!(!x.surfaces.fading && !draws_tab(&mut x, 210));
+
+        // The keyboard's page is in the window, not the text: the circle pressed with it open
+        // closes it and switches at once, in both directions.
+        let mut x = shown_ui();
+        assert_eq!(x.tube_level(0), None);
+        x.keyboard.page.open_keyboard();
+        assert_eq!(x.tube_level(5), None);
+        x.switch_overlay();
+        assert!(!x.shown() && !x.keyboard.page.active());
+        assert_eq!(x.tube_level(10), None, "text nobody saw is not played off");
+        assert!(!x.surfaces.fading && !draws_tab(&mut x, 10));
+        x.keyboard.page.open_keyboard();
+        x.switch_overlay();
+        assert!(x.shown() && !x.keyboard.page.active());
+        assert_eq!(x.tube_level(20), None);
+        // switched from elsewhere while it is open, the page stays: none either
+        x.keyboard.page.open_keyboard();
+        x.shell.as_mut().unwrap().toggle_overlay();
+        assert_eq!(x.tube_level(30), None, "the page is not switched");
+        assert!(!x.surfaces.fading);
+        // and with it closed, the circle plays again
+        x.keyboard.page = Default::default();
+        x.switch_overlay();
+        assert_eq!(x.tube_level(40), Some(0.0));
+
+        // --no-animation, and the window's kept `effect = off`
+        for (animation, effect) in [(false, true), (true, false)] {
+            let mut x = shown_ui();
+            x.animation = animation;
+            x.tube_effect = effect;
+            assert_eq!(x.tube_level(0), None);
+            x.shell.as_mut().unwrap().toggle_overlay();
+            assert_eq!(x.tube_level(10), None, "{animation} {effect}");
+            assert!(!x.surfaces.fading && !draws_tab(&mut x, 10));
+            x.shell.as_mut().unwrap().toggle_overlay();
+            assert_eq!(x.tube_level(20), None, "{animation} {effect}");
+        }
+    }
+
+    #[test]
+    fn the_root_s_own_text_goes_off_as_it_last_stood_there() {
+        let mut x = shown_ui();
+        x.surfaces.front = crate::window::Front::Root;
+        assert_eq!(x.tube_level(0), None);
+        // what the root shows: its own lines, and a notice above the prompt
+        x.keyboard
+            .root_notice(&["a scheme was turned off".to_string()]);
+        let shown = x.keyboard.view(x.shell.as_ref().unwrap(), 0);
+        assert!(
+            shown
+                .rows
+                .iter()
+                .any(|row| row.text.contains("a scheme was turned off")),
+            "{shown:?}"
+        );
+        x.surfaces.root_drawn(shown.clone(), true);
+        assert_eq!(x.surfaces.root_fading(), None, "shown: nothing goes off");
+        // the circle: hidden at once for the keys and for what the root says of itself
+        x.switch_overlay();
+        let hidden = x.keyboard.view(x.shell.as_ref().unwrap(), 100);
+        assert!(hidden.rows.is_empty(), "nothing to read or type at");
+        // while the picture that is pressed is the one that stood there, notice and all
+        assert_eq!(x.tube_level(100), Some(1.0));
+        assert!(
+            x.surfaces.fading && !draws_tab(&mut x, 100),
+            "the root, not a tab"
+        );
+        assert_eq!(x.surfaces.root_fading(), Some(shown.clone()));
+        x.surfaces.root_drawn(shown.clone(), false);
+        assert_eq!(x.surfaces.root_fading(), Some(shown), "kept while it goes");
+        // gone: the hidden root's own view again, and nothing is kept
+        assert_eq!(x.tube_level(100 + TUBE_OFF_MS), None);
+        assert_eq!(x.surfaces.root_fading(), None);
+        x.surfaces.root_drawn(hidden, false);
+        assert!(x.surfaces.root_shown.is_none());
+        // a page over the root's text, or a tab in front: not the root's own text, not kept
+        x.shell.as_mut().unwrap().toggle_overlay();
+        let view = x.keyboard.view(x.shell.as_ref().unwrap(), 2000);
+        x.surfaces.root_drawn(view.clone(), false);
+        assert!(x.surfaces.root_shown.is_none());
+        x.surfaces.front = crate::window::Front::Tab;
+        x.surfaces.root_drawn(view, true);
+        assert!(x.surfaces.root_shown.is_none());
+    }
+
+    /// No window in tests: these are the places where the window's own loop takes the switch
+    /// in, each of them kept as it is written.
+    #[test]
+    fn the_window_s_loop_asks_for_the_switch_and_draws_it() {
+        let flat = |s: &str| s.split_whitespace().collect::<String>();
+        let window = flat(include_str!("../window.rs"));
+        for part in [
+            // each frame: the level, given to the renderer before the frame is made
+            "lettube=self.tube_level(now);",
+            "renderer.set_tube(tube);",
+            // a window nobody sees ends it
+            "renderer.pause_scheme();self.end_tube();log::trace!(\"notdrawn:",
+            // the circle and its shortcut
+            "ifletSome(effect)=self.switch_overlay(){self.after(event_loop,effect);}",
+            // the root's frame: no switch of text that is not drawn, the text as it stood
+            // while it goes off, kept when it was drawn, and a reader told of the hidden root
+            "if!shown&&!fading{",
+            "renderer.set_tube(None);}",
+            "}elseifletSome(last)=self.surfaces.root_fading(){last}else{",
+            "iffading&&read.is_some(){",
+            "read=Some(self.keyboard.view(shell,now));}",
+            "self.surfaces.root_drawn(view,shown&&!page);",
+            // a tab that holds its picture back: no frame asked for in a loop
+            "FrameInput::Hold=>{renderer.pause_scheme();return;}",
+            // the next frame while it moves
+            "letswitching=self.tube.is_some_and(|tube|tube.moving());\
+             ifkeeps_drawing(animating||switching,presented,!self.occluded){",
+        ] {
+            assert!(window.contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn a_tab_that_holds_its_picture_back_goes_off_at_once() {
+        let mut x = shown_ui();
+        assert_eq!(x.tube_level(0), None);
+        assert!(draws_tab(&mut x, 0));
+        // a program in the tab is in the middle of an update of its whole screen
+        let tab = x.surfaces.tabs.as_ref().unwrap();
+        tab.state.with(|state| state.term.advance(b"\x1b[?2026h"));
+        x.shell.as_mut().unwrap().toggle_overlay();
+        assert_eq!(x.tube_level(100), Some(1.0));
+        assert!(x.surfaces.fading);
+        // nothing of it can be drawn: the frame is the hidden root's, and the switch is over
+        assert!(!draws_tab(&mut x, 100));
+        assert!(!x.surfaces.fading);
+        assert_eq!(
+            x.tube_level(116),
+            None,
+            "no level is left for the next frame"
+        );
+        assert!(!x.surfaces.fading && !draws_tab(&mut x, 116));
+        // coming on while it is held, nothing is drawn until it lets go, as ever
+        x.shell.as_mut().unwrap().toggle_overlay();
+        assert_eq!(x.tube_level(130), Some(0.0));
+        let frame = x
+            .surfaces
+            .frame(true, true, 130, &mut (), |_, _, _, _| (), |_, (), _| ());
+        assert!(frame == FrameInput::Hold);
+    }
+
+    #[test]
+    fn a_reader_is_not_read_the_text_again_while_it_goes_off() {
+        let mut x = shown_ui();
+        x.surfaces.access.connect();
+        assert_eq!(x.tube_level(0), None);
+        assert!(draws_tab(&mut x, 0));
+        let builds = x.surfaces.access.builds();
+        assert!(builds > 0, "shown: the reader has the text");
+        x.shell.as_mut().unwrap().toggle_overlay();
+        for now in [100, 116, 133] {
+            assert!(x.tube_level(now).is_some());
+            assert!(draws_tab(&mut x, now), "the picture still is the tab's");
+            assert_eq!(x.surfaces.access.builds(), builds, "{now}");
+        }
     }
 }

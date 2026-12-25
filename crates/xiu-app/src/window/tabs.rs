@@ -11,6 +11,11 @@ use xiu_term::scrollback::{Budget, TOTAL_MAX};
 
 pub(super) const LIMIT: usize = 64;
 
+/// What a tab is called until it has a name of its own, by what it was started as.
+const SHELL: &str = "Shell";
+const WSL: &str = "WSL";
+const SSH: &str = "SSH";
+
 pub(super) struct Slot {
     pub(super) id: u64,
     url: String,
@@ -25,6 +30,8 @@ pub(super) struct Slot {
     fallback: &'static str,
     rename: Option<String>,
     command_title: Option<(String, String)>,
+    /// The program that runs in the tab now, as the row's look found it last.
+    program: Option<String>,
     pub(super) pty: Option<Tab>,
     // A one-shot viewer has completed when the local handoff succeeds.
     delivered: bool,
@@ -74,6 +81,74 @@ impl Slot {
         self.program_title()
     }
 
+    /// A name that the person gave the tab, by hand or with a command.
+    fn given(&self) -> Option<&str> {
+        let commanded = self.command_title.as_ref().map(|(_, title)| title.as_str());
+        self.rename.as_deref().or(commanded)
+    }
+
+    /// The program that the look found, while the tab's own program still runs.
+    fn running(&self) -> Option<&str> {
+        let tab = self.pty.as_ref().filter(|tab| !tab.ended())?;
+        self.program.as_deref().filter(|_| tab.accepts_input())
+    }
+
+    /// What the look found in this tab.
+    pub(super) fn set_program(&mut self, program: Option<&str>) {
+        if self.program.as_deref() != program {
+            self.program = program.map(str::to_owned);
+        }
+    }
+
+    /// The tab's name in the row. A given name wins. A page, a file or a start that failed keeps its own. A tab
+    /// on another computer is named by its address, and WSL by its profile: Xiu cannot see what runs there. Any
+    /// other tab is the program that runs in it now, and the shell that it started when nothing else does.
+    pub(super) fn name(&self) -> &str {
+        if let Some(given) = self.given() {
+            return given;
+        }
+        let Some(tab) = &self.pty else {
+            return self.program_title();
+        };
+        match self.fallback {
+            SSH => row::remote_names(&self.url).map_or(self.fallback, |(whole, _)| whole),
+            WSL => self.profile.as_ref().map_or("wsl", |p| p.name.as_str()),
+            _ => self.running().unwrap_or(tab.shell_name()),
+        }
+    }
+
+    /// Whether the tab is on another computer: an SSH tab, or any other while its program is one that goes there.
+    /// WSL is this computer.
+    pub(super) fn place(&self) -> xiu_render::Place {
+        let far = match self.fallback {
+            SSH => true,
+            WSL => false,
+            _ => self.running().is_some_and(row::goes_elsewhere),
+        };
+        match (far, self.given()) {
+            (false, _) => xiu_render::Place::Here,
+            (true, None) => xiu_render::Place::Remote,
+            // The given name does not say it, so the word does.
+            (true, Some(_)) => xiu_render::Place::RemoteNamed,
+        }
+    }
+
+    /// The other computer's name, where the tab's address gives it.
+    pub(super) fn remote_host(&self) -> Option<&str> {
+        let (_, host) = row::remote_names(&self.url).filter(|_| self.fallback == SSH)?;
+        Some(host)
+    }
+
+    /// What the row's look needs to find this tab's program: only for a tab on this computer whose program runs.
+    pub(super) fn watch(&self) -> Option<row::Watch> {
+        let tab = self.pty.as_ref().filter(|tab| !tab.ended())?;
+        (self.fallback == SHELL).then(|| row::Watch {
+            id: self.id,
+            pid: tab.session.pid(),
+            session: Arc::downgrade(&tab.session),
+        })
+    }
+
     fn state(&self) -> &'static str {
         match &self.pty {
             _ if self.failure.is_some() => "failed start",
@@ -90,9 +165,10 @@ impl Slot {
     pub(super) fn label(&self) -> xiu_render::TabLabel<'_> {
         xiu_render::TabLabel {
             id: self.id,
-            title: self.title(),
+            title: self.name(),
             url: &self.url,
             state: self.state(),
+            place: self.place(),
         }
     }
 
@@ -146,6 +222,66 @@ impl Slot {
     }
 }
 
+impl Surfaces {
+    /// Takes what the row's looks found, and tells them which tabs stand in the row as it was drawn last and how
+    /// much room they leave at its right. A tab that is not looked at keeps the program that was found last.
+    pub(super) fn sync_row(&mut self, bars: &xiu_render::TabHits, seen: bool) {
+        let shown = |slot: &Slot| bars.button(slot.id).is_some();
+        let tabs = self.tabs.order.iter().filter(|slot| shown(slot));
+        let tabs = tabs.filter_map(Slot::watch).collect();
+        let front = self.tabs.current().filter(|_| self.front == Front::Tab);
+        let remote = front.and_then(Slot::remote_host);
+        let facts = self.row.sync(tabs, bars.spare(), remote, seen);
+        for slot in &mut self.tabs.order {
+            // Only a look at the tab says what runs in it, or that nothing could be told.
+            if let Some((_, program)) = facts.programs.iter().find(|(id, _)| *id == slot.id) {
+                slot.set_program(program.as_deref());
+            }
+        }
+    }
+
+    /// The right side of the row for a frame.
+    pub(super) fn row_blocks(&self) -> Vec<row::Block> {
+        let front = self.tabs.current().filter(|_| self.front == Front::Tab);
+        self.row.blocks(front.and_then(Slot::remote_host))
+    }
+}
+
+impl<P: Clone + Send + Sync + 'static> Xiu<P> {
+    /// Starts the looks of the row beside the window. They wake it when the row has something else to show.
+    pub(super) fn start_row(&mut self) {
+        let (events, started) = (self.events.clone(), self.started);
+        self.surfaces.row.start(
+            Box::new(row::System),
+            move || started.elapsed().as_millis() as u64,
+            move || events.send(UserEvent::Wake),
+        );
+    }
+
+    /// The row follows its setting, and a change of it by a command is kept where the window's own settings are.
+    pub(super) fn keep_row(&mut self) {
+        let Some(shell) = &mut self.shell else { return };
+        if let Some(row) = shell.take_row_change()
+            && let Err(e) = self.store.save_row(&row)
+        {
+            log::warn!("cannot save the setting of the row of tabs: {e}");
+            let notice = "Could not save the setting of the row of tabs";
+            self.keyboard.root_notice(&[notice.into()]);
+        }
+        // A shell that was not told what this Xiu has for the row has no setting of it.
+        let (plugins, colours) = shell.row();
+        if !colours.is_empty() {
+            self.surfaces.row.set(plugins, colours);
+        }
+    }
+
+    /// The row is looked after only while it is on the screen.
+    pub(super) fn sync_row(&mut self) {
+        let seen = self.shown() && !self.keyboard.page.active() && self.window_seen();
+        self.surfaces.sync_row(&self.widget_pointer.bars, seen);
+    }
+}
+
 pub(crate) struct Tabs {
     history: Arc<Budget>,
     pub(super) fonts: std::collections::HashSet<String>,
@@ -186,6 +322,7 @@ impl Tabs {
             fallback,
             rename: None,
             command_title: None,
+            program: None,
             pty: None,
             delivered: false,
             failure: None,
@@ -802,11 +939,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let named = profile.map_or("", |p| p.program.as_str());
         let (label, program) = match &launch {
             Launch::DesktopShell => (
-                "Shell",
+                SHELL,
                 Some(Program::new(host.shell, HostKind::Local, options).named(named)),
             ),
-            Launch::Wsl => ("WSL", Some(Program::new(host.wsl, HostKind::Wsl, options))),
-            Launch::DesktopSsh { args } => ("SSH", Some(Program::ssh(host.ssh, options, args))),
+            Launch::Wsl => (WSL, Some(Program::new(host.wsl, HostKind::Wsl, options))),
+            Launch::DesktopSsh { args } => (SSH, Some(Program::ssh(host.ssh, options, args))),
             Launch::DesktopFile(_) => ("File", None),
             Launch::Viewer(_) => ("HTTPS", None),
         };

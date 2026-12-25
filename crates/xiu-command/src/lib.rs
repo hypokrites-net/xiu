@@ -173,6 +173,18 @@ pub trait Context {
     fn active_scheme(&self) -> Option<&str>;
     /// Select a scheme by name (case-insensitive) or disable it with `none`. Reject unknown names.
     fn set_scheme(&mut self, name: &str) -> bool;
+    /// The plug-ins at the right of the row of tabs, in their order.
+    fn row(&self) -> &[String];
+    /// Every plug-in there is for the row, by name.
+    fn row_plugins(&self) -> &[String];
+    /// Put these plug-ins at the right of the row, in this order; none is an empty right side. Reject the
+    /// whole list when it has a name that no plug-in has.
+    fn set_row(&mut self, plugins: &[String]) -> bool;
+    /// The row's set of colours, and every set there is.
+    fn row_colours(&self) -> &str;
+    fn row_colour_sets(&self) -> &[String];
+    /// Choose the row's set of colours by name. Reject unknown names.
+    fn set_row_colours(&mut self, name: &str) -> bool;
     fn mystify(&self) -> bool;
     fn set_mystify(&mut self, on: bool);
     fn overlay(&self) -> bool;

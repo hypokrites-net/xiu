@@ -1,7 +1,7 @@
 use super::*;
 use crate::tab::tests::{Harness, OnceStarter, stand_in};
 use crate::window::address::Bar;
-use crate::window::tests::{recv, stroke, ui};
+use crate::window::tests::{empty_ui, recv, stroke, ui};
 use winit::event::{ElementState::*, MouseButton};
 use xiu_command::TabRequest::*;
 use xiu_core::shell::Key;
@@ -1465,4 +1465,306 @@ fn a_saved_profile_name_wins_over_a_page_path() {
         assert_eq!(x.surfaces.widget().is_some(), !saved, "{typed}");
         assert_eq!(x.surfaces.tabs.order.len(), 1);
     }
+}
+
+fn found(x: &mut Xiu<()>, program: Option<&str>) -> (String, xiu_render::Place) {
+    let slot = x.surfaces.tabs.current_mut().unwrap();
+    slot.set_program(program);
+    let label = slot.label();
+    assert_eq!((label.title, label.place), (slot.name(), slot.place()));
+    (label.title.to_string(), label.place)
+}
+
+#[test]
+fn a_tab_is_named_by_the_program_in_it_and_a_given_name_wins() {
+    use xiu_render::Place::{Here, Remote, RemoteNamed};
+    let mut x = ui(Harness::new(Kind::Linux).tab);
+    // Before the first look, and whenever none can tell: the shell that the tab started.
+    assert_eq!(found(&mut x, None), ("shell".into(), Here));
+    assert_eq!(found(&mut x, Some("vim")), ("vim".into(), Here));
+    // A program that goes to another computer: the name says it, and the tab has the colour of such a tab.
+    for far in ["ssh", "mosh-client", "SSH.EXE"] {
+        assert_eq!(found(&mut x, Some(far)), (far.into(), Remote));
+    }
+    // It ends: the shell again, on this computer.
+    assert_eq!(found(&mut x, Some("bash")), ("bash".into(), Here));
+    assert_eq!(found(&mut x, None), ("shell".into(), Here));
+    // A title that the program sets is the window's and the document's, not the row's.
+    x.surfaces.tabs.as_mut().unwrap().title = "reader@example: ~/src".into();
+    assert_eq!(found(&mut x, Some("bash")), ("bash".into(), Here));
+    assert_eq!(
+        x.surfaces.tabs.current().unwrap().title(),
+        "reader@example: ~/src"
+    );
+    // What the look needs to find the program: the process that the tab started.
+    let slot = x.surfaces.tabs.current().unwrap();
+    let pid = slot.pty.as_ref().unwrap().session.pid();
+    let watch = slot.watch().unwrap();
+    assert_eq!((watch.id, watch.pid), (slot.id, pid));
+    assert!(watch.session.upgrade().is_some());
+    // A name from a command wins over the program, and a name that the person typed over both. The name does not
+    // say where the tab is, so the word does.
+    x.surfaces
+        .tabs
+        .current_mut()
+        .unwrap()
+        .set_title("demo".into());
+    assert_eq!(found(&mut x, Some("vim")), ("demo".into(), Here));
+    assert_eq!(found(&mut x, Some("ssh")), ("demo".into(), RemoteNamed));
+    x.surfaces.tabs.current_mut().unwrap().rename = Some("build".into());
+    assert_eq!(found(&mut x, Some("ssh")), ("build".into(), RemoteNamed));
+    assert_eq!(found(&mut x, Some("vim")), ("build".into(), Here));
+    x.surfaces.tabs.current_mut().unwrap().rename = None;
+    x.surfaces.tabs.current_mut().unwrap().command_title = None;
+    // The program of a tab that has ended is not in it any more.
+    let h = Harness::new(Kind::Linux);
+    let mut x = ui(h.tab);
+    assert_eq!(found(&mut x, Some("ssh")), ("ssh".into(), Remote));
+    h.output.send(Vec::new()).unwrap();
+    h.exit.send(xiu_pty::Ended::Exit(0)).unwrap();
+    while !x.surfaces.tabs.as_ref().unwrap().ended() {
+        recv(&h.wakes);
+        x.tab_wake(1);
+    }
+    assert_eq!(found(&mut x, Some("ssh")), ("shell".into(), Here));
+    assert!(x.surfaces.tabs.current().unwrap().watch().is_none());
+}
+
+#[test]
+fn an_ssh_tab_is_on_another_computer_and_wsl_is_this_one() {
+    use xiu_render::Place::{Here, Remote, RemoteNamed};
+    let block = |x: &Xiu<()>| {
+        let blocks = x.surfaces.row_blocks();
+        let row::Show::Text(name) = &blocks[0].items[0].show else {
+            panic!("the host is a text");
+        };
+        (name.clone(), blocks[0].ground)
+    };
+    let here = row::Item {
+        show: row::Show::Text("here".into()),
+        ink: xiu_render::Ink::Bright,
+        bold: true,
+        rank: 5,
+    };
+    let host = row::Facts {
+        blocks: vec![row::Block {
+            plugin: "host",
+            ground: xiu_render::Ground::Tag,
+            items: vec![here],
+        }],
+        programs: Vec::new(),
+    };
+    // An SSH tab is named by its address, whatever a look says, and Xiu does not look into it.
+    let mut x = empty_ui(WakeSender::new((), |_, _| true));
+    x.surfaces.front = Front::Tab;
+    let id = x
+        .surfaces
+        .tabs
+        .push("ssh://reader@build.example.test:2222", "SSH");
+    x.surfaces.attach(Harness::ssh(Kind::Linux).tab);
+    assert_eq!(id, 1);
+    assert_eq!(
+        found(&mut x, None),
+        ("reader@build.example.test".into(), Remote)
+    );
+    assert_eq!(
+        found(&mut x, Some("vim")),
+        ("reader@build.example.test".into(), Remote)
+    );
+    let slot = x.surfaces.tabs.current().unwrap();
+    assert_eq!(slot.remote_host(), Some("build.example.test"));
+    assert!(slot.watch().is_none());
+    // While it is selected, the host's block names the other computer, on the ground of such a tab.
+    x.surfaces.row.give(host.clone());
+    assert_eq!(block(&x), ("build".into(), xiu_render::Ground::Remote));
+    // The looks are told the same, so that they know what the row shows.
+    let hits = xiu_render::TabHits::default();
+    x.surfaces.sync_row(&hits, true);
+    let told = x.surfaces.row.told().remote;
+    assert_eq!(told.as_deref(), Some("build.example.test"));
+    x.surfaces.front = Front::Root;
+    assert_eq!(block(&x), ("here".into(), xiu_render::Ground::Tag));
+    x.surfaces.sync_row(&hits, true);
+    assert_eq!(x.surfaces.row.told().remote, None);
+    x.surfaces.front = Front::Tab;
+    x.surfaces.tabs.current_mut().unwrap().rename = Some("build box".into());
+    assert_eq!(found(&mut x, None), ("build box".into(), RemoteNamed));
+    assert_eq!(block(&x).0, "build");
+
+    // An ordinary tab in which ssh runs is coloured, but where it goes is not known: the host's block stays.
+    let mut x = ui(Harness::new(Kind::Linux).tab);
+    x.surfaces.row.give(host.clone());
+    assert_eq!(found(&mut x, Some("ssh")), ("ssh".into(), Remote));
+    assert_eq!(x.surfaces.tabs.current().unwrap().remote_host(), None);
+    assert_eq!(block(&x).0, "here");
+
+    // WSL is this computer: named by its profile, never coloured, and not looked into.
+    let mut x = empty_ui(WakeSender::new((), |_, _| true));
+    x.surfaces.front = Front::Tab;
+    x.surfaces.tabs.push("wsl://", "WSL");
+    x.surfaces.attach(Harness::new(Kind::Conpty).tab);
+    x.surfaces.row.give(host);
+    assert_eq!(found(&mut x, None), ("wsl".into(), Here));
+    assert_eq!(found(&mut x, Some("ssh")), ("wsl".into(), Here));
+    assert!(x.surfaces.tabs.current().unwrap().watch().is_none());
+    assert_eq!(block(&x).0, "here");
+    x.surfaces.tabs.current_mut().unwrap().profile = Some(Profile {
+        name: "Ubuntu".into(),
+        ..Profile::default()
+    });
+    assert_eq!(found(&mut x, None), ("Ubuntu".into(), Here));
+}
+
+#[test]
+fn the_looks_are_told_the_tabs_of_the_row_and_their_programs_are_taken() {
+    let h = [1, 2].map(|id| Harness::numbered(id, Kind::Linux));
+    let [a, b] = h.map(|h| h.tab);
+    let mut x = ui(a);
+    assert_eq!(x.surfaces.tabs.push("shell://", "Shell"), 2);
+    x.surfaces.attach(b);
+    let cell = xiu_core::grid::CellSize {
+        width: 10,
+        height: 21,
+    };
+    let programs = |list: &[(u64, Option<&str>)]| row::Facts {
+        blocks: Vec::new(),
+        programs: list
+            .iter()
+            .map(|(id, name)| (*id, name.map(String::from)))
+            .collect(),
+    };
+    let names = |x: &Xiu<()>| -> Vec<String> {
+        let slots = x.surfaces.tabs.order.iter();
+        slots.map(|slot| slot.name().to_string()).collect()
+    };
+    let hits = |x: &Xiu<()>, width: u32| {
+        let labels: Vec<_> = x.surfaces.tabs.order.iter().map(|s| s.label()).collect();
+        let bars = xiu_render::TabBars {
+            tabs: &labels,
+            active: 2,
+            message: None,
+            focus: None,
+            right: &[],
+        };
+        xiu_render::TabHits::new((width, 100), cell, 1., bars)
+    };
+    // Both tabs stand in the row: both are looked at, and what was found is their name.
+    let both = programs(&[(1, Some("vim")), (2, Some("htop"))]);
+    x.surfaces.row.give(both);
+    let wide = hits(&x, 1200);
+    x.surfaces.sync_row(&wide, true);
+    assert_eq!(names(&x), ["vim", "htop"]);
+    let told = x.surfaces.row.told();
+    assert_eq!(told.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2]);
+    assert!(told.seen);
+    // The looks are told the cells that the tabs leave: 120, less the four of λ and thirteen for each tab.
+    assert_eq!((wide.spare(), told.room), (Some(90), Some(90)));
+    assert_eq!(told.remote, None);
+    // A row with room for the selected tab alone: only that one is looked at. The other keeps what was found,
+    // and the right side has no room.
+    let narrow = hits(&x, 90);
+    assert!(narrow.button(1).is_none() && narrow.button(2).is_some());
+    x.surfaces.row.give(programs(&[(2, Some("bash"))]));
+    x.surfaces.sync_row(&narrow, true);
+    assert_eq!(names(&x), ["vim", "bash"]);
+    let told = x.surfaces.row.told();
+    assert_eq!((told.tabs.len(), told.room), (1, None));
+    // The other tab is back in the row before a look at it: it still has its name, and so has one that the last
+    // look did not reach.
+    x.surfaces.sync_row(&wide, true);
+    assert_eq!(names(&x), ["vim", "bash"]);
+    x.surfaces.row.give(programs(&[(1, Some("less"))]));
+    x.surfaces.sync_row(&wide, true);
+    assert_eq!(names(&x), ["less", "bash"]);
+    // A tab that was looked at, and of which nothing could be told, is its shell again.
+    x.surfaces
+        .row
+        .give(programs(&[(1, Some("vim")), (2, None)]));
+    x.surfaces.sync_row(&wide, true);
+    assert_eq!(names(&x), ["vim", "shell"]);
+    // Without the row on the screen nothing is looked at.
+    x.surfaces.sync_row(&xiu_render::TabHits::default(), false);
+    let told = x.surfaces.row.told();
+    assert!(told.tabs.is_empty() && !told.seen);
+    assert_eq!(names(&x), ["vim", "shell"]);
+}
+
+#[test]
+fn the_rows_setting_is_changed_by_a_command_and_kept_with_the_windows_settings() {
+    let mut x = ui(Harness::new(Kind::Linux).tab);
+    let enter = |x: &mut Xiu<()>, line: &str| {
+        let shell = x.shell.as_mut().unwrap();
+        commands::key(&mut x.keyboard, shell, Key::Text(line.into()), 0);
+        commands::key(&mut x.keyboard, shell, Key::Enter, 1);
+        x.sync_console();
+    };
+    let said = |x: &Xiu<()>| {
+        x.shell
+            .as_ref()
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .text
+            .clone()
+    };
+    let start = |x: &mut Xiu<()>| {
+        let kept = x.store.load_row().unwrap();
+        let shell = x.shell.as_mut().unwrap();
+        shell.set_row(&row::names(), &row::COLOURS.map(|c| c.0), kept.as_deref());
+        x.sync_console();
+    };
+    let is = |x: &Xiu<()>| (x.surfaces.row.plugins().join(" "), x.surfaces.row.look());
+    use xiu_render::RowLook::{Classic, Vivid};
+    // As Xiu comes: all four in their order, in the first set of colours, and nothing is written for that.
+    start(&mut x);
+    assert_eq!(is(&x), ("load date time host".into(), Classic));
+    assert_eq!(x.store.load_row().unwrap(), None);
+    enter(&mut x, "row");
+    assert_eq!(said(&x), "row: load date time host (colours: classic)");
+    assert_eq!(x.store.load_row().unwrap(), None);
+    enter(&mut x, "row set time host");
+    assert_eq!(is(&x), ("time host".into(), Classic));
+    assert_eq!(
+        x.store.load_row().unwrap().as_deref(),
+        Some("classic time host")
+    );
+    enter(&mut x, "row colours vivid");
+    assert_eq!(is(&x), ("time host".into(), Vivid));
+    assert_eq!(
+        x.store.load_row().unwrap().as_deref(),
+        Some("vivid time host")
+    );
+    // A name that no plug-in has is refused with the names there are, and nothing changes.
+    enter(&mut x, "row set time weather");
+    assert_eq!(
+        said(&x),
+        "row: no plug-in called weather (there are: load, date, time, host)"
+    );
+    enter(&mut x, "row colours neon");
+    assert_eq!(
+        said(&x),
+        "row: no colours called neon (there are: classic, vivid)"
+    );
+    assert_eq!(is(&x), ("time host".into(), Vivid));
+    assert_eq!(
+        x.store.load_row().unwrap().as_deref(),
+        Some("vivid time host")
+    );
+    // The next window starts with what was kept.
+    x.surfaces.row = row::Row::default();
+    start(&mut x);
+    assert_eq!(is(&x), ("time host".into(), Vivid));
+    // Nothing at the right is a setting too.
+    enter(&mut x, "row set none");
+    assert_eq!(said(&x), "row: none (colours: vivid)");
+    assert_eq!(is(&x), (String::new(), Vivid));
+    assert_eq!(x.store.load_row().unwrap().as_deref(), Some("vivid"));
+    x.surfaces.row = row::Row::default();
+    start(&mut x);
+    assert_eq!(is(&x), (String::new(), Vivid));
+    // What was kept by a Xiu with other plug-ins is not taken in part.
+    x.store.save_row("vivid time weather").unwrap();
+    start(&mut x);
+    assert_eq!(is(&x), ("load date time host".into(), Classic));
 }

@@ -44,11 +44,13 @@ pub mod page;
 pub mod paint;
 pub use paint::Prepared;
 pub use paint::chrome::{
-    Caret, TabBars, TabHits, TabLabel, Widgets, find_band, menu_layout, status_band,
+    Caret, Ground, Ink, Place, RowBlock, RowItem, RowLook, Shown, TabBars, TabHits, TabLabel,
+    Widgets, find_band, menu_layout, right_floor, status_band,
 };
 pub mod scene;
 pub mod snapshot;
 pub mod toggle;
+pub mod tube;
 mod view_term;
 
 use paint::Painter;
@@ -171,6 +173,10 @@ impl Renderer {
     /// Use the high contrast palette for window widgets.
     pub fn set_high_contrast(&mut self, enabled: bool) {
         self.painter.high_contrast = enabled;
+    }
+    /// Which set of colours the row of tabs has.
+    pub fn set_row_look(&mut self, look: RowLook) {
+        self.painter.row_look = look;
     }
     /// Tries each backend in `order` on the window `target` until one gives a surface, an
     /// adapter that can present to it, and a device; the shell is drawn with `glyphs` at `scale`.
@@ -341,6 +347,12 @@ impl Renderer {
 
     pub fn set_post_pass(&mut self, post: Option<Box<dyn scene::PostPass>>) {
         self.painter.set_post_pass(post);
+    }
+
+    /// The tab's text as an old tube television shows it while it is switched on or off, at
+    /// `level` (0 dark, 1 the clear picture: [`tube`]); none at rest, then nothing of it is drawn.
+    pub fn set_tube(&mut self, level: Option<f64>) {
+        self.painter.set_tube(level);
     }
 
     /// Whether the device is gone (the driver reset, was updated, or ran out of memory). Every
@@ -514,6 +526,7 @@ impl Renderer {
         #[cfg(feature = "page")]
         {
             self.painter.defer_symbols = self.page.is_some();
+            self.painter.tube_over_page = self.page.is_some();
         }
         match input {
             SurfaceInput::View(view) => {
@@ -553,11 +566,14 @@ impl Renderer {
                 // Pages replace the overlay, including both session bars.
                 xiu_core::grid::margins(self.painter.scale()).top,
                 self.painter.scale() as f32,
-                chrome.overlay,
+                // While the terminal is switched on or off the page is still there behind it.
+                chrome.overlay && !self.painter.switching(),
             );
             if page.failed() {
                 self.page = None;
             }
+            self.painter
+                .tube_after_page(&self.device, &self.queue, &target);
             self.painter
                 .symbols_after_page(&self.device, &self.queue, &target);
         }

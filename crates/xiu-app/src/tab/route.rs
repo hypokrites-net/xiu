@@ -4,6 +4,7 @@
 use crate::keyboard::Stroke;
 use crate::tab::scroll::Motion;
 use winit::keyboard::ModifiersState;
+use xiu_core::controls::Symbol;
 use xiu_core::grid::FontKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,8 @@ pub enum TabKey {
     Menu,
     Find,
     Close,
+    /// A symbol at the top left, pressed by the key of its own.
+    Control(Symbol),
     Widget,
     InterruptPaste,
     Scroll(Motion),
@@ -64,6 +67,9 @@ enum Position {
     Letter(&'static str, &'static str),
     Logical(&'static str),
     Physical(&'static str),
+    /// A key by the name that the layout gives it, held with nothing else. Where the layout has
+    /// no name for a key, the key at that place is it.
+    Alone(&'static str),
 }
 
 impl Position {
@@ -76,6 +82,11 @@ impl Position {
             ),
             Self::Logical(logical) => key.logical == *logical,
             Self::Physical(code) => key.code == *code,
+            // AltGr is no modifier of winit's on Linux.
+            Self::Alone(name) => {
+                !key.altgr
+                    && (key.logical == *name || (key.logical.is_empty() && key.code == *name))
+            }
         }
     }
 }
@@ -84,6 +95,18 @@ impl Stroke {
     /// Use the same Latin-layout and physical-key fallback inside the find bar.
     pub(crate) fn shortcut_letter(&self, letter: &'static str, code: &'static str) -> bool {
         Position::Letter(letter, code).matches(self)
+    }
+
+    /// The symbol at the top left that this key presses, whoever has the keys.
+    pub(crate) fn symbol(&self) -> Option<Symbol> {
+        OWN_KEYS
+            .iter()
+            .find_map(|(mods, position, action, _)| match action {
+                TabKey::Control(symbol) if self.mods == *mods && position.matches(self) => {
+                    Some(*symbol)
+                }
+                _ => None,
+            })
     }
 }
 
@@ -94,13 +117,14 @@ enum Scope {
     PrimaryScreen,
 }
 
-use Position::{Letter, Logical, Physical};
+use Position::{Alone, Letter, Logical, Physical};
 use Scope::{Always, OnWindows, PrimaryScreen, SelectionOnWindows};
 use TabKey::{Close, Consumed, Copy as CopySelection, Paste, Switch, Toggle};
 
 const CTRL: ModifiersState = ModifiersState::CONTROL;
 const SHIFT: ModifiersState = ModifiersState::SHIFT;
 const BOTH: ModifiersState = CTRL.union(SHIFT);
+const NONE: ModifiersState = ModifiersState::empty();
 
 const OWN_KEYS: &[(ModifiersState, Position, TabKey, Scope)] = &[
     (
@@ -178,6 +202,16 @@ const OWN_KEYS: &[(ModifiersState, Position, TabKey, Scope)] = &[
     (CTRL, Logical("="), TabKey::Font(FontKey::Larger), Always),
     (CTRL, Logical("-"), TabKey::Font(FontKey::Smaller), Always),
     (CTRL, Logical("0"), TabKey::Font(FontKey::Reset), Always),
+    // The four symbols at the top left, from left to right.
+    (NONE, Alone("F13"), TabKey::Control(Symbol::Circle), Always),
+    (
+        NONE,
+        Alone("F14"),
+        TabKey::Control(Symbol::Triangle),
+        Always,
+    ),
+    (NONE, Alone("F15"), TabKey::Control(Symbol::Square), Always),
+    (NONE, Alone("F16"), TabKey::Control(Symbol::Cross), Always),
 ];
 
 /// Only Windows Ctrl+C needs to query the live selection. Other shortcuts
@@ -210,6 +244,12 @@ pub fn route_tab_key(key: &Stroke, ctx: KeyContext, has_selection: impl Fn() -> 
     };
     if own == Some(Toggle) && (!ctx.shown || ctx.tab_exists || !ctx.exclusive) {
         return once(Toggle);
+    }
+    // A symbol can be clicked over hidden text too. A scan of the keys in Root reads its key.
+    if let Some(control @ TabKey::Control(_)) = own
+        && (!ctx.shown || !ctx.exclusive)
+    {
+        return once(control);
     }
     if !ctx.shown {
         return Consumed;
@@ -277,7 +317,9 @@ mod tests {
             let name = match key {
                 TabKey::ResetScene => "scene",
                 TabKey::Font(_) => "zoom",
-                Toggle => "overlay",
+                Toggle | TabKey::Control(Symbol::Circle) => "overlay",
+                // The other three are the buttons of a window, as a frame of the system has them.
+                TabKey::Control(_) => continue,
                 Switch | TabKey::Select(_) | Close => "tab",
                 TabKey::NewTab => "new-tab",
                 Paste => "paste",
@@ -294,6 +336,119 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "missing shortcut commands: {missing:?}");
+    }
+
+    const SYMBOL_KEYS: [(&str, Symbol); 4] = [
+        ("F13", Symbol::Circle),
+        ("F14", Symbol::Triangle),
+        ("F15", Symbol::Square),
+        ("F16", Symbol::Cross),
+    ];
+
+    #[test]
+    fn f13_to_f16_alone_press_the_four_symbols_once_where_a_click_reaches_them() {
+        let tab = tab(Platform::native());
+        let root = KeyContext {
+            tab_front: false,
+            ..tab
+        };
+        let hidden = KeyContext {
+            shown: false,
+            ..tab
+        };
+        let route = |k: &Stroke, ctx| route_tab_key(k, ctx, || false);
+        // From left to right, as they stand in the window.
+        assert_eq!(SYMBOL_KEYS.map(|(_, symbol)| symbol), Symbol::ALL);
+        for (name, symbol) in SYMBOL_KEYS {
+            let control = TabKey::Control(symbol);
+            let plain = key(name, name, NONE);
+            assert_eq!(plain.symbol(), Some(symbol));
+            // A tab, a program that fills the screen, Root with and without tabs, hidden text
+            // (a page is seen then), and hidden text while Root reads the keys.
+            for ctx in [
+                tab,
+                KeyContext {
+                    alternate: true,
+                    ..tab
+                },
+                root,
+                KeyContext {
+                    tab_exists: false,
+                    ..root
+                },
+                hidden,
+                KeyContext {
+                    exclusive: true,
+                    ..hidden
+                },
+            ] {
+                assert_eq!(route(&plain, ctx), control, "{name}");
+                // A held key acts once, and its end is nobody's.
+                let mut again = key(name, name, NONE);
+                again.repeat = true;
+                assert_eq!(route(&again, ctx), Consumed, "{name} held");
+                again.repeat = false;
+                again.pressed = false;
+                assert_eq!(route(&again, ctx), Consumed, "{name} let go");
+            }
+            // With anything else held it is the key that it was before.
+            let alt = ModifiersState::ALT;
+            for mods in [SHIFT, CTRL, BOTH, alt, ModifiersState::SUPER, CTRL | alt] {
+                let held = key(name, name, mods);
+                assert_eq!(held.symbol(), None, "{name} {mods:?}");
+                assert_eq!(route(&held, tab), TabKey::Program, "{name} {mods:?}");
+                assert_eq!(route(&held, root), TabKey::Root, "{name} {mods:?}");
+                assert_eq!(route(&held, hidden), Consumed, "{name} {mods:?}");
+            }
+            let mut altgr = key(name, name, NONE);
+            altgr.altgr = true;
+            assert_eq!(
+                (altgr.symbol(), route(&altgr, tab)),
+                (None, TabKey::Program)
+            );
+            // The program that has the whole keyboard gets it, a scan of the keys in Root reads
+            // it, and so do the settings.
+            for (ctx, theirs) in [
+                (tab, TabKey::Program),
+                (root, TabKey::Root),
+                (KeyContext { page: true, ..tab }, TabKey::Page),
+            ] {
+                let ctx = KeyContext {
+                    exclusive: true,
+                    ..ctx
+                };
+                assert_eq!(route(&plain, ctx), theirs, "{name}");
+            }
+            assert_eq!(
+                route(&plain, KeyContext { page: true, ..tab }),
+                TabKey::Page
+            );
+        }
+    }
+
+    #[test]
+    fn a_symbol_s_key_goes_by_its_name_and_by_its_place_where_the_layout_names_none() {
+        let ctx = tab(Platform::Unix);
+        let route = |code, logical| route_tab_key(&key(code, logical, NONE), ctx, || false);
+        let circle = TabKey::Control(Symbol::Circle);
+        // Windows, and a Linux layout that calls the key F13.
+        assert_eq!(route("F13", "F13"), circle);
+        // The name wins over the place: a layout that makes another key F13.
+        assert_eq!(route("CapsLock", "F13"), circle);
+        assert_eq!(route("F14", "F13"), circle);
+        // The usual layouts of Linux call the key XF86Tools, and F14 to F16 XF86Launch5 to 7.
+        // winit has no names for those, so the place counts.
+        for (name, symbol) in SYMBOL_KEYS {
+            assert_eq!(route(name, ""), TabKey::Control(symbol), "{name}");
+        }
+        // A key that the layout names otherwise is that key (XF86Reload on some keyboards' F16).
+        assert_eq!(route("F16", "BrowserRefresh"), TabKey::Program);
+        // No name at another place is no key of a symbol.
+        for code in ["F12", "F17", "Unidentified"] {
+            assert_eq!(route(code, ""), TabKey::Program, "{code}");
+        }
+        assert_eq!(route("F12", "F12"), TabKey::Program);
+        assert_eq!(route("F17", "F17"), TabKey::Program);
     }
 
     #[test]

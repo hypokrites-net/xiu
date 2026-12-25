@@ -175,6 +175,7 @@ pub fn complete(
             ["overlay"] => choices.extend(["on", "off", "toggle"]),
             ["mystify" | "times"] => choices.extend(["on", "off"]),
             ["scene"] => choices.push("reset"),
+            ["row"] => choices.extend(crate::builtin::ROW_VERBS),
             ["scheme", "set"] => {
                 choices.push("none");
                 choices.extend(values.schemes.iter().map(|(name, _)| name.as_str()));

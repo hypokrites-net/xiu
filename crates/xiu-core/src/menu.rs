@@ -159,6 +159,67 @@ impl Menu {
         std::iter::successors(self.parent.as_deref(), |m| m.parent.as_deref()).count()
     }
 
+    /// The pop-up this one was opened from. Its focus is the row that leads here.
+    pub fn parent(&self) -> Option<&Menu> {
+        self.parent.as_deref()
+    }
+
+    /// The first pop-up of the chain, which says where the chain is anchored.
+    pub fn root(&self) -> &Menu {
+        std::iter::successors(Some(self), |m| m.parent.as_deref())
+            .last()
+            .unwrap()
+    }
+
+    /// Goes `steps` pop-ups back, as far as there are any, each with its focus as it was left.
+    pub fn back(&mut self, steps: usize) {
+        for _ in 0..steps {
+            let Some(parent) = self.parent.take() else {
+                return;
+            };
+            *self = *parent;
+        }
+        self.prefix.clear();
+    }
+
+    /// A panel of settings or of lines to read, which has a cross. A question has its answers,
+    /// and a list of commands closes with a press beside it.
+    pub fn has_cross(&self) -> bool {
+        self.scrolls() || self.identity == Identity::Reserved(Reserved::Root)
+    }
+
+    /// The wheel over this pop-up: `rows` down, or up when negative. Lines to read move, and
+    /// else the focus, which never wraps here.
+    pub fn scroll(&mut self, rows: isize) {
+        self.prefix.clear();
+        if let Some(line) = &mut self.help_line {
+            let last = self.title_lines.len().saturating_sub(1).max(1);
+            *line = line.saturating_add_signed(rows).clamp(1, last);
+            return;
+        }
+        let Some(last) = self.items.len().checked_sub(1) else {
+            return;
+        };
+        let enabled = |i: &usize| self.items[*i].enabled.is_ok();
+        let from = self.focus.min(last);
+        let target = from.saturating_add_signed(rows).min(last);
+        // The row that far, or the next one beyond it that can be chosen, or else the last
+        // one before it: a row that is off does not stop the wheel.
+        let found = match rows {
+            0 => None,
+            1.. => (target..=last)
+                .find(enabled)
+                .or_else(|| (from + 1..target).rev().find(enabled)),
+            _ => (0..=target)
+                .rev()
+                .find(enabled)
+                .or_else(|| (target + 1..from).find(enabled)),
+        };
+        if let Some(i) = found {
+            self.focus = i;
+        }
+    }
+
     /// Whether Up, Down and the page keys move the lines above the rows (Help).
     pub fn scrolls(&self) -> bool {
         self.help_line.is_some()
@@ -238,6 +299,21 @@ pub fn help(commands: impl IntoIterator<Item = (&'static str, &'static str)>) ->
             .map(|(name, description)| format!("{name}  {description}")),
     );
     menu.help_line = Some(1);
+    menu
+}
+
+/// A panel of lines to read under a heading, without rows to choose: the lines from `first` on
+/// are shown, as many as fit, and it has a cross. What is in the lines is the caller's.
+pub fn sheet(heading: &str, lines: impl IntoIterator<Item = String>, first: usize) -> Menu {
+    let mut menu = Menu::new(
+        Identity::Reserved(Reserved::Notice),
+        vec![heading.into()],
+        Vec::new(),
+        0,
+    );
+    menu.title_lines.extend(lines);
+    let last = menu.title_lines.len().saturating_sub(1).max(1);
+    menu.help_line = Some((1 + first).min(last));
     menu
 }
 
@@ -497,7 +573,15 @@ impl Rect {
 #[derive(Clone, Copy)]
 pub enum Anchor {
     Center,
-    Below { x: u32, y: u32 },
+    Below {
+        x: u32,
+        y: u32,
+    },
+    /// Beside `row` of the pop-up `panel`, which opened this one.
+    Beside {
+        panel: Rect,
+        row: Rect,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -511,6 +595,45 @@ pub struct Layout {
     pub page_rows: usize,
     pub first_item: usize,
     pub focus: Rect,
+    /// The cross of a panel that has one, in the line of its title.
+    pub close: Option<Rect>,
+    /// The pop-up this one lies on, whose `focus` is the row that leads here.
+    pub parent: Option<Box<Layout>>,
+}
+
+impl Layout {
+    /// This pop-up and those below it, the topmost first.
+    pub fn chain(&self) -> impl Iterator<Item = &Layout> {
+        std::iter::successors(Some(self), |l| l.parent.as_deref())
+    }
+
+    /// The row at `index` of the menu, while it is among the drawn ones.
+    pub fn row(&self, index: usize) -> Option<Rect> {
+        self.rows.get(index.checked_sub(self.first_item)?).copied()
+    }
+}
+
+/// What of a chain of pop-ups lies under a point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spot {
+    /// A row of the pop-up that many steps back (0 is the topmost).
+    Row(usize, usize),
+    /// The cross of the topmost pop-up.
+    Cross,
+    /// A pop-up that many steps back, beside its rows.
+    Panel(usize),
+}
+
+/// The topmost pop-up under `point` hides those below it there.
+pub fn spot(layout: &Layout, point: (f64, f64)) -> Option<Spot> {
+    let (back, top) = layout
+        .chain()
+        .enumerate()
+        .find(|(_, l)| l.panel.contains(point))?;
+    if back == 0 && top.close.is_some_and(|r| r.contains(point)) {
+        return Some(Spot::Cross);
+    }
+    Some(hit(top, point).map_or(Spot::Panel(back), |row| Spot::Row(back, row)))
 }
 
 fn ellipsis(mut line: String, columns: usize, width: &impl Fn(char) -> usize) -> String {
@@ -620,6 +743,9 @@ fn title_lines(
 
 /// `width` is the terminal renderer’s per-scalar column measure. Passing it in
 /// keeps xiu-core independent of the emulator and its platform width policies.
+///
+/// `anchor` places the first pop-up of the chain. A submenu lies beside the row that opened it,
+/// and a panel that was opened from a row in the middle, both on top of what opened them.
 pub fn layout(
     menu: &Menu,
     viewport: (u32, u32),
@@ -627,6 +753,45 @@ pub fn layout(
     scale: f64,
     anchor: Anchor,
     width: impl Fn(char) -> usize,
+) -> Layout {
+    chain(menu, viewport, cell, scale, anchor, &width)
+}
+
+fn chain(
+    menu: &Menu,
+    viewport: (u32, u32),
+    cell: CellSize,
+    scale: f64,
+    anchor: Anchor,
+    width: &dyn Fn(char) -> usize,
+) -> Layout {
+    let below = menu
+        .parent
+        .as_deref()
+        .map(|parent| chain(parent, viewport, cell, scale, anchor, width));
+    let anchor = match (&below, menu.identity) {
+        (None, _) => anchor,
+        (Some(_), Identity::Reserved(_)) => Anchor::Center,
+        (Some(parent), Identity::Menu) => Anchor::Beside {
+            panel: parent.panel,
+            row: parent.focus,
+        },
+    };
+    let mut own = place(menu, viewport, cell, scale, anchor, width);
+    own.parent = below.map(Box::new);
+    own
+}
+
+/// The columns of the small arrow of a row that opens a submenu, with the gap before it.
+pub const ARROW_COLUMNS: usize = 2;
+
+fn place(
+    menu: &Menu,
+    viewport: (u32, u32),
+    cell: CellSize,
+    scale: f64,
+    anchor: Anchor,
+    width: &dyn Fn(char) -> usize,
 ) -> Layout {
     let (vw, vh) = viewport;
     let cw = cell.width.max(1);
@@ -640,35 +805,59 @@ pub fn layout(
     };
     let text_cap = (vw.saturating_sub(2 * pad + mark) / cw).min(72) as usize;
     let row_labels: Vec<_> = menu.items.iter().map(MenuItem::row_label).collect();
+    let measure = |s: &str| {
+        s.chars()
+            .scan(0, |cols, c| {
+                if *cols >= text_cap {
+                    return None;
+                }
+                *cols += width(c);
+                Some(*cols)
+            })
+            .last()
+            .unwrap_or(0)
+    };
+    let arrow = |item: &MenuItem| {
+        if item.children.is_empty() {
+            0
+        } else {
+            ARROW_COLUMNS
+        }
+    };
     let content_cols = menu
         .title_lines
         .iter()
-        .chain(&row_labels)
-        .map(|s| {
-            s.chars()
-                .scan(0, |cols, c| {
-                    if *cols >= text_cap {
-                        return None;
-                    }
-                    *cols += width(c);
-                    Some(*cols)
-                })
-                .last()
-                .unwrap_or(0)
-        })
+        .map(|line| measure(line))
+        .chain(
+            menu.items
+                .iter()
+                .zip(&row_labels)
+                .map(|(item, label)| measure(label) + arrow(item)),
+        )
         .max()
         .unwrap_or(0)
         .max(12)
         .min(text_cap);
-    let panel_w = (content_cols as u32 * cw + 2 * pad + mark).min(vw);
+    let wanted = content_cols as u32 * cw + 2 * pad + mark;
+    // The cross has two columns of its own beside the title, where the window has them.
+    let cross = if menu.has_cross() && wanted + 2 * cw <= vw {
+        2 * cw
+    } else {
+        0
+    };
+    let panel_w = (wanted + cross).min(vw);
     let columns = (panel_w.saturating_sub(2 * pad) / cw) as usize;
     let all_text: Vec<_> = menu
         .items
         .iter()
         .zip(row_labels)
         .map(|(item, label)| {
+            let columns = columns.saturating_sub(arrow(item));
             if item.enabled.is_err() {
                 wrap_row(&label, columns, &width)
+            } else if label.chars().map(width).sum::<usize>() > columns {
+                // A row is one line. What does not fit ends in the mark that says so.
+                vec![ellipsis(label, columns, &width)]
             } else {
                 vec![label]
             }
@@ -686,7 +875,9 @@ pub fn layout(
     let vpad = (ch / 2).min(vh.saturating_sub(minimum) / 2);
     let room = vh.saturating_sub(2 * vpad);
     let title_limit = if menu.help_line.is_some() {
-        (room.saturating_sub(row_h) / ch) as usize
+        // All the room is the lines' where there is no row under them.
+        let rows = if menu.items.is_empty() { 0 } else { row_h };
+        (room.saturating_sub(rows) / ch) as usize
     } else if room >= row_h + ch && (tallest == row_h || room >= minimum + ch) {
         // The whole command, as far as the window has room for it.
         let most = if menu.identity == Identity::Reserved(Reserved::Program) {
@@ -719,6 +910,20 @@ pub fn layout(
     let (x, y) = match anchor {
         Anchor::Center => ((vw - panel_w) / 2, (vh - panel_h) / 2),
         Anchor::Below { x, y } => (x.min(vw - panel_w), y.min(vh - panel_h)),
+        Anchor::Beside { panel, row } => {
+            // About one column lies on the parent's edge, so that the chain reads as one.
+            let lap = cw.min(panel.width / 2);
+            let right = panel.x + panel.width - lap;
+            let (x, y) = if right + panel_w <= vw {
+                (right, row.y)
+            } else if panel.x + lap >= panel_w {
+                (panel.x + lap - panel_w, row.y)
+            } else {
+                // No room on either side: over the parent, below the row that leads here.
+                (panel.x.min(vw - panel_w), row.y + row.height)
+            };
+            (x, y.min(vh - panel_h))
+        }
     };
     let panel = Rect {
         x,
@@ -726,14 +931,21 @@ pub fn layout(
         width: panel_w,
         height: panel_h,
     };
-    let title = (0..title_text.len())
+    let title: Vec<_> = (0..title_text.len())
         .map(|i| Rect {
             x: (x + pad + mark).min(x + panel_w),
             y: y + vpad + i as u32 * ch,
-            width: panel_w.saturating_sub(2 * pad + mark),
+            width: panel_w.saturating_sub(2 * pad + mark + cross),
             height: ch,
         })
         .collect();
+    // As high as a row from the panel's upper edge, so that a finger finds it.
+    let close = title.first().filter(|_| cross > 0).map(|line| Rect {
+        x: x + panel_w - (cross + pad).min(panel_w),
+        y,
+        width: (cross + pad).min(panel_w),
+        height: (line.y + line.height - y).max(row_h.min(panel_h)),
+    });
     let rows: Vec<_> = heights[first_item..past]
         .iter()
         .scan(y + vpad + title_h, |y, h| {
@@ -760,14 +972,27 @@ pub fn layout(
         } else {
             rows.len()
         },
-        rows,
         row_text: all_text
             .into_iter()
             .skip(first_item)
             .take(past - first_item)
+            .zip(&rows)
+            .map(|(mut lines, row)| {
+                // A wrapped reason in a row that is cut says so as well.
+                let fit = (row.height / ch).max(1) as usize;
+                if lines.len() > fit {
+                    lines.truncate(fit);
+                    let last = lines.pop().unwrap_or_default();
+                    lines.push(ellipsis(last, columns, &width));
+                }
+                lines
+            })
             .collect(),
+        rows,
         first_item,
         focus,
+        close,
+        parent: None,
     }
 }
 
@@ -1124,6 +1349,250 @@ mod tests {
                 }
             }
         }
+    }
+
+    const CELL: CellSize = CellSize {
+        width: 10,
+        height: 20,
+    };
+
+    fn row(id: &'static str) -> MenuItem {
+        MenuItem::new(id, id, Scope::Window, Action::Help)
+    }
+
+    #[test]
+    fn a_submenu_lies_beside_its_row_then_left_of_it_then_on_its_parent() {
+        let mut m = window_menu();
+        assert_eq!(activate(&mut m, 1), MenuOutcome::Stay);
+        let at = |x, viewport| layout(&m, viewport, CELL, 1., Anchor::Below { x, y: 30 }, |_| 1);
+        // Room on the right: at the row's height, one column on the parent's edge.
+        let g = at(40, (900, 600));
+        let p = g.parent.as_deref().unwrap();
+        assert!(p.parent.is_none());
+        assert_eq!(p.focus, p.rows[1]);
+        assert_eq!(g.panel.x, p.panel.x + p.panel.width - CELL.width);
+        assert_eq!(g.panel.y, p.focus.y);
+        // None on the right: the same on the left.
+        let g = at(600, (900, 600));
+        let p = g.parent.as_deref().unwrap();
+        assert!(p.panel.x + p.panel.width - CELL.width + g.panel.width > 900);
+        assert_eq!(g.panel.x + g.panel.width, p.panel.x + CELL.width);
+        assert_eq!(g.panel.y, p.focus.y);
+        // On neither side: on the parent, one row lower, so that its row stays to be seen.
+        let g = at(40, (300, 600));
+        let p = g.parent.as_deref().unwrap();
+        assert_eq!(g.panel.x, p.panel.x);
+        assert_eq!(g.panel.y, p.focus.y + p.focus.height);
+        assert!(g.panel.x + g.panel.width <= 300);
+        // The chain is as long as the menu is deep, the topmost first.
+        assert_eq!(g.chain().count(), m.depth() + 1);
+        assert_eq!(g.chain().next().unwrap().panel, g.panel);
+    }
+
+    #[test]
+    fn a_submenu_that_would_leave_the_window_at_the_bottom_is_moved_up() {
+        let mut last = row("last");
+        last.children = (0..6).map(|_| row("child")).collect();
+        let mut m = Menu::new(Identity::Menu, vec![], vec![row("a"), row("b"), last], 0);
+        assert_eq!(activate(&mut m, 2), MenuOutcome::Stay);
+        let viewport = (900, 400);
+        let g = layout(
+            &m,
+            viewport,
+            CELL,
+            1.,
+            Anchor::Below { x: 40, y: 390 },
+            |_| 1,
+        );
+        let p = g.parent.as_deref().unwrap();
+        assert_eq!(p.panel.y + p.panel.height, 400);
+        assert!(
+            p.focus.y + g.panel.height > 400,
+            "it would leave the window"
+        );
+        assert_eq!(g.panel.y + g.panel.height, 400);
+        assert_eq!(g.rows.len(), 6);
+        // In a window lower than the submenu its rows move under the focus, inside the window.
+        let g = layout(
+            &m,
+            (900, 100),
+            CELL,
+            1.,
+            Anchor::Below { x: 40, y: 0 },
+            |_| 1,
+        );
+        assert!(g.rows.len() < 6 && g.panel.height <= 100);
+        assert!(g.parent.as_deref().unwrap().panel.height <= 100);
+    }
+
+    #[test]
+    fn the_topmost_pop_up_under_a_point_hides_those_below_it() {
+        let mut m = window_menu();
+        activate(&mut m, 1);
+        let g = layout(
+            &m,
+            (900, 600),
+            CELL,
+            1.,
+            Anchor::Below { x: 40, y: 30 },
+            |_| 1,
+        );
+        let p = g.parent.as_deref().unwrap();
+        let on = |r: Rect, dx: u32| ((r.x + dx) as f64, (r.y + 1) as f64);
+        assert_eq!(spot(&g, on(g.rows[0], 1)), Some(Spot::Row(0, 0)));
+        assert_eq!(spot(&g, on(p.rows[0], 1)), Some(Spot::Row(1, 0)));
+        assert_eq!(spot(&g, on(p.rows[5], 1)), Some(Spot::Row(1, 5)));
+        // The column both lie on is the submenu's.
+        let lap = on(p.focus, p.focus.width - 1);
+        assert!(p.panel.contains(lap) && g.panel.contains(lap));
+        assert_eq!(spot(&g, lap), Some(Spot::Panel(0)));
+        assert_eq!(spot(&g, on(p.panel, 1)), Some(Spot::Panel(1)));
+        assert_eq!(spot(&g, (899., 599.)), None);
+        assert_eq!(hit(&g, on(p.rows[0], 1)), None);
+    }
+
+    #[test]
+    fn back_goes_as_many_steps_as_there_are_and_keeps_each_focus() {
+        let mut m = window_menu();
+        m.items[1].children[0].children = vec![row("deep")];
+        activate(&mut m, 1);
+        activate(&mut m, 0);
+        assert_eq!(m.depth(), 2);
+        assert_eq!(m.root().items.len(), 6);
+        assert_eq!(m.parent().unwrap().items[0].id, "xiu.view.text");
+        let mut one = m.clone();
+        one.back(1);
+        assert_eq!((one.depth(), one.items[one.focus].id), (1, "xiu.view.text"));
+        m.back(9);
+        assert_eq!((m.depth(), m.items[m.focus].id), (0, "xiu.view"));
+        m.back(0);
+        assert_eq!(m.depth(), 0);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_focus_without_wrapping_and_the_lines_of_help() {
+        let mut m = window_menu();
+        m.items[1].enabled = Err("off");
+        m.items[5].enabled = Err("off");
+        for (rows, focus) in [(1, 2), (-1, 0), (-3, 0), (2, 2), (9, 4), (1, 4), (-9, 0)] {
+            m.scroll(rows);
+            assert_eq!(m.focus, focus, "{rows}");
+        }
+        let mut h = help([("a", ""), ("b", ""), ("c", ""), ("d", "")]);
+        for (rows, line) in [(2, 3), (9, 4), (-1, 3), (-9, 1)] {
+            h.scroll(rows);
+            assert_eq!((h.help_line, h.focus), (Some(line), 0));
+        }
+    }
+
+    #[test]
+    fn a_row_that_does_not_fit_ends_in_the_mark_and_an_arrow_keeps_its_columns() {
+        let mut m = window_menu();
+        m.items[1].label = "A view of very many things".into();
+        // 16 columns of text: the panel is as wide as the window.
+        let g = layout(&m, (180, 400), CELL, 1., Anchor::Center, |_| 1);
+        assert_eq!(g.panel.width, 180);
+        let columns = (180 - 2 * 10) / 10;
+        for (item, lines) in m.items.iter().zip(&g.row_text) {
+            let room = columns
+                - if item.children.is_empty() {
+                    0
+                } else {
+                    ARROW_COLUMNS
+                };
+            assert_eq!(lines.len(), 1);
+            let shown = &lines[0];
+            assert!(shown.chars().count() <= room, "{shown:?}");
+            if shown != &item.label {
+                assert!(shown.ends_with('…'), "{shown:?}");
+                assert!(item.label.starts_with(shown.trim_end_matches('…')));
+            }
+        }
+        assert_eq!(g.row_text[0][0], "Root terminal");
+        assert_eq!(g.row_text[1][0], "A view of ver…");
+        assert_eq!(g.row_text[3][0], "Sessions & Pref…");
+        // With room, a row with an arrow makes the panel wide enough for both.
+        let g = layout(&m, (900, 400), CELL, 1., Anchor::Center, |_| 1);
+        assert_eq!(g.row_text[1][0], m.items[1].label);
+        assert_eq!(g.panel.width, (26 + ARROW_COLUMNS as u32) * 10 + 20);
+    }
+
+    #[test]
+    fn a_sheet_of_lines_lies_on_the_panel_it_was_opened_from_and_moves_its_lines() {
+        let lines = || (0..30).map(|n| format!("line {n} of the chart"));
+        let mut stack = window_menu();
+        activate(&mut stack, 3);
+        stack.open_child(Menu::new(
+            Identity::Reserved(Reserved::Root),
+            vec!["Settings".into()],
+            (0..14).map(|_| row("setting")).collect(),
+            0,
+        ));
+        stack.open_child(sheet("Keyboard", lines(), 4));
+        assert_eq!(stack.depth(), 2);
+        assert!(stack.has_cross() && stack.scrolls() && stack.items.is_empty());
+        let g = layout(
+            &stack,
+            (900, 400),
+            CELL,
+            1.,
+            Anchor::Below { x: 40, y: 30 },
+            |_| 1,
+        );
+        // The heading stays, the lines under it begin at the fifth, and all the room is theirs.
+        assert_eq!(g.title_text[0], "Keyboard");
+        assert_eq!(g.title_text[1], "line 4 of the chart");
+        assert!(g.rows.is_empty());
+        assert_eq!(g.page_rows, g.title_text.len() - 1);
+        assert_eq!(g.page_rows, 400 / 20 - 2);
+        assert!(g.panel.height <= 400 && g.close.is_some());
+        // It lies in the middle, on the settings, which lie on the menu at its own place.
+        let settings = g.parent.as_deref().unwrap();
+        let menu = settings.parent.as_deref().unwrap();
+        assert_eq!(g.panel.x, (900 - g.panel.width) / 2);
+        assert_eq!(settings.panel.x, (900 - settings.panel.width) / 2);
+        assert_eq!((menu.panel.x, menu.panel.y), (40, 30));
+        assert_eq!(menu.focus, menu.rows[3]);
+        let inside = (450., (g.panel.y + g.panel.height / 2) as f64);
+        assert!(settings.panel.contains(inside));
+        assert_eq!(spot(&g, inside), Some(Spot::Panel(0)));
+        assert_eq!(spot(&g, (45., 35.)), Some(Spot::Panel(2)));
+        assert_eq!(spot(&g, (890., 5.)), None);
+        // A first line past the end shows the last one. In a window with room all are shown.
+        let far = sheet("Keyboard", lines(), 99);
+        let g = layout(&far, (900, 400), CELL, 1., Anchor::Center, |_| 1);
+        assert_eq!(g.title_text[1], "line 29 of the chart");
+        let all = sheet("Keyboard", lines(), 0);
+        let g = layout(&all, (900, 900), CELL, 1., Anchor::Center, |_| 1);
+        assert_eq!((g.page_rows, g.title_text.len()), (900 / 20 - 2, 31));
+        // In a window too narrow the lines end in the mark, and the panel is the window's width.
+        let g = layout(&all, (120, 200), CELL, 1., Anchor::Center, |_| 1);
+        assert_eq!(g.panel.width, 120);
+        assert!(g.title_text[1].ends_with('…'));
+    }
+
+    #[test]
+    fn panels_of_settings_and_of_help_have_a_cross_where_the_window_has_room() {
+        let h = help([("alpha", "one"), ("beta", "two")]);
+        assert!(h.has_cross());
+        assert!(!window_menu().has_cross());
+        let question = question::close("job", &[Action::CloseNow, Action::Cancel], Action::Cancel);
+        assert!(!question.has_cross());
+        let g = layout(&h, (900, 400), CELL, 1., Anchor::Center, |_| 1);
+        let cross = g.close.unwrap();
+        // In the title's line, right of the title's own room, up to the panel's corner.
+        assert_eq!(cross.x + cross.width, g.panel.x + g.panel.width);
+        assert_eq!(cross.y, g.panel.y);
+        assert!(cross.x >= g.title[0].x + g.title[0].width);
+        assert!(cross.height >= 24 && cross.width >= 2 * CELL.width);
+        let middle = ((cross.x + cross.width / 2) as f64, (cross.y + 2) as f64);
+        assert_eq!(spot(&g, middle), Some(Spot::Cross));
+        assert_eq!(hit(&g, middle), None);
+        // A window the panel fills has no columns for it: Esc and OK close as before.
+        let g = layout(&h, (130, 400), CELL, 1., Anchor::Center, |_| 1);
+        assert_eq!((g.panel.width, g.close), (130, None));
+        let g = layout(&question, (900, 400), CELL, 1., Anchor::Center, |_| 1);
+        assert_eq!(g.close, None);
     }
 
     #[test]

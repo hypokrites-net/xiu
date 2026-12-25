@@ -1,9 +1,11 @@
 //! Each picture goes through the production terminal, console and panel pipeline.
 mod compare;
 mod layout;
+mod popups;
 mod questions;
 mod scene;
 mod tabs;
+mod tube;
 mod viewport;
 use super::console_fixture::{TestConsole, term};
 use compare::golden;

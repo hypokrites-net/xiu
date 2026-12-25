@@ -222,6 +222,8 @@ let b = \"//\"; "
         for pinned in [
             ".with_decorations(false) .with_min_inner_size(LogicalSize::new(min_w, min_h));",
             "Action::ToggleOverlay => self.toggle_overlay(event_loop),",
+            // the key of a symbol goes the way of a click on it
+            "TabKey::Control(symbol) => { self.act(event_loop, ring::pressed(symbol)); self.follow_overlay(); }",
             "Action::Menu => { self.open_menu(); self.follow_overlay(); window.request_redraw(); }",
             // the triangle, the square and the X
             "Action::Minimise => { log::info!(\"minimising\"); if let Some(renderer) = &mut self.renderer { renderer.pause_scheme(); } window.set_minimized(true); }",

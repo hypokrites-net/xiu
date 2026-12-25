@@ -12,7 +12,9 @@ use xiu_term::width::Widths;
 
 #[path = "tabs.rs"]
 mod tabs;
-pub use tabs::{TabBars, TabHits, TabLabel};
+pub use tabs::{
+    Ground, Ink, Place, RowBlock, RowItem, RowLook, Shown, TabBars, TabHits, TabLabel, right_floor,
+};
 
 #[derive(Clone, Copy, Default)]
 pub struct Widgets<'a> {
@@ -63,6 +65,9 @@ const INK: [u8; 3] = [240, 241, 244];
 const DIM: [u8; 3] = [164, 169, 177];
 const MARK: [u8; 3] = [255, 95, 87];
 const RUNNING: [u8; 3] = [117, 222, 175];
+// The line around a pop-up: at least 3:1 against the panel, so that one lying on another is
+// told apart, and with the shadow against any ground of a program.
+const EDGE: [u8; 3] = [112, 122, 138];
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -73,6 +78,9 @@ struct Palette {
     dim: [u8; 3],
     mark: [u8; 3],
     running: [u8; 3],
+    edge: [u8; 3],
+    /// How dark a pop-up's shadow is at most. High contrast has the edge alone, twice as thick.
+    shadow: f32,
 }
 
 impl Palette {
@@ -86,6 +94,8 @@ impl Palette {
                 dim: [205; 3],
                 mark: [255; 3],
                 running: [255; 3],
+                edge: [255; 3],
+                shadow: 0.,
             }
         } else {
             Self {
@@ -96,6 +106,8 @@ impl Palette {
                 dim: DIM,
                 mark: MARK,
                 running: RUNNING,
+                edge: EDGE,
+                shadow: 0.5,
             }
         }
     }
@@ -123,10 +135,13 @@ pub fn status_band((width, height): (u32, u32), cell: CellSize, top: u32) -> Rec
     }
 }
 
+/// The places of `menu` and of the pop-ups it was opened from. The first of them says where the
+/// chain begins: below the word Menu, at a right click, or in the middle.
 pub fn menu_layout(menu: &Menu, size: (u32, u32), cell: CellSize, scale: f64) -> Layout {
-    let anchor = match menu.identity {
+    let root = menu.root();
+    let anchor = match root.identity {
         Identity::Menu => {
-            let (x, y) = menu.at.unwrap_or_else(|| {
+            let (x, y) = root.at.unwrap_or_else(|| {
                 let (x, _, _, bottom) = menu_target(scale);
                 (x.floor() as u32, bottom.ceil() as u32)
             });
@@ -139,7 +154,53 @@ pub fn menu_layout(menu: &Menu, size: (u32, u32), cell: CellSize, scale: f64) ->
     })
 }
 
+/// How thick the line around a pop-up is.
+fn edge_px(cell: CellSize, high_contrast: bool) -> u32 {
+    (cell.height / 16).max(1) * if high_contrast { 2 } else { 1 }
+}
+
+/// `rect` with `px` more on each side, as far as the window goes.
+fn grown(rect: Rect, px: u32, (width, height): (u32, u32)) -> Rect {
+    let x = rect.x.saturating_sub(px);
+    let y = rect.y.saturating_sub(px);
+    Rect {
+        x,
+        y,
+        width: (rect.x + rect.width + px).min(width).saturating_sub(x),
+        height: (rect.y + rect.height + px).min(height).saturating_sub(y),
+    }
+}
+
+/// How far a pop-up's shadow reaches beyond it.
+fn shadow_reach(cell: CellSize) -> u32 {
+    3 * (cell.height / 8).max(1)
+}
+
+/// A pop-up's shadow: three steps, each a part of the darkness, the widest the lightest, a
+/// little lower than the pop-up as if lit from above.
+fn shadow(panel: Rect, cell: CellSize, size: (u32, u32)) -> [(Rect, f32); 3] {
+    let step = shadow_reach(cell) / 3;
+    [3, 2, 1].map(|n| {
+        let lowered = Rect {
+            y: panel.y + step,
+            ..panel
+        };
+        (grown(lowered, n * step, size), 1. / 3.)
+    })
+}
+
+/// What a pop-up's layer may draw on: the pop-up with its edge and its shadow.
+fn reach(panel: Rect, cell: CellSize, size: (u32, u32)) -> Rect {
+    let step = shadow_reach(cell) / 3;
+    let lowered = Rect {
+        height: panel.height + step,
+        ..panel
+    };
+    grown(lowered, shadow_reach(cell).max(edge_px(cell, true)), size)
+}
+
 struct Labels<'a> {
+    size: (u32, u32),
     device: &'a wgpu::Device,
     cache: &'a mut GlyphCache,
     source: &'a mut dyn GlyphSource,
@@ -147,6 +208,7 @@ struct Labels<'a> {
     cell: CellSize,
     srgb: bool,
     palette: Palette,
+    row: tabs::RowColours,
     quads: Vec<Quad>,
 }
 
@@ -243,12 +305,40 @@ impl Labels<'_> {
         }
     }
 
-    fn panel(&mut self, menu: &Menu, layout: &Layout) {
+    /// One pop-up of a chain. The topmost has the keys and the ring. Those below it are dimmed as
+    /// far as they stay readable, with the row that leads on in full ink.
+    fn panel(&mut self, menu: &Menu, layout: &Layout, top: bool) {
+        let px = edge_px(self.cell, self.palette.shadow == 0.);
+        for (rect, alpha) in shadow(layout.panel, self.cell, self.size) {
+            self.fill(rect, [0; 3], alpha * self.palette.shadow);
+        }
+        self.fill(grown(layout.panel, px, self.size), self.palette.edge, 1.);
         self.fill(layout.panel, self.palette.panel, 1.);
         self.fill(layout.focus, self.palette.focus, 1.);
-        self.outline(layout.focus);
+        if top {
+            self.outline(layout.focus);
+        }
+        let plain = if top {
+            self.palette.ink
+        } else {
+            self.palette.dim
+        };
         for (rect, line) in layout.title.iter().zip(&layout.title_text) {
-            self.label(*rect, line, Face::Regular, self.palette.ink);
+            self.label(*rect, line, Face::Regular, plain);
+        }
+        if let Some(cross) = layout.close {
+            let h = self.cell.height.min(cross.height);
+            self.label(
+                Rect {
+                    x: cross.x + cross.width.saturating_sub(self.cell.width) / 2,
+                    y: layout.title.first().map_or(cross.y, |line| line.y),
+                    width: self.cell.width,
+                    height: h,
+                },
+                "×",
+                Face::Regular,
+                plain,
+            );
         }
         let inset = self.cell.width.min(layout.panel.width / 8);
         if matches!(menu.identity, Identity::Reserved(_))
@@ -275,12 +365,24 @@ impl Labels<'_> {
                 width: row.width.saturating_sub(2 * inset),
                 ..*row
             };
-            let ink = if item.enabled.is_ok() {
+            let ink = if item.enabled.is_ok() && (top || *row == layout.focus) {
                 self.palette.ink
             } else {
                 self.palette.dim
             };
             let h = self.cell.height;
+            if !item.children.is_empty() && rect.width >= 2 * self.cell.width {
+                self.label(
+                    Rect {
+                        x: rect.x + rect.width - self.cell.width,
+                        width: self.cell.width,
+                        ..rect
+                    },
+                    "›",
+                    Face::Regular,
+                    ink,
+                );
+            }
             let y = rect.y + rect.height.saturating_sub(h * lines.len() as u32) / 2;
             for (i, line) in lines.iter().enumerate().take((rect.height / h) as usize) {
                 self.label(
@@ -335,18 +437,29 @@ impl Painter {
             height: size.1 - top,
         };
         let mut labels = Labels {
+            size,
             device,
             cache,
             strike: console_strike(self.glyphs.as_ref(), self.scale, &self.settings),
             cell,
             srgb: self.format.is_srgb(),
             palette: Palette::new(self.high_contrast),
+            row: tabs::RowColours::new(self.row_look, self.high_contrast),
             source: self.glyphs.as_mut(),
             quads: Vec::new(),
         };
-        let layers = self.widget_layers.get_or_insert_with(|| {
-            std::array::from_fn(|_| Text::new(device, labels.cache, self.format))
+        // The lowest pop-up first. Each has a layer of its own: a layer draws all its boxes
+        // before its letters, and the letters of a pop-up must not show through the one on it.
+        let mut chain: Vec<(&Menu, &Layout)> = widgets.menu.map_or_else(Vec::new, |(menu, top)| {
+            std::iter::successors(Some(menu), |m| m.parent())
+                .zip(top.chain())
+                .collect()
         });
+        chain.reverse();
+        let layers = &mut self.widget_layers;
+        while layers.len() < 1 + chain.len() {
+            layers.push(Text::new(device, labels.cache, self.format));
+        }
         if let Some(thumb) = self.scrollbar {
             labels.fill(thumb, labels.palette.dim, 1.);
         }
@@ -392,9 +505,15 @@ impl Painter {
             size,
             std::mem::take(&mut labels.quads),
         );
-        if let Some((menu, layout)) = widgets.menu {
-            labels.panel(menu, layout);
-            layers[1].upload_terminal(device, queue, labels.cache, size, labels.quads);
+        for (i, (menu, layout)) in chain.iter().enumerate() {
+            labels.panel(menu, layout, i + 1 == chain.len());
+            layers[1 + i].upload_terminal(
+                device,
+                queue,
+                labels.cache,
+                size,
+                std::mem::take(&mut labels.quads),
+            );
         }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Xiu chrome"),
@@ -402,11 +521,11 @@ impl Painter {
         {
             let mut pass = colour_pass(&mut encoder, "window chrome", target, wgpu::LoadOp::Load);
             layers[0].draw(&mut pass);
-            if let Some((_, layout)) = widgets.menu {
-                let r = layout.panel;
+            for (i, (_, layout)) in chain.iter().enumerate() {
+                let r = reach(layout.panel, cell, size);
                 if r.width > 0 && r.height > 0 {
                     pass.set_scissor_rect(r.x, r.y, r.width, r.height);
-                    layers[1].draw(&mut pass);
+                    layers[1 + i].draw(&mut pass);
                 }
             }
         }
@@ -432,6 +551,11 @@ mod a11y_tests {
                 let c = Theme::contrast(p.ring, ground);
                 assert!(c >= 3., "ring {c:.2}:1");
             }
+            // A pop-up on another is told apart by its edge alone, where the shadow falls on
+            // the same dark panel.
+            let c = Theme::contrast(p.edge, p.panel);
+            assert!(c >= 3., "edge {c:.2}:1");
+            assert_eq!(p.shadow == 0., high_contrast);
         }
     }
 

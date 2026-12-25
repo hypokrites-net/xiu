@@ -3,14 +3,15 @@
 use super::{KeyboardPage, Page};
 use crate::keyboard::Stroke;
 use winit::keyboard::ModifiersState;
-use xiu_core::controls::Chrome;
 use xiu_core::frame::FrameOutcome;
+use xiu_core::grid::CellSize;
 use xiu_core::menu::{
     self, Action, MenuKey, MenuOutcome,
     preferences::{Field, Flow, Preferences},
 };
-use xiu_core::shell::{Shell, View};
+use xiu_core::shell::Shell;
 use xiu_render::{Renderer, Widgets};
+use xiu_term::layout::Layout;
 
 pub(super) struct Panel {
     pub(super) state: Preferences,
@@ -65,33 +66,96 @@ impl KeyboardPage {
         false
     }
 
-    pub fn render_preferences(
+    /// The page that lies on the text, on what `present` draws under it: the text of the tab or
+    /// of Root, with the widgets it has anyway. `under` is the menu the settings were opened
+    /// from, which stays drawn below them. `keys` is the layout the keys have, with its notice.
+    pub fn render_floating(
         &mut self,
         shell: &Shell,
         renderer: &mut Renderer,
-        view: &View,
-        animation: Option<f64>,
-        chrome: Chrome,
-        tabs: Option<xiu_render::TabBars<'_>>,
+        under: Option<&menu::Menu>,
+        keys: (Layout, Option<&str>),
+        widgets: Widgets<'_>,
+        present: impl FnOnce(&mut Renderer, Widgets<'_>) -> FrameOutcome,
     ) -> FrameOutcome {
-        let columns = renderer.size().0 / renderer.cell().width.max(1);
-        self.draw_preferences(shell, columns, |menu| {
-            let layout = renderer.menu_layout(menu);
-            let outcome = renderer.render_with_widgets(
-                view,
-                animation,
-                chrome,
+        let window = (renderer.size(), renderer.cell(), renderer.scale());
+        self.draw_floating(shell, under, keys, window, |menu, layout| {
+            present(
+                renderer,
                 Widgets {
-                    tabs,
-                    menu: Some((menu, &layout)),
-                    ..Default::default()
+                    menu: Some((menu, layout)),
+                    ..widgets
                 },
-            );
-            (outcome, layout)
+            )
         })
     }
 
+    /// The pop-ups of the open page, one on the other, the lowest first: the menu the settings
+    /// were opened from, the settings, and on them the chart of the keyboard when it was
+    /// opened from them. `present` shows them in a window of that size, cell and scale.
+    pub(crate) fn draw_floating(
+        &mut self,
+        shell: &Shell,
+        under: Option<&menu::Menu>,
+        (keys, notice): (Layout, Option<&str>),
+        (size, cell, scale): ((u32, u32), CellSize, f64),
+        present: impl FnOnce(&menu::Menu, &menu::Layout) -> FrameOutcome,
+    ) -> FrameOutcome {
+        let columns = size.0 / cell.width.max(1);
+        if self.page == Page::Preferences {
+            self.sync(shell);
+            let panel = self.panel.as_mut().unwrap();
+            panel
+                .state
+                .show_preedit(columns.saturating_sub(4) as usize, &self.preedit);
+        }
+        let below = |top: menu::Menu, under: Option<menu::Menu>| match under {
+            Some(mut stack) => {
+                stack.open_child(top);
+                stack
+            }
+            None => top,
+        };
+        let settings = self.panel.as_ref().map(|p| p.state.menu.clone());
+        if self.page != Page::Keyboard {
+            let Some(settings) = settings else {
+                return FrameOutcome::Presented;
+            };
+            let stack = below(settings, under.cloned());
+            let layout = xiu_render::menu_layout(&stack, size, cell, scale);
+            let outcome = present(&stack, &layout);
+            self.panel.as_mut().unwrap().present(outcome, layout);
+            return outcome;
+        }
+        // The chart: as wide as its lines, which wrap where the window ends, and as many lines
+        // as the window has room for. The others come with the wheel and the page keys.
+        let cols = (columns as usize).saturating_sub(6).clamp(1, 72);
+        self.prepared.clear();
+        let mut lines = Vec::new();
+        self.chart(&mut lines, cols, keys, notice);
+        let under = settings.map(|settings| below(settings, under.cloned()));
+        let (stack, layout) = loop {
+            let text = lines.iter().map(|row| row.text.clone());
+            let sheet = menu::sheet("Keyboard", text, self.scroll);
+            let stack = below(sheet, under.clone());
+            let layout = xiu_render::menu_layout(&stack, size, cell, scale);
+            self.height = layout.page_rows.max(1);
+            if self.scroll <= lines.len().saturating_sub(self.height) {
+                break (stack, layout);
+            }
+            self.scroll = lines.len().saturating_sub(self.height);
+        };
+        self.settle(lines.len());
+        let outcome = present(&stack, &layout);
+        if outcome == FrameOutcome::Presented {
+            let shown = lines.into_iter().skip(self.scroll).take(self.height);
+            self.sheet = Some((layout, shown.collect()));
+        }
+        outcome
+    }
+
     /// Brings the rows up to date and lets `draw` show them on a window `columns` wide.
+    #[cfg(test)]
     pub(crate) fn draw_preferences(
         &mut self,
         shell: &Shell,
@@ -119,7 +183,11 @@ impl KeyboardPage {
             Flow::Close if self.sessions_focused && action == MenuOutcome::Back => {
                 self.show(Page::Menu)
             }
-            Flow::Close => self.dismiss(),
+            Flow::Close => {
+                // One step back: the window shows the menu again that led here, if one did.
+                self.dismiss();
+                self.stepped_back = true;
+            }
             Flow::Keyboard => {
                 let panel = self.panel.take();
                 self.show(Page::Keyboard);
@@ -137,6 +205,12 @@ impl KeyboardPage {
             return;
         };
         let state = &mut self.panel.as_mut().unwrap().state;
+        if index == usize::MAX {
+            // The cross is Esc by the pointer: one step back.
+            let answer = menu::key_in(&mut state.menu, MenuKey::Escape, None);
+            self.act(shell, answer, false);
+            return;
+        }
         if index == 0 && state.editor().is_some() {
             state.menu.focus = 0;
             return;

@@ -116,7 +116,8 @@ empties both, and leaving the alternate screen empties that of the alternate scr
 | `Alt` and a character | ESC and the character |
 | paste | in `CSI 200~` and `CSI 201~`, if the program asked for it |
 
-`F13` and above send nothing of their own. The [shortcuts of Xiu](GUIDE.md#the-keyboard) do not reach the program.
+`F13` and above send nothing of their own. `F13` to `F16` pressed alone are keys of Xiu: they press the four symbols at
+the top left of the window. The [shortcuts of Xiu](GUIDE.md#the-keyboard) do not reach the program.
 
 With NumLock the keypad sends what is printed on it, also after `\E=`. Without it the digits and the dot are the cursor
 keys, and after `\E=` Enter and `+ - * /` send `SS3 M k m j o`. On Linux Xiu does not learn the state of NumLock from

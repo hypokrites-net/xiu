@@ -1,7 +1,7 @@
 use std::{env, fs, io::BufReader, path::Path};
 use xiu_draw::HeadlessDevice;
 
-fn write(path: &Path, (w, h): (u32, u32), pixels: &[u8]) {
+pub(super) fn write(path: &Path, (w, h): (u32, u32), pixels: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut enc = png::Encoder::new(fs::File::create(path).unwrap(), w, h);
     enc.set_color(png::ColorType::Rgba);

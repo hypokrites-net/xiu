@@ -131,6 +131,16 @@ fn file_stem(path: &str) -> &str {
     }
 }
 
+/// The name of a program as a person says it: the file name without a trailing `.exe`.
+pub fn program_name(path: &str) -> &str {
+    file_stem(path)
+}
+
+/// Whether `name` is one of the shells that wait for you, with or without `.exe`, in any case.
+pub fn is_shell(name: &str) -> bool {
+    SHELLS.iter().any(|shell| same_program(name, shell))
+}
+
 /// The programs that carry a session somewhere else, so Xiu cannot see what runs there: such a tab always asks before
 /// it closes.
 pub const OPAQUE: &[&str] = &[
@@ -154,6 +164,26 @@ pub fn is_opaque(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_is_known_by_its_name_and_a_program_is_named_without_its_folder() {
+        for shell in [
+            "zsh",
+            "ZSH",
+            "pwsh.exe",
+            "PowerShell.EXE",
+            "/bin/bash",
+            "cmd",
+        ] {
+            assert!(is_shell(shell), "{shell}");
+        }
+        for other in ["vim", "", "bashful", "sshd", "zsh.bak"] {
+            assert!(!is_shell(other), "{other}");
+        }
+        assert_eq!(program_name("C:\\tools\\Vim.EXE"), "Vim");
+        assert_eq!(program_name("/usr/bin/htop"), "htop");
+        assert_eq!(program_name("mosh-client"), "mosh-client");
+    }
 
     fn p(pid: u32, name: &str) -> Proc {
         Proc {

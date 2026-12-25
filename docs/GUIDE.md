@@ -24,17 +24,23 @@ This guide is for somebody who has just built Xiu ([how](../README.md#building))
 Start `liminal-xiu`. A window opens with one tab, and in it your shell: Windows PowerShell on Windows, the shell of your
 account on Linux.
 
-At the top left are four symbols and a word:
+At the top left are four symbols and a word. Each symbol has a key, if your keyboard has it:
 
-| Symbol | What it does |
-| --- | --- |
-| Circle | Hides the text, and shows it again. Red while the text is shown, grey while it is hidden |
-| Green triangle | Minimises the window |
-| Blue square | Maximises the window, or makes it small again |
-| Yellow X | Closes the window |
-| **Menu** | New tab, settings, help and more |
+| Symbol | Key | What it does |
+| --- | --- | --- |
+| Circle | `F13` | Hides the text, and shows it again. Red while the text is shown, grey while it is hidden |
+| Green triangle | `F14` | Minimises the window |
+| Blue square | `F15` | Maximises the window, or makes it small again |
+| Yellow X | `F16` | Closes the window |
+| **Menu** | | New tab, settings, help and more |
 
 While the text is hidden, nothing you type reaches the shell.
+
+The text comes on and goes off as an old tube television does, in under half a second: a bright dot in the middle, a
+thin line that is brighter where the text is denser, then the picture opening to its full size. Off is the same
+backwards. You can type from the moment you switch it on, and you can switch again half-way. Xiu leaves the effect out
+where the system asks for less motion (the animation setting of Windows, the desktop's setting on Linux), with
+`--no-animation`, and when you [turn it off](#where-the-settings-are).
 
 Drag the strip at the top to move the window, and double-click it to maximise. Drag an edge or a corner to change the
 size. Below the strip is the row of tabs, at the bottom of the window the address bar.
@@ -77,6 +83,45 @@ its tabs one by one with the same questions.
 
 **When a program ends or cannot start**, the tab stays and says so. `Enter` starts it again.
 
+### The row of tabs
+
+The row shows `λ` at the left, then each tab with its number and its name. The number is the one of `Ctrl+1` to
+`Ctrl+9`. The selected tab stands on a block of its own colour.
+
+**A tab is named by the program that runs in it now**, such as `bash`, `powershell`, `vim` or `htop`, and by its shell
+again when that program ends. Xiu looks once a second. A name that you gave the tab stays. Xiu cannot see into WSL or
+into another computer: a WSL tab has the name of its profile, and an `ssh://` tab the `user@host` of its address. The
+title that a program sets is the title of the window.
+
+On Linux that program is the one that has the terminal. Windows does not say which one has it. There Xiu names `ssh`,
+`mosh` or `mosh-client` if the tab started one, otherwise the last program that the tab started and that is not a
+shell. So a program that uses `ssh` itself, as `git fetch` can, is shown as `ssh` while that runs.
+
+**A tab on another computer has a colour that nothing else in the row has**, purple or, in the vivid colours, magenta.
+That is an `ssh://` tab, and any other tab while `ssh`, `mosh` or `mosh-client` runs in it. A name that you gave such a
+tab has the word `remote` before it.
+
+**At the right stand small plug-ins**, as Xiu comes `load date time host`:
+
+| Plug-in | What it shows |
+| --- | --- |
+| `load` | bars for how busy the processors were at its last 16 looks, one every five seconds, then that share in percent and three numbers for the last 1, 5 and 15 minutes |
+| `date`, `time` | the day and the local time |
+| `host` | the name of this computer. While an `ssh://` tab is selected, the name of the other one, in the colour of that tab |
+
+On Linux the three numbers are the system's own load. Windows keeps none: there they are the number of busy
+processors, which Xiu averages from the system's time counters every five seconds since the row was first shown. They
+are not looked at while the window is hidden or minimised. The load is green, yellow from 70 % of the processors and red
+from all of them. The bars, and on Windows the numbers, cannot pass 100 % and are red from 95 %.
+
+In Root, `row` shows what is set. `row set time host` chooses the plug-ins and their order, `row set none` takes them
+away, and `row colours vivid` or `row colours classic` chooses the colours of the row. Under high contrast the row is
+black, white and grey.
+
+When the row is too narrow for everything, the tabs come first. At the right the three numbers go, then the bars, the
+percent, the date, the time and the host. After that the names of the tabs get shorter, and at last the row shows only
+the tabs around the selected one.
+
 ## Root, Xiu's own command line
 
 Click `λ`. Root is not a shell. It takes commands for Xiu itself; `help` lists them, and `Tab` completes them. `Up` and
@@ -90,6 +135,7 @@ Click `λ`. Root is not a shell. It takes commands for Xiu itself; `help` lists 
 | `profile` | shows and changes [profiles](#profiles) |
 | `scheme list`, `scheme set ball`, `scheme set none` | the moving picture behind the text: `ball`, `mystify` or none |
 | `mystify on`, `mystify off` | starts and stops its movement |
+| `row`, `row set time host`, `row set none`, `row colours vivid` | the right side and the colours of [the row of tabs](#the-row-of-tabs) |
 | `times on`, `times off` | shows at each row when it arrived |
 | `overlay on`, `overlay off`, `overlay toggle` | shows and hides the text |
 | `title TEXT` | sets the title until a program changes it |
@@ -219,8 +265,16 @@ place counts.
 | `Ctrl+1` to `Ctrl+9` | tab 1 to 9 |
 | `` Ctrl+Shift+` `` | hide or show the text. It is the key left of `1` |
 | `Ctrl+Shift+F6` | [use the window without the mouse](#the-window-without-the-mouse) |
+| `F13`, `F14`, `F15`, `F16` | the four [symbols at the top left](#first-start): hide or show the text, minimise, maximise, close the window |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | text larger, smaller, as in the profile |
 | `Ctrl+Shift+0` | put text that was turned with the mouse flat again |
+
+`F13` to `F16` do what a click on their symbol does. They count only when pressed alone, and a key that is held down
+counts once. While a menu, a question or the settings are open, they do nothing.
+
+Xiu goes by the name that your keyboard layout gives a key. The usual layouts of Linux call these four keys `XF86Tools`
+and `XF86Launch5` to `XF86Launch7`; there the keys at the place of `F13` to `F16` count. If your desktop uses such a key
+itself, Xiu does not get it.
 
 ### Text
 
@@ -265,6 +319,18 @@ program gets every key until it lets go.
 | `Right`, `Left` | into a submenu and out of it |
 | `Esc` | one step back |
 
+A menu opens over the text, which stays visible around it and goes on running. A row with a small arrow `›` opens a
+submenu beside it. The submenu lies a little on the menu it came from, and that menu stays, greyed, with the row that
+led on marked, so you see the whole way. **Sessions & Preferences** and **Help** open as panels over the text, with a
+cross `×` at the top right. So does **Keyboard**, the chart of the layout with the key scanner: opened from the
+settings, it lies on them. What a panel was opened from stays under it, greyed, at its place.
+
+`Esc` or the cross always goes exactly one step back, however a panel was opened: from **Keyboard** to the settings,
+from the settings or **Help** to the menu they were opened from, from the menu to the text. A panel that a command or a
+key shortcut opened, with no menu before it, goes back to the text. A click beside everything closes all of it at once.
+Where the window is too small for a panel, the panel takes the room there is and its lines scroll. The page that
+`xiu menu` shows in Root is text in the terminal, and stays so.
+
 Where Xiu asks whether to paste several lines, to open a page or a web address, to trust a computer, to allow a program
 something or to let a profile start something else, `Enter` alone means no.
 
@@ -303,6 +369,11 @@ something or to let a profile start something else, `Enter` alone means no.
 | `Alt` and drag | select a rectangle |
 | `Shift` and click | extend the selection |
 | right click | menu: copy, paste, select all, find, row times, clear, and what fits the link under the mouse |
+| rest on a menu row with `›` | its submenu opens after a moment; a click opens it at once |
+| click a row of a menu further back | back to that menu, and what the row says |
+| click beside the menus and panels | closes them all; the click does not reach the program |
+| click a menu or a panel under the topmost panel | one step back, as `Esc` |
+| wheel over a menu or a panel | moves that one only |
 | middle click in the text | on Linux paste what was selected last |
 | wheel | scroll three rows |
 | `Ctrl` and click | open a link |
@@ -359,7 +430,8 @@ Xiu can show an HTML file from your computer. Type its path into the address bar
 the window, or start `liminal-xiu --page FILE.html`. Pages run no scripts and use no network. They get images and styles only from their own
 folder. Use them for files that you trust.
 
-The circle at the top left, or `` Ctrl+Shift+` ``, changes between the page and the terminal.
+The circle at the top left, `F13` or `` Ctrl+Shift+` `` changes between the page and the terminal. The terminal
+comes and goes over the page [as it does elsewhere](#first-start).
 
 | Keys | What they do |
 | --- | --- |
@@ -422,11 +494,16 @@ xiu help
 | What | Windows | Linux |
 | --- | --- | --- |
 | profiles, and Root's keyboard layout | `%LOCALAPPDATA%\Liminal\Xiu\profiles.txt` | `~/.local/state/liminal-xiu/profiles.txt` |
-| place of the window, moving picture | registry, `HKEY_CURRENT_USER\Software\Liminal\Xiu` | `window.toml` beside it, on Wayland `window-wayland.toml` |
+| place of the window, moving picture, row of tabs, the text's switch-on effect | registry, `HKEY_CURRENT_USER\Software\Liminal\Xiu` | `window.toml` beside it, on Wayland `window-wayland.toml` |
 | drawn letters, to start faster | `%LOCALAPPDATA%\xiu\cache\glyphs` | `~/.cache/xiu/glyphs` |
 
 On Linux `XDG_STATE_HOME` and `XDG_CACHE_HOME` are followed if they are set. If you set `LIMINAL_XIU_STATE` to a folder,
 the first two are kept there on both systems.
+
+To turn off the effect with which the text comes on and goes off, close Xiu and set `effect` to `off` beside the place
+of the window: on Windows with `reg add HKCU\Software\Liminal\Xiu /v effect /d off`, on Linux with the line
+`effect = "off"` in that file, on a line of its own that ends with a line break like the others (Xiu does not
+write to a file whose last line has none). `on`, or no such value, turns it on again.
 
 Xiu writes no passwords or keys into them. To begin again with the settings Xiu came with, close it and delete
 `profiles.txt`. To remove all traces, delete all three. The letters can be deleted at any time; Xiu makes them again.
@@ -451,7 +528,7 @@ file is repaired or deleted, changes last only as long as the window.
 
 | Command | What it does |
 | --- | --- |
-| `liminal-xiu --no-animation` | opens the window without movement behind the text |
+| `liminal-xiu --no-animation` | opens the window without movement behind the text, and without the effect when the text is hidden or shown |
 | `liminal-xiu --page FILE.html` | opens a [page](#html-pages) |
 | `liminal-xiu --classic` | runs one shell in Classic mode |
 | `liminal-xiu --version`, `liminal-xiu --help` | prints the version, the options |
@@ -496,7 +573,7 @@ These variables are read at the start:
   ```
 
 - **The text is gone and typing does nothing.** The text is hidden. Click the circle at the top left or press
-  `` Ctrl+Shift+` ``.
+  `` Ctrl+Shift+` `` or `F13`.
 - **The text stands askew.** Press `Ctrl+Shift+0`.
 - **A key does something else than you expect.** `keyscan` in Root shows what the key sends. Under **Menu**,
   **Sessions & Preferences**, **Keyboard** is a picture of the layout.

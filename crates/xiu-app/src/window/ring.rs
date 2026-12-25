@@ -1,9 +1,19 @@
 //! The window by keyboard. Ctrl+Shift+F6 puts the keys on the controls, and Tab goes on from there
 //! over everything that is seen and can be used. `pointer.focus` alone says where they are:
-//! whatever clears it gives them back to the terminal or to an open field.
+//! whatever clears it gives them back to the terminal or to an open field. F13 to F16 press the
+//! four symbols without it, on the way of the window's other shortcuts (`route_tab_key`).
 use super::address::Bar;
 use super::*;
-use xiu_core::controls::Stop;
+use xiu_core::controls::{Stop, Symbol};
+
+/// What the key of a symbol leaves to do: what a click on the symbol does.
+pub(super) fn pressed(symbol: Symbol) -> Outcome {
+    Outcome {
+        action: Some(symbol.action()),
+        cursor: None,
+        redraw: true,
+    }
+}
 
 impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// What Tab goes over, in the order of the screen. None is the open field that has the keys.

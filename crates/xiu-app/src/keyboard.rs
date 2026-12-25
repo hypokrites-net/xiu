@@ -59,6 +59,10 @@ impl Stroke {
             }
             return Some(None);
         }
+        // The key of a symbol presses it from the row too, on the way of the window's shortcuts.
+        if self.symbol().is_some() {
+            return None;
+        }
         let key = self.menu_key(0);
         let leaves = matches!(key, Some(MenuKey::Tab | MenuKey::BackTab)) && ring.contains(&None);
         (focus.current().is_some() || leaves).then(|| key.and_then(|key| focus.key(ring, key)))
@@ -447,10 +451,32 @@ impl Keyboard {
         }
     }
 
+    /// The open page that lies on the text, on what `present` draws under it. `under` is the
+    /// menu it was opened from.
+    pub fn render_floating(
+        &mut self,
+        shell: &Shell,
+        renderer: &mut xiu_render::Renderer,
+        under: Option<&xiu_core::menu::Menu>,
+        now: u64,
+        widgets: xiu_render::Widgets<'_>,
+        present: impl FnOnce(
+            &mut xiu_render::Renderer,
+            xiu_render::Widgets<'_>,
+        ) -> xiu_core::frame::FrameOutcome,
+    ) -> xiu_core::frame::FrameOutcome {
+        let keys = (self.layout(now), self.notice.as_deref());
+        self.page
+            .render_floating(shell, renderer, under, keys, widgets, present)
+    }
+
     pub fn view(&mut self, shell: &Shell, now: u64) -> View {
         let grid = shell.grid();
         let layout = self.layout(now);
-        if let Some(view) = self.page.view(grid, layout, self.notice.as_deref()) {
+        // A page that lies on the text has no text of its own in its place.
+        if !self.page.floats()
+            && let Some(view) = self.page.view(grid, layout, self.notice.as_deref())
+        {
             return view;
         }
         let mut view = shell.view();
@@ -774,6 +800,20 @@ mod tests {
             assert_eq!(press(key, mods).control_key(&ring, &mut focus), pressed);
             assert_eq!(focus.current(), left, "{key}");
         }
+        // The key of a symbol is not the row's, which keeps the keys. Held with Shift it is one
+        // of the others, which do nothing there.
+        focus.enter();
+        for key in ["F13", "F14", "F15", "F16"] {
+            assert_eq!(press(key, none).control_key(&ring, &mut focus), None);
+            let shifted = press(key, ModifiersState::SHIFT);
+            assert_eq!(shifted.control_key(&ring, &mut focus), Some(None));
+            assert_eq!(focus.current(), circle, "{key}");
+        }
+        assert_eq!(
+            press("F12", none).control_key(&ring, &mut focus),
+            Some(None)
+        );
+        focus = Focus::default();
         // An open field gives only Tab away.
         let ring = [circle, None];
         assert_eq!(press("a", none).control_key(&ring, &mut focus), None);

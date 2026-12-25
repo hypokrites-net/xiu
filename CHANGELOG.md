@@ -1,5 +1,25 @@
 # Changes
 
+## Unreleased
+
+- The circle at the top left turns the text on and off as an old tube television does, in under half a second: a dot,
+  a line that is brighter where the text is denser, then the picture. Typing never waits for it. It is left out where
+  the system asks for less motion, with `--no-animation`, and with `effect = "off"` among the window's settings.
+- `F13`, `F14`, `F15` and `F16` press the four symbols at the top left of the window: hide or show the text, minimise,
+  maximise, and close.
+- Menus are pop-ups over the text: a submenu opens beside its row and lies on the menu it came from, and
+  **Sessions & Preferences**, **Keyboard** and **Help** are panels over the text with a cross, while the tab under
+  them goes on. `Esc` or the cross goes one step back, to the menu or the panel underneath, which stays drawn.
+- The row of tabs looks like a status line with arrows. A tab is as wide as its number and its name, and the selected
+  one stands on a block of its own.
+- A tab is named by the program that runs in it now, such as `vim`, and by its shell again when that ends. A name that
+  you gave it stays. The title that a program sets is the title of the window.
+- A tab on another computer, over `ssh://` or with `ssh` or `mosh` running in it, has a colour of its own.
+- At the right of the row stand small plug-ins: `load` with bars, `date`, `time` and `host`. `row set` chooses them and
+  their order, `row colours` one of two sets of colours, `classic` and `vivid`. They give way when the tabs need the
+  room.
+- The new command `row`, also as `xiu row`.
+
 ## 1.0.0a
 
 The first public version, an alpha.

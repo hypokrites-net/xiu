@@ -88,6 +88,7 @@ fn builtin_names_and_ratings_are_pinned_in_help_order() {
             ("profile new".into(), Act),
             ("profile set".into(), Act),
             ("profile show".into(), Act),
+            ("row".into(), Act),
             ("scene".into(), Act),
             ("scheme list".into(), Query),
             ("scheme set".into(), Act),
@@ -109,7 +110,7 @@ fn new_commands_do_not_renumber_older_commands_in_audit_records() {
             .map(|h| registry.audit_id(h.name))
             .collect::<Vec<_>>(),
         [
-            1, 2, 3, 12, 4, 13, 18, 14, 17, 16, 15, 9, 5, 6, 11, 10, 7, 8
+            1, 2, 3, 12, 4, 13, 18, 14, 17, 16, 15, 19, 9, 5, 6, 11, 10, 7, 8
         ]
     );
     assert_eq!(
@@ -117,7 +118,8 @@ fn new_commands_do_not_renumber_older_commands_in_audit_records() {
         Err(RegisterError::DuplicateName)
     );
     registry.register(StandIn(&["a"], Query)).unwrap();
-    assert_eq!(registry.audit_id(&["a"]), 19);
+    assert_eq!(registry.audit_id(&["a"]), 20);
+    assert_eq!(registry.audit_id(&["row"]), 19);
     assert_eq!(registry.audit_id(&["profile"]), 13);
     assert_eq!(registry.audit_id(&["open"]), 12);
     assert_eq!(registry.audit_id(&["tab"]), 11);
