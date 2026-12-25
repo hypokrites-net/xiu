@@ -1,5 +1,6 @@
 //! Boxes that the window holds while the page scrolls, and pages that move.
 use super::*;
+use crate::page::reading::Piece;
 use crate::window::os::VisualPreferences;
 use lhtml_engine::display_list::{DisplayItem, Rect};
 
@@ -73,12 +74,11 @@ fn a_fixed_bar_is_clicked_where_it_stays_and_the_page_everywhere_else() {
                 assert_eq!(link, Some(wanted), "scale {scale}, scrolled {at}");
             }
             assert_eq!(origin(&x), [0., 40. * at]);
-            // Moving over a line does not draw the page twice to find it where the engine has
-            // the bar. Elsewhere the mouse shows a link.
+            // The mouse shows a link on every line, also where the display list has the bar.
             for top in [30., 80.] {
                 let place = seen(&x, 5., top);
                 moved(&mut x, place);
-                assert_eq!(x.html_hover(), at != 5. || top == 30., "{at} {top}");
+                assert!(x.html_hover(), "{at} {top}");
             }
             let on_bar = seen(&x, 5., 270.);
             moved(&mut x, on_bar);
@@ -110,7 +110,10 @@ fn controls_of_a_fixed_bar_are_found_where_they_are_seen() {
     scroll(&mut x, 3.);
     let on = |x: &Xiu<()>| -> Vec<_> {
         let checked = |r: AccessibleRegion| (r.selected == Some(true)).then_some(r.name);
-        regions(x).into_iter().filter_map(checked).collect()
+        // The engine lists what is painted last at the end.
+        let mut names: Vec<_> = regions(x).into_iter().filter_map(checked).collect();
+        names.sort();
+        names
     };
     // Both have the same place on the page.
     let (bar, page) = (seen(&x, 20., 280.), seen(&x, 20., 160.));
@@ -130,6 +133,89 @@ fn controls_of_a_fixed_bar_are_found_where_they_are_seen() {
     assert_eq!((on(&x), origin(&x)), (vec!["Bar".into()], [0., 120.]));
     x.html_send(Command::Activate(page));
     assert_eq!(on(&x), ["Bar", "Page"]);
+}
+
+#[test]
+fn a_label_of_a_fixed_bar_reaches_its_field_over_the_text_of_the_page() {
+    let tmp = Folder::new();
+    let bar = "<label for=on>Name</label><input type=checkbox id=on aria-label=On>";
+    let mut x = window(&tmp, &lines(0, 100, bar), 1.);
+    scroll(&mut x, 5.);
+    let label = seen(&x, 5., 270.);
+    click(&mut x, label);
+    let on = regions(&x).into_iter().find(|r| r.name == "On").unwrap();
+    assert_eq!(on.selected, Some(true));
+    assert!(x.html.link.is_none());
+}
+
+/// Pages give a box another look so: the label's own picture lies over it. A reader presses the box
+/// all the same, but not one that something else covers.
+#[test]
+fn a_reader_presses_a_box_under_the_picture_of_its_label() {
+    let tmp = Folder::new();
+    let row = |label: &str, id: &str, cover: &str| {
+        format!(
+            "<div style='position:relative;height:40px'>{label}<input type=checkbox id={id}
+            aria-label={id} style='margin:0;width:20px;height:20px;opacity:0'>{cover}"
+        )
+    };
+    let over = "style='position:absolute;left:0;top:0;width:30px;height:30px;background:#ccc'";
+    let html = format!(
+        "<body style='margin:0'>{}{}{}",
+        row(
+            "<label><input type=hidden>",
+            "In",
+            &format!("<span {over}></span></label></div>")
+        ),
+        row(
+            "",
+            "Named",
+            &format!("<label for=Named {over}></label></div>")
+        ),
+        row("", "Covered", &format!("<div {over}></div></div>")),
+    );
+    let mut x = window(&tmp, &html, 1.);
+    for (name, pressed) in [("In", true), ("Named", true), ("Covered", false)] {
+        let of = |x: &Xiu<()>| regions(x).into_iter().find(|r| r.name == name).unwrap();
+        let own = of(&x);
+        let middle = [
+            own.bounds.x + own.bounds.width / 2.,
+            own.bounds.y + own.bounds.height / 2.,
+        ];
+        let page = x.html.source.as_ref().unwrap();
+        let hit = page.lock().unwrap().hit(middle);
+        assert_eq!(hit, pressed.then_some(own.node), "{name}");
+        // the picture is larger than the box
+        let beside = [middle[0] + 15., middle[1]];
+        assert_eq!(page.lock().unwrap().hit(beside), None, "{name}");
+        x.html_send(Command::Activate(own.node));
+        assert_eq!(of(&x).selected, Some(pressed), "{name}");
+    }
+}
+
+/// The engine lists the bar last, for it lies over the button. A reader hears the page in order.
+#[test]
+fn what_lies_over_the_page_is_still_read_in_the_order_of_the_document() {
+    let tmp = Folder::new();
+    let html = format!(
+        "<body style='margin:0'><div style='{BAR};top:0'><button>First</button></div>
+        <button style='display:block;width:300px;height:40px'>Second</button><p>Then text</p>"
+    );
+    let x = window(&tmp, &html, 1.);
+    let listed: Vec<_> = regions(&x).into_iter().map(|r| r.name).collect();
+    assert_eq!(listed, ["Second", "First"]);
+    let page = x.html.source.as_ref().unwrap().lock().unwrap();
+    let name = |node| page.regions().iter().find(|r| r.node == node).unwrap();
+    let read: Vec<_> = page
+        .pieces()
+        .into_iter()
+        .map(|piece| match piece {
+            Piece::Region { node, .. } => name(node).name.clone(),
+            Piece::Link { name, .. } => name,
+            Piece::Text { text, .. } => text,
+        })
+        .collect();
+    assert_eq!(read, ["First", "Second", "Then text"]);
 }
 
 #[test]
@@ -181,8 +267,8 @@ fn a_menu_of_a_fixed_bar_is_used_where_it_opens() {
         let page = x.html.source.clone().unwrap();
         let node = open(&x).unwrap().node;
         assert_eq!(page.lock().unwrap().shown(node, item), item);
-        // The engine has the bar at the same place of the page.
-        assert!(item.y < 300. && item.y + item.height > 260., "{item:?}");
+        // It opens at the bar as it is seen, not where the bar is on the page.
+        assert!(item.y + item.height > top + 260., "{item:?}");
         let at = seen(&x, f64::from(item.x) + 5., f64::from(item.y - top) + 5.);
         click(&mut x, at);
         assert!(open(&x).is_none() && x.html.link.is_none());

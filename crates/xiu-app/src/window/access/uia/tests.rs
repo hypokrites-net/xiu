@@ -504,7 +504,11 @@ fn each_role_has_its_type_its_patterns_and_its_properties() {
     assert_eq!(looks(&find(&root, "Tabs")), (id::TAB, "Selection".into()));
     let two = step(&find(&root, "Tabs"), win::NavigateDirection_LastChild).unwrap();
     assert_eq!(looks(&two), (id::TAB_ITEM, "SelectionItem".into()));
-    has(&two, id::DESCRIPTION, Value::Text("running".into()));
+    has(
+        &two,
+        id::DESCRIPTION,
+        Value::Text("running, shell://".into()),
+    );
     has(&two, id::IS_SELECTED, Value::Bool(true));
     has(&two, id::POSITION, Value::Int(3));
     has(&two, id::SET_SIZE, Value::Int(3));
@@ -517,7 +521,8 @@ fn each_role_has_its_type_its_patterns_and_its_properties() {
     let new = find(&root, "New tab");
     assert_eq!(looks(&new), (id::BUTTON, "Invoke".into()));
     assert!(property(&new, id::TOGGLE_STATE).is_none());
-    assert!(property(&new, id::ACCELERATOR).is_none());
+    has(&new, id::ACCELERATOR, Value::Text("Ctrl+Shift+T".into()));
+    assert!(property(&two, id::ACCELERATOR).is_none());
     let document = ask!(root, RootTable.focused()).unwrap().unwrap();
     assert_eq!(looks(&document), (id::DOCUMENT, "Text Text2".into()));
     has(

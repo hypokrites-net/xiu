@@ -1,0 +1,4 @@
+The page renderer in crates/lhtml-* is a copy that tools/sync_renderer.py made of this commit of its own
+repository, which is not public:
+
+7cf774f5e4371621960c3c1d8ed9508eae0dd7b6

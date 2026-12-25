@@ -84,7 +84,7 @@ pub struct DrawReport {
     pub draws: usize,
     /// Atlas binding runs emitted by the page text pipeline.
     pub batches: usize,
-    /// Nonempty opacity groups composited.
+    /// Nonempty groups composited, for their opacity or the polygon that cuts them.
     pub layers: usize,
     pub skipped: Skipped,
     pub atlas_misses: usize,
@@ -138,6 +138,8 @@ fn check_list(list: &DisplayList) -> Result<(), DrawError> {
 const MAX_PIXELS: u64 = 32 * 1024 * 1024;
 const IMAGE_BYTES: u64 = 64 << 20;
 const LAYER_BYTES: u64 = 256 << 20;
+/// Of the polygons in one picture, see `Cut::work`: 30 as large as a screen of 1920 × 1080.
+const CUT_WORK: u64 = 64 << 20;
 const INSTANCE_BYTES: usize = 16 << 20;
 const PAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;

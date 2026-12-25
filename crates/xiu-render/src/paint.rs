@@ -7,6 +7,7 @@ use xiu_core::controls::Chrome;
 use xiu_core::grid::{CellSize, Console as ConsoleSettings, Margins, grid_size};
 use xiu_core::overlay::Moment;
 use xiu_core::shell::{LineKind, View};
+use xiu_draw::outline::Letter;
 #[cfg(test)]
 use xiu_draw::text::Text;
 use xiu_draw::text::{Layer, Quad, RowClear, RowText};
@@ -18,13 +19,15 @@ mod scheme_layer;
 use scheme_layer::SchemeLayer;
 use xiu_term::Term;
 
-use crate::backdrop::Backdrop;
+use crate::backdrop::{Backdrop, VEIL};
 #[cfg(test)]
 use crate::cells::prepare_cells;
 use crate::cells::{CellInstance, CellLayers, CellLook, Grid};
 use crate::console::{Console, Painted, PanelPass, Repaint, row_band, view_damage};
+use crate::glass::Glass;
 use crate::glyphs::{Face, GlyphSource, bitmap_for, console_strike, key_for};
-use crate::tube::TubePass;
+use crate::letters::{Shapes, letter};
+use crate::tube::{Look, TubePass};
 use crate::view_term::ViewTerm;
 use crate::viewport::{Row, RowCache, TermExtras, Viewport};
 use crate::{scene, toggle};
@@ -59,6 +62,17 @@ fn dim_vertices(srgb: bool) -> Vec<f32> {
 /// How much of a scheme is covered under the text.
 fn dim_alpha(srgb: bool) -> f32 {
     if srgb { 0.96 } else { 1.0 - 56.0 / 255.0 }
+}
+
+/// A scheme under a see-through ground: it keeps `share` of its light, less under the text as
+/// in a solid window (`dimmed` 1; 0 without the text), and gets `share` as its alpha in place of
+/// what it wrote there itself. The colour is premultiplied by it, as the whole frame is.
+fn veil_vertices(share: f32, dimmed: f32, srgb: bool) -> Vec<f32> {
+    let kept = (1. - dim_alpha(srgb) * dimmed) * share;
+    [[-1., -1.], [3., -1.], [-1., 3.]]
+        .into_iter()
+        .flat_map(|[x, y]| [x, y, kept, kept, kept, share])
+        .collect()
 }
 
 /// The background.
@@ -344,6 +358,12 @@ struct GlyphFrame<'a> {
     cluster: String,
     skipped: usize,
     full: usize,
+    /// While the text is switched on or off: what keeps the letters' shapes, and the letters of
+    /// the quads resolved since they were last taken.
+    shapes: Option<&'a mut Shapes>,
+    letters: Vec<Letter>,
+    /// A row's height in the console's pixels.
+    line: u16,
     #[cfg(test)]
     lookups: usize,
 }
@@ -361,6 +381,7 @@ impl GlyphFrame<'_> {
         for instance in instances {
             let mut rect = instance.rect;
             rect[1] += row_offset;
+            let mut shaped = (None, [0, self.line], xiu_term::LineSize::Single);
             let placement = if let Some(glyph) = instance.glyph {
                 let grapheme = glyph.visible_text(term, row, preedit, &mut self.cluster);
                 let cell_px = self.raster.glyph_size(single_rect(rect, glyph.size));
@@ -386,7 +407,13 @@ impl GlyphFrame<'_> {
                     },
                 );
                 match resolved {
-                    Resolved::Placed(p) => Some(half_placement(p, glyph.size)),
+                    Resolved::Placed(p) => {
+                        if let Some(shapes) = &mut self.shapes {
+                            let shape = shapes.shape(self.source, grapheme, cell_px, glyph.face);
+                            shaped = (shape, cell_px, glyph.size);
+                        }
+                        Some(half_placement(p, glyph.size))
+                    }
                     Resolved::Full => {
                         self.full += 1;
                         continue;
@@ -399,8 +426,14 @@ impl GlyphFrame<'_> {
             } else {
                 None
             };
+            let rect = self.raster.rect(rect);
+            if self.shapes.is_some() {
+                let (shape, cell, size) = shaped;
+                let kept = letter(rect, instance.tint, placement, shape, cell, size);
+                self.letters.push(kept);
+            }
             quads.push(Quad {
-                rect: self.raster.rect(rect),
+                rect,
                 tint: instance.tint,
                 placement,
             });
@@ -543,6 +576,8 @@ pub struct Painter {
     tube: Option<Moment>,
     /// Made at the first switch.
     tube_pass: Option<TubePass>,
+    /// The text's letters as shapes, made with it.
+    shapes: Option<Shapes>,
     anisotropy: u16,
     max_side: u32,
     pub(crate) submitted: Option<(Camera, HitGrid)>,
@@ -562,6 +597,7 @@ pub struct Painter {
     history: RowCache,
     scrollbar: Option<xiu_core::menu::Rect>,
     tab_bars: bool,
+    pub(crate) row_at: xiu_core::controls::RowAt,
     pub(crate) tab_hits: chrome::TabHits,
     /// The open field's caret in this frame, in surface pixels.
     pub(crate) caret: Option<xiu_core::menu::Rect>,
@@ -574,6 +610,14 @@ pub struct Painter {
     /// schemes ([`Painter::set_schemes`]).
     scheme: SchemeLayer,
     scheme_dim: Option<Backdrop>,
+    /// The ground lets through what is behind the window ([`crate::glass`]); none in a solid
+    /// window, where nothing is drawn or reckoned for it.
+    glass: Option<Glass>,
+    /// Whether a scheme's light could be under the letters when their rows were last prepared.
+    lit: bool,
+    /// What gives a scheme the ground's alpha, made for the first frame that needs it, and the
+    /// strength and dimming it was last prepared for.
+    scheme_veil: Option<(Backdrop, (u8, f32))>,
     /// Xiu's own shapes over the scheme: the four symbols ([`toggle::symbols`]).
     backdrop: Backdrop,
     painted: Option<Painted>,
@@ -613,6 +657,7 @@ impl Painter {
             refresh: true,
             tube: None,
             tube_pass: None,
+            shapes: None,
             anisotropy: 1,
             max_side: device.limits().max_texture_dimension_2d,
             submitted: None,
@@ -630,6 +675,7 @@ impl Painter {
             history: RowCache::default(),
             scrollbar: None,
             tab_bars: false,
+            row_at: Default::default(),
             tab_hits: chrome::TabHits::default(),
             caret: None,
             view_term: Some(Box::default()),
@@ -645,6 +691,9 @@ impl Painter {
                 Schemes::default(),
             ),
             scheme_dim: None,
+            glass: None,
+            lit: false,
+            scheme_veil: None,
             backdrop: Backdrop::new(device, format),
             painted: None,
             warned_full: false,
@@ -676,6 +725,23 @@ impl Painter {
         self.tube = moment.filter(|moment| moment.level < 1.0);
     }
 
+    /// The ground of the window from the next frame on: see-through as `glass` says, or solid.
+    /// The rows are prepared again when it changes: their letters get another ground.
+    pub fn set_glass(&mut self, glass: Option<Glass>) {
+        if self.glass != glass {
+            self.glass = glass;
+            self.painted = None;
+        }
+    }
+
+    /// The colour a frame without a scheme starts from: black, as much of it as the ground has.
+    fn ground(&self) -> wgpu::Color {
+        wgpu::Color {
+            a: self.glass.map_or(1., Glass::share),
+            ..wgpu::Color::BLACK
+        }
+    }
+
     pub fn cell(&self) -> CellSize {
         self.glyphs.cell()
     }
@@ -685,6 +751,16 @@ impl Painter {
             self.tab_bars = shown;
             self.painted = None;
         }
+    }
+
+    /// Whether that moved the row, and the text with it.
+    pub(crate) fn set_row_at(&mut self, at: xiu_core::controls::RowAt) -> bool {
+        let moved = self.row_at != at;
+        if moved {
+            self.row_at = at;
+            self.painted = None;
+        }
+        moved
     }
 
     pub(crate) fn header_margins(&self) -> Margins {
@@ -700,8 +776,10 @@ impl Painter {
         let mut base = self.header_margins();
         if self.tab_bars {
             let row = self.cell().height;
-            base.top = base.top.saturating_add(row);
-            base.bottom = base.bottom.max(row);
+            match self.row_at {
+                xiu_core::controls::RowAt::Bottom => base.bottom = base.bottom.max(row),
+                xiu_core::controls::RowAt::Top => base.top = base.top.saturating_add(row),
+            }
         }
         base
     }
@@ -737,6 +815,11 @@ impl Painter {
         self.glyphs.set_console(&self.settings, self.scale);
         // A different family can still have identical cell dimensions.
         self.painted = None;
+        self.shapes = None;
+        if let Some(switching) = &mut self.tube_pass {
+            // it is bound to the picture the shapes were drawn in
+            switching.forget();
+        }
     }
 
     /// Installs the schemes for this painter and device.
@@ -790,6 +873,8 @@ impl Painter {
             margins,
             scale: self.scale,
             srgb: self.format.is_srgb(),
+            glass: self.glass.filter(|glass| glass.open()),
+            lit: self.lit,
         };
         let size = raster.size;
         let ink_scale = self.scale * raster.glyph_ratio();
@@ -798,17 +883,26 @@ impl Painter {
         }
         self.glyphs.prepare_cells(term.cols() * term.rows());
         self.frame_glyphs.iter_mut().for_each(HashMap::clear);
+        let strike = console_strike(self.glyphs.as_ref(), ink_scale, &self.settings);
+        let all = *repaint == Repaint::All;
+        let mut shapes = self.shapes.as_mut().filter(|_| self.tube.is_some());
+        if let Some(shapes) = &mut shapes {
+            shapes.begin(strike, term.rows(), all);
+        }
         let mut glyphs = GlyphFrame {
             raster,
             device,
             cache,
-            strike: console_strike(self.glyphs.as_ref(), ink_scale, &self.settings),
+            strike,
             source: self.glyphs.as_mut(),
             ascii: [[None; 128]; 4],
             non_ascii: &mut self.frame_glyphs,
             cluster: String::new(),
             skipped: 0,
             full: 0,
+            shapes,
+            letters: Vec::new(),
+            line: (f64::from(grid.cell.height) * raster.y).round() as u16,
             #[cfg(test)]
             lookups: 0,
         };
@@ -868,8 +962,13 @@ impl Painter {
                 &mut self.layers.front,
             );
             let offset = row as f32 * grid.cell.height as f32;
-            let [back, text, mut front] = [&base.back, &base.text, &base.front]
-                .map(|instances| glyphs.resolve(term, Some(source), "", instances, offset));
+            let mut letters: [Vec<Letter>; 3] = Default::default();
+            let mut layers = letters.iter_mut();
+            let [back, text, mut front] = [&base.back, &base.text, &base.front].map(|instances| {
+                let quads = glyphs.resolve(term, Some(source), "", instances, offset);
+                *layers.next().unwrap() = std::mem::take(&mut glyphs.letters);
+                quads
+            });
             front.extend(glyphs.resolve(
                 term,
                 Some(source),
@@ -877,6 +976,10 @@ impl Painter {
                 &self.layers.front,
                 0.,
             ));
+            letters[2].append(&mut glyphs.letters);
+            if let Some(shapes) = &mut glyphs.shapes {
+                shapes.set_row(row, letters);
+            }
             for (rows, mut layer) in updates.iter_mut().zip([back, text, front]) {
                 if local {
                     for quad in &mut layer {
@@ -909,6 +1012,9 @@ impl Painter {
                 size
             };
             cost.bytes += text.upload_rows(device, queue, glyphs.cache, target, term.rows(), rows);
+        }
+        if let Some(shapes) = &mut glyphs.shapes {
+            shapes.upload(device, queue, glyphs.cache, all);
         }
         let (full, skipped) = (glyphs.full, glyphs.skipped);
         #[cfg(test)]
@@ -1031,13 +1137,48 @@ impl Painter {
                 self.recorded.mip_passes = _count;
             }
         }
+        let open = self.glass.is_some_and(Glass::open);
         if scheme.is_none() {
             colour_pass(
                 &mut encoder,
                 "plain background",
                 target,
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                wgpu::LoadOp::Clear(self.ground()),
             );
+        } else if let Some(glass) = self.glass {
+            // In place of the pass that dims a scheme under the text: this one dims it as much,
+            // and gives the whole of it the ground's alpha. While the text is switched on or off
+            // the scheme is dimmed as far as the text is there, and the switch's own pass covers
+            // nothing: that would be more of the ground. Without a see-through ground that pass
+            // dims it, as in any solid window.
+            let dimmed = match self.tube {
+                Some(moment) if open => moment.level as f32,
+                Some(_) => 0.,
+                None => f32::from(u8::from(dim)),
+            };
+            let key = (glass.strength(), dimmed);
+            let srgb = self.format.is_srgb();
+            let (veil, prepared) = self.scheme_veil.get_or_insert_with(|| {
+                let veil = Backdrop::with_blend(device, self.format, VEIL);
+                (veil, (0, 0.))
+            });
+            if *prepared != key {
+                veil.prepare(
+                    device,
+                    queue,
+                    &veil_vertices(glass.share() as f32, dimmed, srgb),
+                );
+                *prepared = key;
+            }
+            let mut pass = colour_pass(
+                &mut encoder,
+                "see-through scheme",
+                target,
+                wgpu::LoadOp::Load,
+            );
+            veil.draw(&mut pass);
+            #[cfg(test)]
+            self.recorded.passes.push("veil");
         } else if dim && self.tube.is_none() {
             // While the text is switched, its own pass dims the scheme, under the lit area only.
             let dimmer = self.scheme_dim.get_or_insert_with(|| {
@@ -1081,7 +1222,7 @@ impl Painter {
         if let (Some(moment), Some(depth)) = (self.tube, &self.depth) {
             let dim = if self.tube_over_page {
                 1.
-            } else if scheme.is_some() {
+            } else if scheme.is_some() && !open {
                 dim_alpha(self.format.is_srgb())
             } else {
                 0.
@@ -1090,11 +1231,24 @@ impl Painter {
             let switching = self
                 .tube_pass
                 .get_or_insert_with(|| TubePass::new(device, self.format));
+            let texels = (console.texture.width(), console.texture.height());
+            let look = Look::at(moment.level, depth.size, self.scale);
+            let mut pressed = None;
+            if let Some(shapes) = self.shapes.as_mut().filter(|shapes| shapes.ready())
+                && look.pressed(&moment.beam, depth.size, self.scale)
+            {
+                let half = look.lit_half(&moment.beam, depth.size, self.scale);
+                let even = Look::even(half);
+                pressed = Some(shapes.press(device, queue, &mut encoder, texels, half, even));
+                #[cfg(test)]
+                self.recorded.passes.push("letters");
+            }
             switching.prepare(
                 device,
                 queue,
                 self.panel.transform(),
-                (&console.view, console.texture.width()),
+                (&console.view, texels.0),
+                pressed,
                 moment,
                 depth.size,
                 self.scale,
@@ -1412,11 +1566,33 @@ impl Painter {
         {
             self.recorded = RecordedFrame::default();
         }
+        if self.tube.is_some() {
+            // The letters are kept as shapes too while the text is switched: every row is given
+            // once at the start, and again when the atlas has put out a glyph one may show.
+            let linear = self.format.is_srgb();
+            let shapes = self
+                .shapes
+                .get_or_insert_with(|| Shapes::new(device, linear));
+            if shapes.stale(glyph_cache) {
+                self.painted = None;
+            }
+        } else if let Some(shapes) = &mut self.shapes
+            && shapes.rest()
+            && let Some(switching) = &mut self.tube_pass
+        {
+            switching.forget();
+        }
         let mut view = Viewport::new(term, *extras);
         if grid.margins.left == self.margins().left {
             view.extras.times = None;
         }
         self.scrollbar = view.scrollbar(term, size, self.cell(), grid.margins, self.scale);
+        // Under a see-through ground a scheme's light counts for what the letters need.
+        let lit = self.glass.is_some_and(Glass::open) && self.scheme.active();
+        if lit != self.lit {
+            self.lit = lit;
+            self.painted = None;
+        }
         let mut repaint = view_damage(
             self.painted.as_ref(),
             term,
@@ -1427,8 +1603,10 @@ impl Painter {
             &mut self.history,
         );
         // Non-integral raster scaling can give adjacent rows different pixel heights.
+        // The shapes of a switched text are kept row by row where they are, and not moved.
         if repaint.scroll() != 0
-            && !raster.row_viewports(grid.margins.top, grid.cell.height, term.rows())
+            && (self.tube.is_some()
+                || !raster.row_viewports(grid.margins.top, grid.cell.height, term.rows()))
         {
             repaint = Repaint::All;
         }

@@ -1,0 +1,25 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<!-- See: a page of more than two windows' height. A dark bar at its start, three sections with a coloured line at the left,
+     each with a heading that is a counted number and a word, and text; a grey line; one last centred line. -->
+<html lang=en>
+<meta charset=utf-8>
+<title>page: long</title>
+<style>
+body { margin: 0; font-size: 8px; line-height: 12px; counter-reset: part }
+header { position: sticky; top: 0; height: 14px; background: #303030 }
+section { margin: 8px 6px; padding-left: 6px; border-left: 3px solid #ffa000 }
+section:nth-of-type(2) { border-color: #40c040 }
+section:nth-of-type(3) { border-color: #4080ff }
+h2 { margin: 0 0 4px; font-size: 12px; line-height: 14px }
+h2::before { counter-increment: part; content: counter(part) " " }
+p { margin: 0 0 6px }
+hr { margin: 0 6px; border: 0; height: 1px; background: #808080 }
+footer { padding: 6px; text-align: center }
+</style>
+<header></header>
+<section><h2>One</h2><p>It starts here and goes on for some lines.</p><p>Then more.</p></section>
+<section><h2>Two</h2><p>In the middle of it all.</p><p>Then more.</p></section>
+<section><h2>Three</h2><p>And so it comes to its end.</p></section>
+<hr>
+<footer>the end</footer>

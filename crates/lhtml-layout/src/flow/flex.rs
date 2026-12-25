@@ -22,7 +22,8 @@ struct Item {
     base: f32,
     measured: f32,
     ratio_width: Option<f32>,
-    balanced_width: Option<f32>,
+    /// The cross size measured in a line's share of a balanced container.
+    balanced: Option<f32>,
     min: f32,
     max: f32,
     extra: f32,
@@ -67,26 +68,44 @@ fn balanced_breaks(
         return None;
     }
     let sizes: Vec<_> = sizes.map(|s| s.max(0.)).collect();
-    let mut count = 1;
-    let mut used = sizes[0];
     let mut breaks = vec![false; n];
-    for (i, &size) in sizes.iter().enumerate().skip(1) {
-        if used + gap + size > limit {
-            breaks[i] = true;
-            count += 1;
-            used = size;
-        } else {
-            used += gap + size;
+    let collect = |width, breaks: &mut [bool]| {
+        let mut count = 1;
+        let mut used = sizes[0];
+        for (split, &size) in breaks[1..].iter_mut().zip(&sizes[1..]) {
+            *split = used + gap + size > width;
+            if *split {
+                count += 1;
+                used = size;
+            } else {
+                used += gap + size;
+            }
         }
-    }
+        count
+    };
+    let count = collect(limit, &mut breaks);
     let lines = count.max(style.flex_line_count as usize).min(n);
     if lines == 1 || lines == n {
         breaks[1..].fill(lines == n);
         return Some(breaks);
     }
-    // Bound both search and storage on untrusted input. For large lists
-    // retain greedy breaks and split existing lines to meet the minimum.
-    if n.saturating_mul(n).saturating_mul(lines) > 4_000_000 {
+    // Bound the exact search below to 2048 candidates per item. For
+    // larger problems minimize the longest line instead. For two lines
+    // that gives the same optimum as squared error. Greedy line
+    // count is monotone in the width, and nonnegative f32 bit patterns
+    // are ordered, so this costs at most 31 passes regardless of n.
+    if lines == 2 || n.saturating_mul(lines) > 2048 {
+        let mut lo = 0;
+        let mut hi = limit.max(0.).to_bits();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if collect(f32::from_bits(mid), &mut breaks) > lines {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut count = collect(f32::from_bits(hi), &mut breaks);
         for split in breaks.iter_mut().skip(1).rev() {
             if count == lines {
                 break;
@@ -132,6 +151,44 @@ fn balanced_breaks(
         }
     }
     Some(breaks)
+}
+
+pub(super) fn balances_unconstrained(s: &ComputedValues) -> bool {
+    s.flex_line_count > 1 && matches!(s.flex_wrap, W::Balance | W::BalanceReverse)
+}
+
+// Flexbox 2 §§9.3, 9.10.1.1. With a minimum line count, even unlimited
+// main space can produce several lines. Size to the largest line sum,
+// counting a gap only between items that stay on the same line.
+pub(super) fn balanced_main_size(s: &ComputedValues, mut items: Vec<(i32, f32)>, gap: f32) -> f32 {
+    items.sort_by_key(|&(order, _)| order);
+    let breaks = balanced_breaks(s, items.iter().map(|&(_, size)| size), f32::INFINITY, gap);
+    let mut longest = 0_f32;
+    let mut used = 0.;
+    for (i, (_, size)) in items.into_iter().enumerate() {
+        if breaks.as_ref().is_some_and(|b| b[i]) {
+            longest = longest.max(used);
+            used = 0.;
+        } else if i > 0 {
+            used += gap;
+        }
+        used += size;
+    }
+    longest.max(used)
+}
+
+// CSS Align §8.1. Row-gap separates rows, column-gap separates columns,
+// independently of the physical direction of the inline axis.
+pub(super) fn axis_gaps(s: &ComputedValues, main: Option<f32>, cross: Option<f32>) -> (f32, f32) {
+    let (along, between) = if s.flex_direction.row() {
+        (s.column_gap, s.row_gap)
+    } else {
+        (s.row_gap, s.column_gap)
+    };
+    (
+        along.resolve(main).unwrap_or_default(),
+        between.resolve(cross).unwrap_or_default(),
+    )
 }
 
 fn visible(items: &[Item]) -> usize {
@@ -234,7 +291,7 @@ fn reflect(pos: f32, size: f32, outer: f32, flip: bool) -> f32 {
 }
 
 impl crate::fragment::FlexStaticAxis {
-    fn alignment(self) -> (A, bool) {
+    pub(crate) fn alignment(self) -> (A, bool) {
         match self.align {
             A::SafeCenter => (A::Center, true),
             A::SafeEnd => (A::End, true),
@@ -505,73 +562,8 @@ fn line_baseline(children: &[Fragment], items: &[Item], row: bool, reverse: bool
 }
 
 impl Layout<'_> {
-    // Project the inline formatter's line metrics onto the horizontal
-    // cross axis. In vertical writing, line-over is on the right even
-    // when successive lines progress from left to right.
-    fn vertical_baseline(&mut self, f: &mut BoxFragment, last: bool, central: bool, basis: f32) -> Option<f32> {
-        let rtl = block_reversed(&f.style);
-        let mut extent = 0.;
-        let mut position = None;
-        for child in f.children.iter() {
-            let Fragment::Line(line) = child else { continue };
-            if crate::inline::is_placeholder_line(line) {
-                continue;
-            }
-            // Atomic inlines contribute their physical width to a vertical
-            // line. Recompute their contribution against the line strut.
-            let atomic = line
-                .children
-                .iter()
-                .filter_map(|child| match child {
-                    Fragment::Box(b) if matches!(b.kind, FragmentKind::InlineBlock | FragmentKind::Replaced) => {
-                        Some(b.margin_box().width)
-                    }
-                    _ => None,
-                })
-                .reduce(f32::max);
-            let (width, from_right) = if let Some(w) = atomic {
-                let (above, below) = self.line_parts(&f.style);
-                if central {
-                    let width = w.max(above + below);
-                    (width, width / 2.)
-                } else {
-                    (above.max(w) + below.max(0.), above.max(w))
-                }
-            } else {
-                let width = line.rect.height;
-                (width, if central { width / 2. } else { line.baseline })
-            };
-            if last || position.is_none() {
-                position = Some(extent + if rtl { from_right } else { width - from_right });
-            }
-            extent += width;
-        }
-        let position = position?;
-        // An auto block size follows the stacked lines, not the text advance.
-        // Change only the item copy, leaving the measured cache entry intact.
-        let s = &f.style;
-        if s.width.is_auto() && s.aspect_ratio.is_none() {
-            let edges = f.padding.horizontal() + f.border.horizontal();
-            let min = resolve_size(s.min_width, Some(basis)).map_or(0., |w| content_size(w, s, edges));
-            let max = content_size(resolve_max(s.max_width, Some(basis)), s, edges);
-            f.content.width = clamp(extent, min, max);
-        }
-        Some(if rtl {
-            f.content.right() - position
-        } else {
-            f.content.x + position
-        })
-    }
-
     // Return the baseline group and its physical offset from the margin edge.
-    fn item_baseline(
-        &mut self,
-        f: &mut BoxFragment,
-        row: bool,
-        align: A,
-        central: bool,
-        basis: f32,
-    ) -> Option<(usize, f32)> {
+    fn item_baseline(&self, f: &BoxFragment, row: bool, align: A, central: bool) -> Option<(usize, f32)> {
         let last = match align {
             A::Baseline => false,
             A::LastBaseline => true,
@@ -584,8 +576,8 @@ impl Layout<'_> {
             } else {
                 f.border_box().bottom()
             }
-        } else if !horizontal && let Some(x) = self.vertical_baseline(f, last, central, basis) {
-            x
+        } else if !horizontal && let Some(x) = super::vertical::edge_column_baseline(&f.children, last, !central) {
+            f.content.x + x
         } else {
             // No parallel line. Synthesize at the center or line-under edge.
             let border = f.border_box();
@@ -615,13 +607,15 @@ impl Layout<'_> {
         self.item_intrinsic_widths(id, height, stretch)
     }
 
-    // Flexbox §9.9.2. Min-content still uses the widest contribution.
-    // For max-content, sum the widest contribution in each collected column.
-    pub(super) fn wrapped_column_width(&mut self, id: BoxId, mut single: f32) -> f32 {
+    // Flexbox 1 §§5.1, 9.9.2. A vertical row has the same physical axes
+    // as a horizontal writing mode's column. Sum the widest contribution
+    // in each collected line, plus only the gaps between lines. Only
+    // columns keep the single-line heuristic for min-content.
+    pub(super) fn wrapped_cross_widths(&mut self, id: BoxId, mut single: (f32, f32)) -> (f32, f32) {
         let tree = self.tree;
         let b = tree.get(id);
         let s = &b.style;
-        if s.flex_direction.row() {
+        if s.flex_direction.row() && s.flex_wrap == W::Nowrap {
             return single;
         }
         let (p, e) = self.table_edges(id, 0.);
@@ -642,14 +636,14 @@ impl Layout<'_> {
         };
         for &child in &b.children {
             if let Some(w) = transferred_min(&tree.get(child).style) {
-                single = single.max(w);
+                single.1 = single.1.max(w);
             }
         }
         if s.flex_wrap == W::Nowrap || b.children.len() < 2 {
             return single;
         }
         let limit = basis.unwrap_or(upper.max(lower));
-        if !limit.is_finite() && (!matches!(s.flex_wrap, W::Balance | W::BalanceReverse) || s.flex_line_count <= 1) {
+        if !limit.is_finite() && !balances_unconstrained(s) {
             return single;
         }
         let mut items = Vec::new();
@@ -666,7 +660,7 @@ impl Layout<'_> {
             let edge = p.vertical() + e.vertical();
             let min = resolve_size(t.min_height, basis).map_or(0., |v| content_size(v, t, edge));
             let max = content_size(resolve_max(t.max_height, basis), t, edge);
-            let width = self.flex_contribution(s, child, basis).1;
+            let (minimum, width) = self.flex_contribution(s, child, basis);
             let margin = margins_auto_zero(t, 0.);
             let h = if let Some(h) = resolve_flex_basis(base, basis, t, edge, margin.vertical()) {
                 h.max(0.)
@@ -681,27 +675,39 @@ impl Layout<'_> {
                     .height
             };
             let outer = clamp(h, min, max) + edge + margin.vertical();
-            items.push((t.order, outer, transferred_min(t).map_or(width, |w| width.max(w))));
+            items.push((
+                t.order,
+                outer,
+                minimum,
+                transferred_min(t).map_or(width, |w| width.max(w)),
+            ));
         }
         items.sort_by_key(|item| item.0);
-        let gap = s.row_gap.resolve(basis).unwrap_or_default();
-        let gutter = s.column_gap.resolve(None).unwrap_or_default();
+        let (gap, gutter) = axis_gaps(s, basis, None);
         let breaks = balanced_breaks(s, items.iter().map(|item| item.1), limit, gap);
-        let (mut total, mut used, mut widest) = (0., 0., 0_f32);
-        for (index, (_, height, width)) in items.into_iter().enumerate() {
+        let mut total = (0., 0.);
+        let mut widest = (0_f32, 0_f32);
+        let mut used = 0.;
+        for (index, (_, height, minimum, width)) in items.into_iter().enumerate() {
             if index != 0 {
                 if breaks.as_ref().map_or(used + gap + height > limit, |b| b[index]) {
-                    total += widest + gutter;
+                    total.0 += widest.0 + gutter;
+                    total.1 += widest.1 + gutter;
                     used = 0.;
-                    widest = 0.;
+                    widest = (0., 0.);
                 } else {
                     used += gap;
                 }
             }
             used += height;
-            widest = widest.max(width);
+            widest.0 = widest.0.max(minimum);
+            widest.1 = widest.1.max(width);
         }
-        single.max(total + widest)
+        if s.flex_direction.row() {
+            single.0 = single.0.max(total.0 + widest.0);
+        }
+        single.1 = single.1.max(total.1 + widest.1);
+        single
     }
 
     // A fixed-layout table with a percentage width can use the available
@@ -844,22 +850,16 @@ impl Layout<'_> {
         let central = matches!(s.writing_mode, WritingMode::VerticalLr | WritingMode::VerticalRl)
             && s.text_orientation != TextOrientation::Sideways;
         let basis = if row { Some(cb.width) } else { cb.height };
-        let (main_gap, cross_gap) = if inline_main {
-            (s.column_gap, s.row_gap)
-        } else {
-            (s.row_gap, s.column_gap)
-        };
-        let gap = main_gap.resolve(basis).unwrap_or_default();
-        let cgap = cross_gap
-            .resolve(if row { cb.height } else { Some(cb.width) })
-            .unwrap_or_default();
+        let (gap, cgap) = axis_gaps(s, basis, if row { cb.height } else { Some(cb.width) });
         // Section 9.2. Collect bases before distributing any free space.
         let mut items = Vec::new();
         let mut wrapped_min = 0_f32;
         // Only reduce the available space for fit-content measurement.
         // Percentage widths and margins still resolve against the container.
-        let column_space = (!row && matches!(s.flex_wrap, W::Balance | W::BalanceReverse) && s.flex_line_count > 1)
-            .then(|| {
+        let line_space = balances_unconstrained(s)
+            .then_some(if row { cb.height } else { Some(cb.width) })
+            .flatten()
+            .map(|cross| {
                 let lines = (s.flex_line_count as usize)
                     .min(
                         b.children
@@ -868,7 +868,7 @@ impl Layout<'_> {
                             .count(),
                     )
                     .max(1);
-                (cb.width - gaps(cgap, lines)).max(0.) / lines as f32
+                (cross - gaps(cgap, lines)).max(0.) / lines as f32
             });
         let mut absolute = Vec::new();
         let mut collapse = false;
@@ -934,7 +934,7 @@ impl Layout<'_> {
                 );
                 if t.aspect_ratio.is_none_or(|r| r.auto)
                     && let BoxKind::Replaced(content) = &child.kind
-                    && let Some(r) = replaced_ratio(content)
+                    && let Some(r) = replaced_ratio(content, t)
                 {
                     return Some(if row { v * r } else { v / r });
                 }
@@ -953,7 +953,8 @@ impl Layout<'_> {
             let redundant = specified == Some(0.)
                 || (!can_shrink && specified.zip(definite).is_some_and(|(cap, base)| base >= cap));
             let mut ratio_width = None;
-            let mut balanced_width = None;
+            let mut balanced = None;
+            let column_flow = super::vertical::sized_in_columns(tree, child);
             let mut captions = 0.;
             let (small, large) = if definite.is_some()
                 && !grid_minimum
@@ -983,7 +984,20 @@ impl Layout<'_> {
                 (size, size)
             } else if row {
                 let (_, min, max) = block_heights(t, cb.height, dy);
-                let h = cross.map(|h| clamp(h, min, max));
+                let mut h = cross;
+                if column_flow
+                    && h.is_none()
+                    && let Some(space) = line_space.or(cb.height)
+                {
+                    // The width of an orthogonal item follows from how far its columns reach.
+                    let (low, high) = self.vertical_inline_sizes(id);
+                    let fit = clamp(space - dy - m.vertical(), low, high);
+                    if line_space.is_some() {
+                        balanced = Some(clamp(fit, min, max));
+                    }
+                    h = Some(fit);
+                }
+                let h = h.map(|h| clamp(h, min, max));
                 let (small, mut large) = self.with_intrinsic_height(id, h, |layout| layout.intrinsic_widths(id));
                 if definite.is_none()
                     && matches!(t.display, Display::Block | Display::FlowRoot)
@@ -994,16 +1008,18 @@ impl Layout<'_> {
                     large = large.max(self.fixed_table_contribution(child, room));
                 }
                 (small, large)
+            } else if column_flow {
+                self.vertical_inline_sizes(id)
             } else {
                 let width = cross
-                    .unwrap_or_else(|| self.shrink_to_fit(id, column_space.unwrap_or(cb.width) - dx - m.horizontal()));
+                    .unwrap_or_else(|| self.shrink_to_fit(id, line_space.unwrap_or(cb.width) - dx - m.horizontal()));
                 let width = clamp(
                     width,
                     resolve_size(t.min_width, Some(cb.width)).map_or(0., |x| content_size(x, t, dx)),
                     content_size(resolve_max(t.max_width, Some(cb.width)), t, dx),
                 );
-                if column_space.is_some() && t.width.is_auto() {
-                    balanced_width = Some(width);
+                if line_space.is_some() && t.width.is_auto() {
+                    balanced = Some(width);
                 }
                 // Cache scalar contributions across ancestor reflows. The item
                 // cache also retains reusable layouts at their measured size.
@@ -1126,7 +1142,7 @@ impl Layout<'_> {
                 base,
                 measured: large,
                 ratio_width,
-                balanced_width,
+                balanced,
                 min,
                 max,
                 extra: edge + margin + captions,
@@ -1234,19 +1250,20 @@ impl Layout<'_> {
                             } else {
                                 None
                             };
-                            (Some(i.target), h)
+                            (Some(i.target), i.balanced.or(h))
                         } else {
                             let w = if t.width.is_auto() {
                                 stretch.then_some((cb.width - margin.horizontal() - dx).max(0.))
                             } else {
                                 None
                             };
-                            (i.balanced_width.or(w), Some(i.target))
+                            (i.balanced.or(w), Some(i.target))
                         };
                         // Reuse the measured layout when flexing preserves its
                         // natural size, including its original ratio basis.
                         let basis = if t.flex_basis.is_auto() { t.height } else { t.flex_basis };
                         let natural = !row
+                            && !super::vertical::flow_box(tree, tree.get(i.id))
                             && (i.ratio_width.is_some() || cb.height.is_none() && t.aspect_ratio.is_none())
                             && resolve_flex_basis(basis, cb.height, t, 0., 0.).is_none()
                             && t.height.is_auto()
@@ -1261,9 +1278,9 @@ impl Layout<'_> {
                         // stretch size while still measuring natural content.
                         let stretch_basis = (natural_height && row && stretch && t.height.is_auto())
                             .then(|| (cb.height.unwrap() - margin.vertical() - dy).max(0.));
-                        let (mut f, cost) = self.flex_item(i.id, cb, width, height, !row, stretch_basis);
+                        let (f, cost) = self.flex_item(i.id, cb, width, height, !row, stretch_basis);
                         if !i.auto[2] && !i.auto[3] {
-                            i.baseline = self.item_baseline(&mut f, row, i.align, central, cb.width);
+                            i.baseline = self.item_baseline(&f, row, i.align, central);
                         }
                         i.fragment = Some((f, cost));
                     }

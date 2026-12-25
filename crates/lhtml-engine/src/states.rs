@@ -5,101 +5,10 @@
 use lhtml_css::properties::{Display, Visibility};
 use lhtml_css::{ElementStates, StateUse, StyleMap};
 use lhtml_dom::{Document, NodeId};
-use lhtml_layout::{BoxFragment, Clips, Fragment, FragmentTree, Scrolled};
-use lhtml_text::TextSystem;
+use lhtml_layout::{BoxFragment, Fragment, FragmentTree};
 
 use crate::DocumentSession;
 use crate::elements::{Input, Key};
-
-/// The node of the last box or text painted at a document point (text counts for its
-/// parent element; hidden boxes are not hit), with the point relative to its box's content
-/// origin. Follows transforms, scroll offsets and clips, as the page is drawn.
-fn hit_box(tree: &FragmentTree, text: &dyn TextSystem, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
-    type Found = Option<(NodeId, f32, f32)>;
-    fn inside(r: lhtml_layout::Rect, x: f32, y: f32) -> bool {
-        x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
-    }
-    // `shown`: whether the point is inside the clips
-    fn walk_box(
-        b: &BoxFragment,
-        text: &dyn TextSystem,
-        at: (f32, f32),
-        moved: Scrolled,
-        (x, y): (f32, f32),
-        shown: Clips<bool>,
-        found: &mut Found,
-    ) {
-        let ((ox, oy), moved) = moved.enter(b, at);
-        let (x, y) = match b.transform_at(ox, oy).map(|t| t.inverse()) {
-            None => (x, y),
-            Some(Some(back)) => back.apply(x, y),
-            Some(None) => return,
-        };
-        let mut inner = shown.around(b);
-        if let Some(n) = b.node
-            && inner
-            && b.style.visibility == Visibility::Visible
-            && inside(b.border_box().translate(ox, oy), x, y)
-        {
-            *found = Some((n, x - ox - b.content.x, y - oy - b.content.y));
-        }
-        inner &= crate::scroll::child_clip(b).is_none_or(|clip| inside(clip.translate(ox, oy), x, y));
-        let (sx, sy) = b.scroll_offset;
-        let origin = (ox + b.content.x - sx, oy + b.content.y - sy);
-        walk(&b.children, text, origin, moved, (x, y), shown.inside(b, inner), found);
-    }
-    fn walk(
-        children: &[Fragment],
-        text: &dyn TextSystem,
-        (ox, oy): (f32, f32),
-        moved: Scrolled,
-        (x, y): (f32, f32),
-        shown: Clips<bool>,
-        found: &mut Found,
-    ) {
-        for f in children {
-            match f {
-                Fragment::Box(b) => walk_box(b, text, (ox, oy), moved, (x, y), shown, found),
-                Fragment::Line(l) => walk(
-                    &l.children,
-                    text,
-                    (ox + l.rect.x, oy + l.rect.y),
-                    moved,
-                    (x, y),
-                    shown,
-                    found,
-                ),
-                Fragment::Text(t) => {
-                    if let Some(n) = t.node
-                        && shown.flow()
-                        && t.style.visibility == Visibility::Visible
-                        && t.hit_regions(text, (ox, oy)).any(|(r, placed)| {
-                            placed.inverse().is_some_and(|back| {
-                                let (x, y) = back.apply(x, y);
-                                inside(r, x, y)
-                            })
-                        })
-                    {
-                        *found = Some((n, x - ox, y - oy));
-                    }
-                }
-            }
-        }
-    }
-    let mut found = None;
-    if let Some(root) = &tree.root {
-        walk_box(
-            root,
-            text,
-            tree.page_origin(),
-            Scrolled::page(tree),
-            (x, y),
-            Clips::new(true),
-            &mut found,
-        );
-    }
-    found
-}
 
 fn element_of(doc: &Document, node: Option<NodeId>) -> Option<NodeId> {
     let n = node?;
@@ -186,24 +95,25 @@ fn takes_text(doc: &Document, n: NodeId) -> bool {
         )
 }
 
-fn point_hit(session: &DocumentSession, text: &dyn TextSystem, x: f32, y: f32) -> Option<NodeId> {
-    if !session.elements.has_widgets() {
-        let (node, x, y) = hit_box(&session.fragments, text, x, y)?;
-        // inside an inline SVG, the topmost painted element; the svg itself elsewhere
-        if let Some(regions) = session.svg_regions.get(&node) {
-            return crate::loading::svg_hit(regions, x, y).or(Some(node));
-        }
-        element_of(&session.document, Some(node))
-    } else {
-        element_of(&session.document, session.elements.hit(x, y))
+fn point_hit(session: &DocumentSession, x: f32, y: f32) -> Option<NodeId> {
+    element_of(&session.document, session.elements.hit(x, y))
+}
+
+impl DocumentSession {
+    /// The element that is painted topmost at a point, in the coordinates of [`Input`]: with
+    /// clips, transforms and `pointer-events` taken into account, and what the viewport holds
+    /// where the host shows it ([`crate::Engine::set_scroll`]). Nothing changes, unlike with a
+    /// pointer move.
+    pub fn element_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        point_hit(self, x, y)
     }
 }
 
 /// A pointer press focuses the nearest focusable element at or above the hit, and
 /// clears focus when there is none (§9.4: shown only for text controls).
-fn pointer_focus(session: &mut DocumentSession, text: &dyn TextSystem, x: f32, y: f32) {
+fn pointer_focus(session: &mut DocumentSession, x: f32, y: f32) {
     let (doc, styles) = (&session.document, &session.styles);
-    let target = point_hit(session, text, x, y).and_then(|n| {
+    let target = point_hit(session, x, y).and_then(|n| {
         std::iter::once(n)
             .chain(doc.ancestors(n))
             .find(|&a| doc.is_element(a) && focusable(doc, styles, a, false))
@@ -215,23 +125,23 @@ fn pointer_focus(session: &mut DocumentSession, text: &dyn TextSystem, x: f32, y
 /// Updates hover, active and focus for one input. `kit_focus` is the lm-* controls' own
 /// focus before the input: on a page with them, they own Tab and clicks, and the state
 /// follows their focus.
-pub(crate) fn track(session: &mut DocumentSession, text: &dyn TextSystem, input: Input, kit_focus: Option<NodeId>) {
+pub(crate) fn track(session: &mut DocumentSession, input: Input, kit_focus: Option<NodeId>) {
     // the kit's own widgets (menus, tabs) keep their focus model; form controls and
     // summaries follow the document's tab order
     let kit = session.elements.has_widgets();
     match input {
-        Input::PointerMove { x, y } => session.states.hover = point_hit(session, text, x, y),
+        Input::PointerMove { x, y } => session.states.hover = point_hit(session, x, y),
         Input::PointerLeave => session.states.hover = None,
         Input::PointerDown { x, y } => {
-            session.states.active = point_hit(session, text, x, y);
+            session.states.active = point_hit(session, x, y);
             if !kit {
-                pointer_focus(session, text, x, y);
+                pointer_focus(session, x, y);
             }
         }
         Input::PointerUp { .. } => session.states.active = None,
-        Input::Pointer { x, y, secondary: false } if !kit => pointer_focus(session, text, x, y),
+        Input::Pointer { x, y, secondary: false } if !kit => pointer_focus(session, x, y),
         // a touch has no hover; the finger only activates
-        Input::TouchStart { x, y, .. } => session.states.active = point_hit(session, text, x, y),
+        Input::TouchStart { x, y, .. } => session.states.active = point_hit(session, x, y),
         Input::TouchEnd { .. } | Input::TouchCancel => session.states.active = None,
         Input::Key(key @ (Key::Tab | Key::BackTab)) if !kit => {
             let order = tab_order(&session.document, &session.styles);

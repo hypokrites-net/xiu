@@ -1,0 +1,217 @@
+{
+ "names": [
+  {"was": "\\b\\w+-\\w+-html's\\b", "now": "The page renderer's"},
+  {"was": "\"\\w+-\\w+-html engine\"", "now": "\"page renderer engine\""}
+ ],
+ "program": [
+  {"file": "lhtml-layout/src/flow/columns.rs", "why": "the lowest Rust that the README promises has no `if let` in the guard of a match", "was": ["            match heights.height.or(room(heights.definite)) {", "                _ if let Some(tracks) = heights.lines() => self.wrap(row, heights, tracks, last),", "                Some(height) if last && heights.fill => self.walk(row, height),", "                _ if last", "                    && heights.fill", "                    && let Some(height) = limit =>", "                {"], "now": ["            let definite = heights.height.or(room(heights.definite));", "            match (heights.lines(), definite, limit) {", "                (Some(tracks), ..) => self.wrap(row, heights, tracks, last),", "                (_, Some(height), _) if last && heights.fill => self.walk(row, height),", "                (_, _, Some(height)) if last && heights.fill => {"]}
+ ],
+ "comments": {
+  "lhtml-css/src/cascade.rs": [
+  {"lines": 2, "was": "e25cac6e4460f91d", "now": ["    /// (document order for the author's; a host's UA sheet after the built-in one)."]},
+  {"lines": 1, "was": "d93e32a6b5d709a2", "now": ["    /// Replaces the presentational hints (a host can turn them off so)."]}
+  ],
+  "lhtml-css/src/hints.rs": [
+  {"lines": 2, "was": "684f8077315f5266", "now": ["//! standard's Rendering section maps them, so that everything draws through one cascade. The hook", "//! is a trait, so a host can turn them off."]}
+  ],
+  "lhtml-css/src/lib.rs": [
+  {"lines": 1, "was": "490da51b3abbaac2", "now": ["//! CSS for the page renderer: from CSS1 to today's modules."]}
+  ],
+  "lhtml-css/src/properties.rs": [
+  {"lines": 3, "was": "b3f1a6c8aaba4599", "now": ["//! appears in [`ComputedValues`]), its parse and compute functions, and its tests. The initial set:", "//! display, the box model (margins, padding, borders, sizes, box-sizing), colours, fonts,", "//! `text-align`, `white-space`, `visibility` and `opacity`."]}
+  ],
+  "lhtml-css/src/selectors.rs": [
+  {"lines": 2, "was": "3bf09cd442e9e016", "now": ["/// through. [`DomElement`] implements it over `lhtml-dom`; a test, or another host, can implement", "/// it over something else."]}
+  ],
+  "lhtml-css/src/stylesheet.rs": [
+  {"lines": 2, "was": "ccdc380d03e37abd", "now": ["    /// An at-rule that adds no rules to the cascade (`@container`, a `@supports` that does not", "    /// hold, ...), kept by name for diagnostics."]},
+  {"lines": 2, "was": "ec4838f701fa632b", "now": ["    /// Properties the sheet uses that the registry does not have, for diagnostics."]}
+  ],
+  "lhtml-display-list/src/lib.rs": [
+  {"lines": 2, "was": "e1aab14399942d50", "now": ["//! painting order, which Xiu draws with wgpu."]},
+  {"lines": 3, "was": "cb533bf11007fe04", "now": ["//!   validated. Every later reader must read the lists of 0.1. 0.3 appends scroll frames and", "//!   sticky boxes, 0.4 fixed boxes, 0.5 groups cut by a polygon."]},
+  {"lines": 4, "was": "8338805e1f366c5e", "now": ["//! - Depend on the rest of the engine: it is the boundary. It needs serde, postcard and sha2 alone.", "//! - Carry pixels or font files: the tables name fonts and images by fingerprint; how the drawer", "//!   gets their bytes is not the list's matter."]},
+  {"lines": 1, "was": "d2c2c345493b75bc", "now": ["//!   transport's (a file system's own checks, say)."]},
+  {"lines": 2, "was": "aab8b4cfab2aa68a", "now": ["/// later reader of major version 0 reads the lists of 0.1."]},
+  {"lines": 3, "was": "0882339de700a50f", "now": ["    /// Font data the engine was handed (a web font, a font that the host brings): the drawer needs", "    /// the same bytes, found by fingerprint, however it gets them."]},
+  {"lines": 2, "was": "b2fc1e85d1e5cfd0", "now": ["    /// Thicken the outlines. By `size / 24` in all, as FreeType's synthetic bold does, is a good", "    /// measure."]},
+  {"lines": 2, "was": "d38ec99e87d4d711", "now": ["    /// through is the drawer's (a browser's white; whatever is behind the page in Xiu's scene)."]}
+  ],
+  "lhtml-dom/src/lib.rs": [
+  {"lines": 1, "was": "de5140a64f5acf04", "now": ["//! The document tree that every other part of the page renderer reads."]},
+  {"lines": 2, "was": "fd389ed79ec68cd9", "now": ["//! - The document's [`QuirksMode`] (the parser chooses it from the DOCTYPE), its URL, its base URL", "//!   (the first `<base href>`), its content type and its encoding's name."]},
+  {"lines": 1, "was": "e0ac8c0919c6031c", "now": ["//! - Run script or keep anything for one: the page renderer has no JavaScript engine, so"]},
+  {"lines": 2, "was": "cd96f4eb8d799828", "now": ["//! - Know how it will be drawn: the same tree can be laid out for a window or read for something", "//!   else."]}
+  ],
+  "lhtml-dom/src/serialize.rs": [
+  {"lines": 1, "was": "7e3d08851262d474", "now": ["/// `noscript` is not among them: the page renderer has no scripting, so its contents are"]}
+  ],
+  "lhtml-engine/src/elements.rs": [
+  {"lines": 2, "was": "8760d9ee69cb3b9c", "now": ["//! Declarative controls: elements that do without scripts what pages of an application need. The", "//! host parses data, performs I/O and owns the address bar. Display strings always become text", "//! nodes."]},
+  {"lines": 1, "was": "938adf529acf9db2", "now": ["/// The host maps its settings to CSS variables. All values have a CSS type."]},
+  {"lines": 2, "was": "468e13da79dab759", "now": ["    /// One of five, matched exactly (`dark`, `paper`, `light`, `graphite`, `midnight`); any other", "    /// is dark."]},
+  {"lines": 3, "was": "040aba62abc70b91", "now": ["/// One API's card. `key` names it for the host's fold memory: the host saves what", "/// [`HostEvent::Fold`] reports and hands it back as `open`."]},
+  {"lines": 1, "was": "b33750cf6d570c0d", "now": ["    /// Shown as a link only when it is an `https:` URL, see `safe_url`."]},
+  {"lines": 1, "was": "6af10f2da6a5cdd2", "now": ["    /// first folded, unless it is the only card)."]},
+  {"lines": 2, "was": "4070bcad02cc2e57", "now": ["/// What a list of API cards draws: a title line, the cards, and a line for when there are none."]},
+  {"lines": 3, "was": "d5d949b334a34c42", "now": ["/// A named icon, a logo's letters, and a data state with its progress. The marks are plain", "/// characters, and each has an accessible name."]},
+  {"lines": 2, "was": "ff29865582179e01", "now": ["    /// A `details` element's open state as the host remembers it; the `open` attribute is left as", "    /// parsed."]},
+  {"lines": 1, "was": "3ba74153db85e349", "now": ["    /// others (see [`parse_address`]); [`crate::Engine::navigate`] reads it back."]},
+  {"lines": 1, "was": "15ca157425bee243", "now": ["    /// The window or the document lost focus: an open menu closes."]},
+  {"lines": 1, "was": "9bf171f85de31d77", "now": ["    /// Drops a touch press that has not finished: a scroll cancels it."]},
+  {"lines": 1, "was": "045719eb8820db51", "now": ["/// The data states, with a mark each."]},
+  {"lines": 2, "was": "f4322640377612ff", "now": ["/// The named icons, with a mark each; any other name is drawn as `plug`."]},
+  {"lines": 1, "was": "e5d35d91147ec2a8", "now": ["/// The state's words, with the percent while backfilling."]},
+  {"lines": 1, "was": "93dc3120fdf83205", "now": ["/// An `https:` URL with nothing that could break out of an attribute."]},
+  {"lines": 3, "was": "157ac9b76848aec2", "now": ["/// The lm-* sheet. Colours fall back to the page's own theme variables (`--panel`, `--accent`,", "/// `--text`) before the light defaults, so a dark page keeps its contrast without defining", "/// `--lm-*`. lm-theme draws nothing."]},
+  {"lines": 5, "was": "19e9f814c3ede797", "now": ["/// The address of a named lm-tabs' tab, as it stands in a link: `#name` for the first tab,", "/// `#name/key` for the others. Only what would break the address is encoded (`%`, `#`, white space", "/// and controls, quotes, angle brackets, backquote); [`parse_address`] decodes the whole address", "/// before it splits it."]},
+  {"lines": 2, "was": "d419009e5531d6ca", "now": ["/// An address read back: decoded, then split at the first `/` into the name and the tab's key", "/// (empty for the first tab)."]},
+  {"lines": 2, "was": "6d7ddcd805c3fed2", "now": ["    /// Selects a tab. `None` when it was selected already (nothing changes, no event); otherwise", "    /// the address to show, if the lm-tabs has a name."]},
+  {"lines": 1, "was": "57b2865c8619ab2e", "now": ["    /// empty or unknown. The lm-tabs changed, if any."]},
+  {"lines": 1, "was": "f9e0fb79f37bd8f3", "now": ["/// The rule for a theme's name: one of the five names exactly, otherwise dark."]},
+  {"lines": 2, "was": "5517b9820547e954", "now": ["/// popup is kept inside the part of the document on screen: the viewport at the host's scroll", "/// offset."]}
+  ],
+  "lhtml-engine/src/elements/input.rs": [
+  {"lines": 1, "was": "c06ad76b5412dbff", "now": ["/// How long a touch must be held to open a context menu, and how far it may move."]},
+  {"lines": 2, "was": "ada28d16ea6eb8c6", "now": ["    /// A new viewport closes an open menu, but a menu opened by a long press stays when only the", "    /// height changed (the on-screen keyboard's room)."]},
+  {"lines": 1, "was": "a6c94520c3700353", "now": ["                // the button closes its own menu, and opens it under itself"]},
+  {"lines": 1, "was": "a643e2e5ef382853", "now": ["    /// lists and the other tabs are not stops."]},
+  {"lines": 1, "was": "52ec1cfad441a0a9", "now": ["        // Space does not follow a link"]},
+  {"lines": 1, "was": "04df96c0e3be4377", "now": ["            // a tablist moves along Left, Right, Home and End"]},
+  {"lines": 1, "was": "abd66d29c7caa3fa", "now": ["            // a menu along Up, Down, Home and End"]},
+  {"lines": 1, "was": "3780976067b2ce0b", "now": ["                // a scroll closes an open menu, unless a finger is still down"]},
+  {"lines": 1, "was": "9de16223e3cd0efe", "now": ["                // and a scroll cancels a press"]}
+  ],
+  "lhtml-engine/src/lib.rs": [
+  {"lines": 1, "was": "6c1574a448496ef6", "now": ["//!   (Xiu's main thread, say), which would abort the whole process."]},
+  {"lines": 1, "was": "a24ee2c7225d8711", "now": ["//! - Draw: Xiu draws the display list."]},
+  {"lines": 8, "was": "e3ea93e74bf458b2", "now": ["/// Measured on Windows with Rust 1.99 on the deepest trees the limits let through, ten thousand", "/// nested elements cut to 512 levels by the parser: `inline-block`s need about 2.7 MiB in a debug", "/// build and 0.8 MiB in a release build; `div`s, tables and bordered boxes 1.6 and 1.0 MiB; `span`s", "/// 1.0 and 0.3 MiB. This is twelve times the most a debug build needed, which leaves room for", "/// what was not measured (flex, grid, floats). It is reserved, not committed: a page uses what its", "/// depth needs. On wasm32 the engine runs on the module's own stack, which its linker sets (8 MiB", "/// is eight times the most a release build needed)."]},
+  {"lines": 2, "was": "17e5d0eb4f5c05c2", "now": ["/// made (wasm32 has none; a system out of threads), `work` runs on the caller's", "/// thread, whose stack must then be as large (a module's for wasm32 is set when it is linked)."]},
+  {"lines": 1, "was": "c0bc76eaf5d5d325", "now": ["    /// The lm-menu whose popup is open."]},
+  {"lines": 4, "was": "e4d4d9241f95b36c", "now": ["    /// The incremental relayout hook: renders a loaded document for a new viewport without parsing", "    /// or fetching again. It restyles (media queries may change), rebuilds the boxes, relays out", "    /// and repaints, on the engine's own stack."]},
+  {"lines": 1, "was": "c098cb06be6fe6ec", "now": ["            // a new size closes an open menu"]},
+  {"lines": 3, "was": "5d79f376ebc6be53", "now": ["    /// closes an open menu unless a finger is still down, and cancels a touch press, as a wheel", "    /// does. An offset that is not finite is ignored. Only a closing lays out and paints; true when", "    /// a menu closed."]},
+  {"lines": 1, "was": "6cb556de4108b6e2", "now": ["    /// Closes an open menu; false when none was open."]},
+  {"lines": 1, "was": "6fcd61474e29e032", "now": ["    /// Shows the tab an address names, in this form (`#name` for a named"]},
+  {"lines": 2, "was": "16b99ffe19483eed", "now": ["        // Scroll containers take a wheel first, innermost first (css-overscroll-1 §3); the document", "        // gets what is left."]}
+  ],
+  "lhtml-image/src/lib.rs": [
+  {"lines": 1, "was": "e2327f4026136e16", "now": ["//! Images for the page renderer: an image resource's format, its intrinsic size, and its pixels."]},
+  {"lines": 2, "was": "d27cc0066f2b7f96", "now": ["//! - Draw the page or colour-manage (SVG is decoded at its concrete viewport): the display list names an image and", "//!   where it goes; Xiu draws it."]}
+  ],
+  "lhtml-layout/src/box_tree.rs": [
+  {"lines": 2, "was": "45a2b3151a6f553c", "now": ["    /// A block container: the root, `block`, `list-item`, `flow-root`, and tables, flex and grid", "    /// containers, whose style says how they are laid out."]},
+  {"lines": 2, "was": "717e327a21d89c8c", "now": ["    /// An inline-level block container (`inline-block`, `inline-table`, `inline-flex` and", "    /// `inline-grid`)."]},
+  {"lines": 1, "was": "2ae58ffe45f1549b", "now": ["    /// The tree as indented text, one box per line (for tests and diagnostics), walked with a"]}
+  ],
+  "lhtml-layout/src/flow.rs": [
+  {"lines": 1, "was": "4768e0acd9ff22bc", "now": ["        // flow-root, and the containers with a layout of their own, start a new"]}
+  ],
+  "lhtml-layout/src/fragment.rs": [
+  {"lines": 1, "was": "a8dfda4002241cf8", "now": ["    /// The tree as indented text, one fragment per line (for tests and diagnostics), walked with"]}
+  ],
+  "lhtml-layout/src/lib.rs": [
+  {"lines": 1, "was": "a5dadea85a3c210d", "now": ["//! Layout for the page renderer: the styled document's boxes, laid out in a viewport, as a tree"]},
+  {"lines": 1, "was": "2a6e4c8bce97674b", "now": ["//! # State of this crate"]},
+  {"lines": 3, "was": "40c44d2704458f8e", "now": ["//! Normal flow, floats, tables, flex and grid containers, columns, and vertical and right-to-left", "//! text are laid out. Incremental relayout reuses unchanged block measurements on normal-flow pages", "//! only."]}
+  ],
+  "lhtml-paint/src/lib.rs": [
+  {"lines": 1, "was": "a5f5639a99014eab", "now": ["//! Painting for the page renderer: the fragment tree turned into a display list, in CSS 2.1"]},
+  {"lines": 1, "was": "94561762a67337cb", "now": ["//! - Rasterize: the display list goes to whoever draws it, Xiu here."]}
+  ],
+  "lhtml-parse/src/lib.rs": [
+  {"lines": 3, "was": "bb36b42b77000559", "now": ["//! - Run or keep script: there is no script engine, so the scripting flag is always off", "//!   ([`SCRIPTING`]): `<script>` contents are kept as text and never run, and `<noscript>` contents", "//!   are parsed as markup, as in a browser with scripting turned off."]},
+  {"lines": 2, "was": "43a0265973688b84", "now": ["//! and active formatting reconstruction."]},
+  {"lines": 1, "was": "be35713ad405f558", "now": ["/// The parser's scripting flag. The page renderer has no script engine, so it is always"]}
+  ],
+  "lhtml-parse/src/quirks.rs": [
+  {"lines": 3, "was": "b1bcb9f7e14d26ea", "now": ["//! This is how one parser serves HTML 2.0 through the Living Standard: pages written to old", "//! DOCTYPEs, or to none, get quirks mode; XHTML 1.0 and HTML 4.01's transitional and frameset", "//! DOCTYPEs get limited-quirks mode; `<!DOCTYPE html>` gets no-quirks mode."]}
+  ],
+  "lhtml-parse/src/tree_builder.rs": [
+  {"lines": 1, "was": "a5ec18081e5e6ae5", "now": ["//! for its initial mode and adjusted current node."]}
+  ],
+  "lhtml-resource/src/lib.rs": [
+  {"lines": 1, "was": "14b3551d532654f6", "now": ["//! Resources for the page renderer: what the engine asks for beyond the document it was handed"]},
+  {"lines": 3, "was": "06b1552253147c86", "now": ["//!   outside it, checked by their text before the disk is touched; not on wasm32),", "//!   [`MemoryResolver`] (resources held in memory: tests, pages bundled with an app) and `data:`", "//!   URLs ([`decode_data_url`])."]},
+  {"lines": 3, "was": "786ebbca75d8edc2", "now": ["//! - Open network connections: no provider here does. One would come behind the same trait, allowed", "//!   by a policy the embedder picks."]},
+  {"lines": 2, "was": "5df7e49c228c53a1", "now": ["/// `file:` URLs inside one folder, and nothing else. Not on wasm32, which has no files."]},
+  {"lines": 1, "was": "fb9db23be80a13ea", "now": ["        // a folder whose name is not Unicode has no `file:` URL"]}
+  ],
+  "lhtml-text/src/cosmic.rs": [
+  {"lines": 4, "was": "b60ef59b9c9564f7", "now": ["//! The text system over cosmic-text 0.19, the version Xiu draws with, so one font stack serves", "//! both: fontdb holds the faces, we match them, harfrust shapes (with cosmic-text's font fallback),", "//! skrifa reads metrics, and swash (cosmic-text's own) rasterizes."]},
+  {"lines": 9, "was": "c30515d21e11769e", "now": ["//! What cosmic-text cannot take is bridged here: it takes one family per run (the CSS list is", "//! matched here first), finds a paragraph's direction from its text (the run is prefixed with a", "//! directional mark), and takes no script or language per run: a run with a language, or a script", "//! other than the one its text suggests, is shaped here through harfrust with both set when its", "//! face covers it, so the face's language system (`locl` and friends) applies. It shapes a variable", "//! face at a weight. We resolve variation coordinates and synthesis for each selected face,", "//! including fallback glyphs, and rasterize directly with swash since cosmic-text's glyph cache", "//! cannot embolden."]},
+  {"lines": 1, "was": "1417f27a02373d11", "now": ["    /// Only the fonts given (font files' bytes): what a system without fonts has, and what tests"]}
+  ],
+  "lhtml-text/src/fixed.rs": [
+  {"lines": 1, "was": "59798bdcabcc9689", "now": ["//! with 0.8em ascent and 0.2em descent. Spaces are blank. A test can use"]},
+  {"lines": 1, "was": "48c5f89c559d247b", "now": ["    /// Deterministic substitutes for the generic families. At 16px the cells are 8px for"]}
+  ],
+  "lhtml-text/src/lib.rs": [
+  {"lines": 2, "was": "abcb73d88702008b", "now": ["//!   script and language, font metrics) and [`GlyphRasterizer`] (a glyph's image, for a rasterizer", "//!   in tests; Xiu draws glyphs itself)."]},
+  {"lines": 1, "was": "aade1ffd3bb3af1f", "now": ["//! - Draw: glyph images go to whoever draws; Xiu rasterizes with its"]},
+  {"lines": 1, "was": "6e80aa8a5efbac95", "now": ["//! the implementation behind the same traits."]},
+  {"lines": 2, "was": "ddba4ce429210926", "now": ["    /// Font data added at run time ([`TextSystem::add_font_data`]: web fonts, fonts that the host", "    /// brings)."]},
+  {"lines": 1, "was": "47e751743c40cb17", "now": []},
+  {"lines": 1, "was": "164ca167e104af90", "now": ["    /// Adds font data (a web font, a font that the host brings); the faces it"]}
+  ],
+  "lhtml-text/src/unicode.rs": [
+  {"lines": 1, "was": "7291e481c5df6b09", "now": ["/// run with a real script. Paired brackets are not matched yet."]}
+  ],
+  "xiu-demos/src/ball_scheme.rs": [
+  {"line": 1, "lines": 6, "was": "8400ca3751f2caf1", "now": ["//! The `ball` scheme: behind the window an invisible cube whose front face is the", "//! window itself, with a padded soccer ball bouncing about inside it under a light that moves in", "//! the cube, on black. The cube shows only where the ball hits it: the grid of lines its faces are", "//! made of lights up there in waves, as a drop of water lights a pond."]},
+  {"line": 37, "lines": 2, "was": "e985772da7bf9cb5", "now": ["/// dimmed while the shell's text is shown over them, so the text stays easy to read (at 0.55,", "/// Mystify's lines' brightest, the text has only 2.4 to 2.9:1 against the ball)."]},
+  {"line": 48, "lines": 2, "was": "d1d2cfbf58410117", "now": ["/// Floats in the ball's uniform: 13 vectors (9 of the ball and its view, then the light, the lamp,", "/// the quality's counts and its weights), then the 32 panels: 720 bytes."]},
+  {"line": 111, "lines": 1, "was": "6aeab2642122ff2d", "now": ["    /// The light moving in the box."]},
+  {"line": 113, "lines": 1, "was": "672cff122b4220be", "now": ["    /// The ball's quality, stepped down when frames run late."]}
+  ],
+  "xiu-demos/src/gpu.rs": [
+  {"line": 1, "lines": 5, "was": "8667c5933457ad33", "now": ["//! What both schemes draw with on the GPU: their parts made inside wgpu error scopes and dropped if", "//! the GPU refuses them ([`OnGpu`]), vertex buffers that grow ([`Growing`]), a uniform buffer with", "//! its bind group ([`uniform`]), and a pipeline blending premultiplied colour ([`pipeline`]). Each", "//! scheme makes only its own parts: nothing of the other's is made, written or drawn."]}
+  ],
+  "xiu-demos/src/lib.rs": [
+  {"line": 1, "lines": 5, "was": "3af3a6bb04c011b6", "now": ["//! Background schemes for Liminal Xiu, the terminal. Xiu compiles it in (a Cargo dependency of its", "//! executable, no JavaScript and nothing loaded at run time) and adds its schemes to its registry", "//! with [`register`]; the shell lists them (`scheme list`) and switches between them (`scheme set", "//! <name>`)."]},
+  {"line": 7, "lines": 3, "was": "fcff9ca2b52c2a7a", "now": ["//! Two schemes, each its own scene, made, moved and drawn only while it is the one chosen:"]},
+  {"line": 11, "lines": 9, "was": "0f9a8ee1406fa4f1", "now": ["//! - `ball` ([`ball_scheme`], the first), a soccer ball that bounces in a cube", "//!   bounded by the window: the cube and its camera ([`space`]), the ball's flight, bounces and", "//!   spin ([`ball`]), its panels ([`telstar`]), its padded shape ([`shape`]), the light moving in", "//!   the cube ([`light`]), the trace's CPU twin ([`trace`]), the quality stepped down when frames", "//!   run late ([`quality`]), the cube's grid and the waves that light it where the ball hits", "//!   ([`ripple`]), and the shaders `ball.wgsl` and `grid.wgsl`;", "//! - `mystify` ([`mystify_scheme`]), Mystify's moving lines ([`mystify`], [`lines`]) and nothing", "//!   else."]},
+  {"line": 50, "lines": 2, "was": "c70f9edc3bbb1d5a", "now": ["/// Adds this plug-in's schemes to Xiu's registry: `ball` first, then `mystify`."]},
+  {"line": 57, "lines": 2, "was": "e2c2c4ca4eae37f3", "now": ["/// Whether the shell's text is shown over the schemes before Xiu first says: hidden."]},
+  {"line": 64, "lines": 5, "was": "20fc1f196853f2d3", "now": ["/// Tells the schemes whether Xiu's text (its terminal overlay) is shown over them: while it is, they keep down what", "/// would make it hard to read (the `ball` scheme's ball and its cube's ripples are dimmed,", "/// [`ball_scheme::BRIGHTNESS_UNDER_TEXT`]; Mystify's lines are kept dim always); while it is hidden, they are drawn at", "/// full brightness. Read at each frame. (xiu-scheme's interface has no word for it: Xiu calls this from its painter", "/// before every frame it draws.)"]},
+  {"line": 81, "lines": 7, "was": "39d3e6f55a573ddd", "now": ["/// Tells the schemes how long the display's refresh is, in seconds, when the host knows it (the monitor's rate); `None`", "/// when it does not. The ball's quality judges late frames against it ([`quality::Quality::set_refresh`]): without it,", "/// frames over budget from the very first are told apart only by a guess (no display slower than 50 Hz). Read at each", "/// step; a value that is not a length is ignored. (Like [`set_text_shown`], outside xiu-scheme's interface.)"]}
+  ],
+  "xiu-demos/src/light.rs": [
+  {"line": 1, "lines": 3, "was": "bf2666c3402a8ced", "now": ["//! The light: one point light, a small bulb, moving slowly inside the box and never drawn: it shows", "//! only in what it does to the ball (`shaders/ball.wgsl` traces its rays)."]},
+  {"line": 56, "lines": 1, "was": "ea6140162bf3255a", "now": ["/// the light arriving is `I / (1 + (d / D0)^2)`, 2.6 at 0.6 window heights."]}
+  ],
+  "xiu-demos/src/lines.rs": [
+  {"line": 1, "lines": 4, "was": "dcd0025a81ad751b", "now": ["//! Thin lines drawn flat on the screen: Mystify's polygons. Each line is a thin quad (two", "//! triangles) built on the CPU in clip space and drawn by one pipeline, blended over what is there:", "//! a few hundred vertices a frame, one buffer written and one draw."]}
+  ],
+  "xiu-demos/src/mystify.rs": [
+  {"line": 1, "lines": 5, "was": "45fafd26a8e50553", "now": ["//! Mystify's moving lines, after Windows' screen saver of that name: Xiu's own take on that style,", "//! nothing of Windows' copied. A few closed polygons of four corners, each corner with its own", "//! velocity, bounce off the surface's edges; each polygon leaves a trail of earlier copies that", "//! fade out, and its colour turns slowly through the hues."]},
+  {"line": 63, "lines": 1, "was": "6ac327228a73bc3e", "now": ["    /// numbers it gives, so the same seed moves the same polygons."]}
+  ],
+  "xiu-demos/src/mystify_scheme.rs": [
+  {"line": 1, "lines": 3, "was": "5baa3651826860ab", "now": ["//! The `mystify` scheme: Mystify's lines across the window and nothing else ([`crate::mystify`],", "//! [`crate::lines`])."]},
+  {"line": 5, "lines": 2, "was": "24460a2c8728bc44", "now": ["//! Its own scene: the polygons from the seed's first numbers, one pipeline and one vertex buffer.", "//! Nothing of the ball is made, moved or drawn here."]},
+  {"line": 9, "lines": 2, "was": "2c55377852d3cdd5", "now": ["//! [`crate::mystify::BRIGHTNESS`], [`crate::mystify::ALPHA`]): only the ball", "//! ([`crate::ball_scheme`]) is dimmed under the text."]},
+  {"line": 48, "lines": 1, "was": "1abae3a186b37a80", "now": ["    /// The scene for `seed`: Mystify's polygons from the seed's first numbers."]}
+  ],
+  "xiu-demos/src/quality.rs": [
+  {"line": 1, "lines": 2, "was": "c9c3837aef456529", "now": ["//! The ball's quality, stepped down when frames run late and back up when they are calm, never with", "//! a visible pop."]},
+  {"line": 7, "lines": 3, "was": "ee6bb2c924731617", "now": ["//! changes only by fading ([`FADE`] seconds): the traced shadow to the terminator alone, the traced", "//! occlusion to the plain shade (from the depth alone, `trace.rs`), the outer horizon pair to", "//! nothing. While a fade runs, the counts that feed it are kept."]},
+  {"line": 49, "lines": 1, "was": "7bbfb94925557b32", "now": ["    /// Samples of the horizon across the seams: 4, 2 (the inner pair) or 0 (the plain shade)."]},
+  {"line": 54, "lines": 2, "was": "8a6a3a498cd40425", "now": ["/// of the scheme's time on the one before (a level between L0 and L1, 40 march turns and 16 shadow", "/// steps, would save under 5%)."]}
+  ],
+  "xiu-demos/src/shaders/ball.wgsl": [
+  {"line": 6, "lines": 1, "was": "44678d983556cbf6", "now": ["// Lit by one point light moving inside the cube (light.rs), and traced per pixel: each"]},
+  {"line": 554, "lines": 3, "was": "a367bd6c1938d4b3", "now": ["    // the occlusion: the plain shade from the depth below the crowns, or the traced horizons across", "    // the seams (faded to the plain shade where the valley is under two pixels, and as the quality", "    // asks); the groove's floor and the stitches darker still, as the seam's material"]}
+  ],
+  "xiu-demos/src/shaders/lines.wgsl": [
+  {"line": 1, "lines": 2, "was": "dac6f4eedef5dc94", "now": ["// Thin lines flat on the screen (lines.rs): each vertex in clip space with its colour, drawn alpha", "// blended."]}
+  ],
+  "xiu-demos/src/trace.rs": [
+  {"line": 1, "lines": 1, "was": "fd13a747ac4ca555", "now": ["//! The ball's rays on the CPU: the twin of `shaders/ball.wgsl`'s trace, in f64 over"]},
+  {"line": 5, "lines": 1, "was": "4c30b134e631ee50", "now": ["//! occlusion, which agrees with the plain shade on average (so fading from one to the other is not"]},
+  {"line": 20, "lines": 3, "was": "431d1d34dbaa819e", "now": ["/// How strongly the traced occlusion darkens (`ao = 1 - K (1 - V)`): set so it agrees with the", "/// plain shade on average over the sphere (physically a valley between pillows rising at 26 degrees", "/// hides only about 5% of the sky; the look asks for more)."]},
+  {"line": 166, "lines": 2, "was": "402b3abdd44973f6", "now": ["    // the pillows' surface, the grooves left out (their floor is the seam's material, darkened by", "    // the plain shade): the valley between two pillows, seen against the sphere's tangent plane"]},
+  {"line": 207, "lines": 1, "was": "6558572e996e6316", "now": ["/// The plain shade, from the shape alone: the deeper below the crowns, the less light reaches."]}
+  ]
+ }
+}

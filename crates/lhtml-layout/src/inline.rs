@@ -11,23 +11,30 @@ use std::sync::Arc;
 use lhtml_css::ComputedValues;
 use lhtml_css::properties::{
     ComputedLineHeight, Direction as CssDirection, Display, EmphasisPosition, EmphasisStyle, Hyphens, LineBreak,
-    NumericSpacing, OverflowWrap, TabSize, TextAlign, TextOrientation, UnicodeBidi, VerticalAlign, WhiteSpace,
-    WordBreak, WritingMode,
+    NumericSpacing, OverflowWrap, TabSize, TextAlign, TextAutospace, TextOrientation, UnicodeBidi, VerticalAlign,
+    WhiteSpace, WordBreak, WritingMode,
 };
+use unicode_segmentation::UnicodeSegmentation;
+
 use lhtml_text::unicode::{
     SOFT_HYPHEN, bidi_runs, break_all_opportunities, breakable_space, grapheme_boundaries, keep_all_opportunities,
     keep_hangul_opportunities, manual_opportunities, normal_opportunities, preserved_space_ends, reorder_line,
     script_runs, soft_hyphen_cluster_map,
 };
 use lhtml_text::{
-    BreakOpportunity, Direction, FontFeature, FontQuery, Script, ShapeRequest, ShapedGlyph, ShapedRun, TABULAR_NUMS,
-    TextSystem, pad_tabular_digits,
+    BreakOpportunity, Direction, FontFeature, FontQuery, Script, ShapeRequest, ShapedGlyph, ShapedRun, TextSystem,
+    pad_tabular_digits,
 };
 
-use crate::box_tree::{BoxId, BoxKind, BoxTree, LayoutBox, collapses_spaces, wraps};
+use crate::Point;
+use crate::box_tree::{BoxId, BoxKind, BoxTree, LayoutBox, collapses_spaces, removes_break, wraps};
 use crate::flow::{Budget, ContainingBlock, Layout, border, margins_auto_zero, padding};
 use crate::fragment::{BoxFragment, Fragment, FragmentKind, LineFragment, TextFragment};
 use crate::{Rect, font_query};
+
+mod shaping;
+pub(crate) use shaping::Joined;
+use shaping::context_of;
 
 // CSS Text Decoration excludes punctuation except these symbol-like characters.
 fn takes_emphasis(c: char) -> bool {
@@ -160,10 +167,63 @@ struct Hyphen {
     run: ShapedRun,
 }
 
+/// What follows a piece of text up to the first break after it.
 #[derive(Clone, Copy, Default)]
 struct Continuation {
+    /// Its width where the first tab in it takes a whole stop interval.
     width: f32,
     hyphen_fit: f32,
+    /// That tab, and the width before it.
+    tab: Option<(f32, Tab)>,
+}
+
+impl Continuation {
+    /// Its width where it starts at `x` on the line: the first tab ends at the next stop, and
+    /// what comes after a stop is as wide at every stop (css-text-3 §4.2).
+    fn at(&self, x: f32) -> f32 {
+        self.width + self.tab.map_or(0., |(lead, tab)| tab.advance(x + lead) - tab.interval)
+    }
+
+    /// This with `width` of text or edges before it.
+    fn after(mut self, width: f32) -> Continuation {
+        self.width += width;
+        if let Some((lead, _)) = &mut self.tab {
+            *lead += width;
+        }
+        self
+    }
+
+    /// This after `piece` of `text` in full, in a font whose zero is `ch` wide.
+    fn after_piece(self, piece: &TextPiece, text: &str, ch: f32) -> Continuation {
+        let next = match piece.tab(text, ch) {
+            Some(tab) => Continuation {
+                width: tab.interval + self.at(0.),
+                tab: Some((0., tab)),
+                ..self
+            },
+            None => self.after(piece.width),
+        };
+        next.after(piece.before)
+    }
+}
+
+/// The stops of a preserved tab (css-text-3 §4.2).
+#[derive(Clone, Copy)]
+struct Tab {
+    interval: f32,
+    /// A stop nearer than this, half the zero's advance, is passed over for the next.
+    least: f32,
+}
+
+impl Tab {
+    fn advance(self, x: f32) -> f32 {
+        let advance = self.interval - x.rem_euclid(self.interval);
+        if advance < self.least - FIT_EPSILON {
+            advance + self.interval
+        } else {
+            advance
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -172,6 +232,8 @@ struct TextPiece {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) width: f32,
+    /// Letter spacing before this piece if it continues a line.
+    before: f32,
     /// The advance of its trailing spaces when they hang at a line's end.
     pub(crate) trailing: f32,
     /// Their `x` from the segment's start, clusters from its start.
@@ -186,17 +248,93 @@ fn hangs_at_line_end(style: &ComputedValues) -> bool {
 }
 
 impl TextPiece {
-    // A cached tab holds the stop interval. Resolve its advance only once
-    // the preceding inlines and the actual line start are known.
-    fn at<'a>(&'a self, text: &str, x: f32, em: f32) -> std::borrow::Cow<'a, Self> {
-        if &text[self.start..self.end] != "\t" || self.width <= 0. {
+    // Move the shaper's end-of-cell advances into the gaps between
+    // clusters. Keep any spacing *inside* an expanded small capital.
+    // A break drops only the gap before the first cluster on the new line.
+    fn track(&mut self, text: &str, style: &ComputedValues, bidi: &ParagraphLevels, id: BoxId) {
+        let slice = &text[self.start..self.end];
+        let base = bidi.starts[&id] + self.start;
+        let spacing = style.letter_spacing;
+        let kept = if hangs_at_line_end(style) {
+            slice.trim_end_matches(hanging_space).len()
+        } else {
+            slice.len()
+        };
+        let mut shift = 0.;
+        let mut trailing = 0.;
+        let mut previous = None;
+        if !self.glyphs.is_sorted_by_key(|g| g.cluster) {
+            self.glyphs.sort_by_key(|g| g.cluster);
+        }
+        if self.glyphs.is_empty()
+            && let Some((i, _)) = slice
+                .char_indices()
+                .find(|(_, c)| *c != SOFT_HYPHEN && !lhtml_text::unicode::zero_width_control(*c))
+        {
+            self.before = bidi.tracking.gap(base, slice, i, None, spacing);
+        }
+        let mut groups = self.glyphs.chunk_by_mut(|a, b| a.cluster == b.cluster).peekable();
+        while let Some(group) = groups.next() {
+            let byte = group[0].cluster as usize;
+            let Some(ch) = slice.get(byte..).and_then(|s| s.chars().next()) else {
+                continue;
+            };
+            if ch != '\t' && lhtml_text::unicode::zero_width_control(ch) {
+                continue;
+            }
+            let gap = bidi.tracking.gap(base, slice, byte, previous, spacing);
+            if previous.replace(byte).is_none() {
+                self.before = gap;
+            } else {
+                shift += gap;
+                if byte >= kept {
+                    trailing += gap;
+                }
+            }
+            for glyph in &mut *group {
+                glyph.x += shift;
+            }
+            let end = groups.peek().map_or(slice.len(), |next| next[0].cluster as usize);
+            if spacing != 0.
+                && ch != '\t'
+                && !lhtml_text::unicode::suppress_tracking(slice, byte..end)
+                && let Some(g) = group.iter_mut().rfind(|g| g.advance != 0. || spacing < 0.)
+            {
+                g.advance -= spacing;
+                shift -= spacing;
+            }
+            if byte >= kept {
+                trailing += group.iter().map(|g| g.advance).sum::<f32>();
+            }
+        }
+        self.width += shift;
+        self.trailing = trailing;
+    }
+
+    fn fit(&self) -> f32 {
+        if self.trailing != 0. && self.width == self.trailing {
+            0.
+        } else {
+            self.before + self.width - self.trailing
+        }
+    }
+
+    /// A cached tab holds the stop interval.
+    fn tab(&self, text: &str, ch: f32) -> Option<Tab> {
+        (&text[self.start..self.end] == "\t" && self.width > 0.).then_some(Tab {
+            interval: self.width,
+            least: ch / 2.,
+        })
+    }
+
+    // Resolve a tab's advance only once the preceding inlines and the actual
+    // line start are known.
+    fn at<'a>(&'a self, text: &str, x: f32, ch: f32) -> std::borrow::Cow<'a, Self> {
+        let Some(stops) = self.tab(text, ch) else {
             return std::borrow::Cow::Borrowed(self);
-        }
+        };
         let mut tab = self.clone();
-        let mut advance = self.width - x.rem_euclid(self.width);
-        if advance < em / 4. {
-            advance += self.width;
-        }
+        let advance = stops.advance(x);
         tab.width = advance;
         if tab.trailing != 0. {
             tab.trailing = advance;
@@ -218,8 +356,14 @@ impl TextPiece {
     // Only a collapsed ASCII space is removed. Other space separators
     // can hang outside the line and still paint their full advance.
     fn collapsed_width(&self, text: &str) -> f32 {
-        if !text[self.start..self.end].ends_with(' ') {
+        let slice = &text[self.start..self.end];
+        if !slice.ends_with(' ') {
             return 0.;
+        }
+        // The separator and its leading gap both disappear. Other
+        // hanging separators still belong to the decorated fragment.
+        if slice.trim_end_matches(hanging_space).len() + 1 == slice.len() {
+            return self.trailing + if slice.len() == 1 { self.before } else { 0. };
         }
         self.glyphs
             .iter()
@@ -233,6 +377,9 @@ impl TextPiece {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FontInfo {
     size: f32,
+    /// The advance of `0`.
+    ch: f32,
+    x_height: f32,
     pub(crate) ascent: f32,
     pub(crate) descent: f32,
     pub(crate) line_gap: f32,
@@ -256,6 +403,8 @@ enum Item {
     /// CSS 2.2 §9.6. Keep the static position in source order without
     /// introducing an advance, an alignment contribution or a break.
     Placeholder(BoxId),
+    /// CSS 2.2 §9.5. A float beside the text of its line, without an advance or a break.
+    Float(BoxId),
     Break(BoxId),
 }
 
@@ -294,7 +443,25 @@ enum Piece {
 /// atomic box or a line break. The fallback ideographic advance is 1em.
 #[derive(Default)]
 struct Autospace {
-    previous: Option<(bool, f32)>,
+    previous: Option<(SpacingClass, f32, TextAutospace)>,
+}
+
+/// What `text-autospace` puts space between (css-text-4 §8.4.1).
+#[derive(Clone, Copy, PartialEq)]
+enum SpacingClass {
+    Ideograph,
+    Letter,
+    Numeral,
+}
+
+impl SpacingClass {
+    fn spaced(self, value: TextAutospace) -> bool {
+        match self {
+            Self::Ideograph => value != TextAutospace::default(),
+            Self::Letter => value.alpha,
+            Self::Numeral => value.numeric,
+        }
+    }
 }
 
 fn autospace_variation_selector(c: char) -> bool {
@@ -309,7 +476,10 @@ impl Autospace {
         };
         let previous = self.previous.take();
         // Vertical upright modes do not insert autospace; sideways-* does (css-text-4).
-        if !style.text_autospace || matches!(style.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr) {
+        let value = style.text_autospace;
+        if value == TextAutospace::default()
+            || matches!(style.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr)
+        {
             return 0.;
         }
         let class = |c: char| {
@@ -317,30 +487,43 @@ impl Autospace {
                 CodePointMapData::<Script>::new().get(c),
                 Script::Han | Script::Hiragana | Script::Katakana
             ) {
-                Some(true)
-            } else if Group::Letter
-                .union(Group::Mark)
-                .union(Group::DecimalNumber)
-                .contains(CodePointMapData::<Gc>::new().get(c))
-            {
-                // Letters, marks and decimal digits that are not wide (css-text-4 §8.4.1).
-                match CodePointMapData::<EastAsianWidth>::new().get(c) {
-                    EastAsianWidth::Wide | EastAsianWidth::Fullwidth => None,
-                    _ => Some(false),
-                }
+                Some(SpacingClass::Ideograph)
             } else {
-                None
+                // Letters, marks and decimal digits that are not wide (css-text-4 §8.4.1).
+                let category = CodePointMapData::<Gc>::new().get(c);
+                let class = if category == Gc::DecimalNumber {
+                    SpacingClass::Numeral
+                } else if Group::Letter.union(Group::Mark).contains(category) {
+                    SpacingClass::Letter
+                } else {
+                    return None;
+                };
+                let wide = matches!(
+                    CodePointMapData::<EastAsianWidth>::new().get(c),
+                    EastAsianWidth::Wide | EastAsianWidth::Fullwidth
+                );
+                (!wide).then_some(class)
             }
         };
         // Accents and variation selectors belong to their base character.
         let accents = CodePointSetData::new::<Diacritic>();
         let skip = |c: char| accents.contains(c) || autospace_variation_selector(c);
-        let last = text.chars().rev().find(|&c| !skip(c));
-        self.previous = last.and_then(class).map(|ideograph| (ideograph, style.font_size));
+        let Some(last) = text.chars().rev().find(|&c| !skip(c)) else {
+            // Nothing but accents: what they belong to is before them, in another box.
+            self.previous = previous;
+            return 0.;
+        };
+        self.previous = class(last).map(|class| (class, style.font_size, value));
         let first = text.chars().find(|&c| !skip(c)).and_then(class);
-        match (previous, first) {
-            (Some((true, size)), Some(false)) => size / 8.,
-            (Some((false, _)), Some(true)) => style.font_size / 8.,
+        let Some(((before, size, other), after)) = previous.zip(first) else {
+            return 0.;
+        };
+        if ![before, after].iter().all(|c| c.spaced(value) && c.spaced(other)) {
+            return 0.;
+        }
+        match (before, after) {
+            (SpacingClass::Ideograph, SpacingClass::Letter | SpacingClass::Numeral) => size / 8.,
+            (SpacingClass::Letter | SpacingClass::Numeral, SpacingClass::Ideograph) => style.font_size / 8.,
             _ => 0.,
         }
     }
@@ -354,10 +537,18 @@ struct Ruby {
     extent: [f32; 2],
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct FirstLineFonts {
+    styles: HashMap<BoxId, Arc<ComputedValues>>,
+    segments: HashMap<BoxId, Rc<Vec<Segment>>>,
+}
+
 /// One line's pieces, before they are placed.
 #[derive(Debug, Default)]
 struct LineSpec {
     pieces: Vec<Piece>,
+    /// Insert between the closing and opening edges of adjacent spans.
+    gaps: Vec<(usize, f32)>,
     ruby: HashMap<BoxId, Ruby>,
     /// The available band in the block, initially as tall as the strut.
     band: Rect,
@@ -375,6 +566,15 @@ struct LineSpec {
     has_content: bool,
     /// Width withheld from wrapping (not from alignment) to balance lines.
     squeeze: f32,
+    first_fonts: Option<Rc<FirstLineFonts>>,
+    /// The `vertical-align` of `::first-line` on the first formatted line.
+    first_align: Option<VerticalAlign>,
+    /// Floats since the last place where the line could break, each with the offset that its
+    /// relatively positioned inline boxes give it.
+    pending: Vec<(BoxId, Point)>,
+    /// Floats that stand beside this line, and those that go below it.
+    beside: Vec<BoxFragment>,
+    below: Vec<(BoxFragment, Point)>,
 }
 
 // The widest run of glyphs between spaces in one text fragment.
@@ -450,6 +650,20 @@ fn kept_content(lines: &[LineFragment], kept: usize) -> usize {
 const MAX_BALANCED_LINES: usize = 10;
 
 impl LineSpec {
+    fn style<'a>(&'a self, tree: &'a BoxTree, id: BoxId) -> &'a Arc<ComputedValues> {
+        self.first_fonts
+            .as_ref()
+            .and_then(|fonts| fonts.styles.get(&id))
+            .unwrap_or(&tree.get(id).style)
+    }
+
+    fn segments<'a>(&'a self, layout: &'a Layout<'_>, id: BoxId) -> &'a Rc<Vec<Segment>> {
+        self.first_fonts
+            .as_ref()
+            .and_then(|fonts| fonts.segments.get(&id))
+            .unwrap_or_else(|| &layout.segments[&id].0)
+    }
+
     fn new(y: f32, width: f32, strut: f32) -> Self {
         Self {
             band: Rect::new(0., y, width, strut),
@@ -468,6 +682,32 @@ impl LineSpec {
                 self.width + min_width,
             );
             self.band = Rect::new(x, y, width, self.band.height);
+        }
+    }
+
+    /// CSS 2.2 §9.5. A float does not break the line: what stands on it is the unbreakable run
+    /// around the float, so this waits for the next place where the line could break. If the
+    /// float then fits beside the content, the line is shortened and its content moves over.
+    /// Otherwise it goes below the line, as do all later ones (§9.5.1 rule 5).
+    fn settle_floats(&mut self, cx: &mut Layout<'_>, cb: ContainingBlock) {
+        for (id, offset) in std::mem::take(&mut self.pending) {
+            if !cx.budget.take(1, 0) {
+                return;
+            }
+            let mut fragment = cx.line_float(id, cb);
+            let content = self.has_content.then_some(self.width - self.trailing);
+            let line = Rect::new(0., self.band.y, cb.width, self.band.height);
+            if self.below.is_empty()
+                && let Some((x, y, width)) = cx.floats.place_beside(&mut fragment, line, content)
+            {
+                if self.has_content {
+                    self.band = Rect::new(x, y, width, self.band.height);
+                }
+                fragment.content = fragment.content.translate(offset.x, offset.y);
+                self.beside.push(fragment);
+            } else {
+                self.below.push((fragment, offset));
+            }
         }
     }
 
@@ -498,7 +738,21 @@ impl LineSpec {
         (self.pieces.split_off(start), width)
     }
 
+    fn add_gap(&mut self, gap: f32) {
+        if gap == 0. || !self.has_content {
+            return;
+        }
+        let mut index = self.pieces.len();
+        while index > 0 && matches!(self.pieces[index - 1], Piece::Start(_) | Piece::Placeholder(_)) {
+            index -= 1;
+        }
+        self.gaps.push((index, gap));
+        self.width += gap;
+        self.trailing += gap;
+    }
+
     fn add_text(&mut self, piece: Piece, text: &TextPiece) {
+        self.add_gap(text.before);
         self.pieces.push(piece);
         self.glyphs += text.glyphs.len();
         self.has_content = true;
@@ -510,7 +764,7 @@ impl LineSpec {
         for (i, piece) in self.pieces.iter().enumerate().rev() {
             match *piece {
                 Piece::Text { id, segment, .. } => {
-                    if let Some(hyphen) = &cx.segments[&id].0[segment].hyphen {
+                    if let Some(hyphen) = self.segments(cx, id)[segment].hyphen.clone() {
                         self.hyphen = Some(i);
                         self.width += hyphen.run.width;
                         self.glyphs += hyphen.run.glyphs.len();
@@ -578,6 +832,23 @@ impl LineSpec {
     }
 }
 
+/// What text that does not wrap adds after its first segment, up to the first break after it. The
+/// white space at its end hangs if nothing follows.
+fn unwrapped_rest(text: &str, segments: &[Segment], next: Continuation, ch: f32) -> Continuation {
+    let hangs = segments
+        .last()
+        .filter(|_| next.width == 0.)
+        .map_or(0., |s| s.whole.trailing);
+    let next = Continuation {
+        width: next.width + next.hyphen_fit - hangs,
+        hyphen_fit: 0.,
+        ..next
+    };
+    segments[1..]
+        .iter()
+        .rfold(next, |next, s| next.after_piece(&s.whole, text, ch))
+}
+
 /// Each group begins at a regular opportunity and may contain emergency breaks.
 fn regular_groups(mut parts: &[TextPiece]) -> impl Iterator<Item = &[TextPiece]> {
     std::iter::from_fn(move || {
@@ -600,6 +871,7 @@ fn collect(tree: &BoxTree, id: BoxId, out: &mut Vec<Item>, ruby: &mut HashMap<Bo
             BoxKind::Text(_) => out.push(Item::Text(child, Boundary::None)),
             BoxKind::LineBreak => out.push(Item::Break(child)),
             _ if b.style.position.is_absolute() => out.push(Item::Placeholder(child)),
+            _ if b.is_float() => out.push(Item::Float(child)),
             BoxKind::Inline | BoxKind::InlinePart { .. } => {
                 out.push(Item::Start(child));
                 collect(tree, child, out, ruby);
@@ -667,6 +939,10 @@ fn inline_items(tree: &BoxTree, id: BoxId) -> (Vec<Item>, HashMap<BoxId, Vec<Box
     let mut items = Vec::new();
     let mut ruby = HashMap::new();
     collect(tree, id, &mut items, &mut ruby);
+    // A drop cap is placed before the first line.
+    if let Some(cap) = tree.drop_caps.get(&id) {
+        items.retain(|item| !matches!(item, Item::Float(b) if b == cap));
+    }
     let mut previous = None;
     // CSS Text 3 §5.3. The shallowest ancestor visited between two
     // pieces of content supplies white-space at their shared boundary.
@@ -683,7 +959,7 @@ fn inline_items(tree: &BoxTree, id: BoxId) -> (Vec<Item>, HashMap<BoxId, Vec<Box
                 common = common.min(ancestors.len() - 1);
                 continue;
             }
-            Item::Placeholder(_) => continue,
+            Item::Placeholder(_) | Item::Float(_) => continue,
             Item::Text(b, ref mut boundary) => {
                 if wraps(&tree.get(ancestors[common]).style) {
                     *boundary = match previous {
@@ -775,21 +1051,77 @@ fn tailored_break(left: char, right: char, style: &ComputedValues) -> bool {
     {
         return false;
     }
-    if b == Lb::ConditionalJapaneseStarter || matches!(right, '\u{301c}' | '\u{30a0}') {
+    let cjk = style.language.as_deref().is_some_and(chinese_or_japanese);
+    if b == Lb::ConditionalJapaneseStarter || cjk && matches!(right, '\u{301c}' | '\u{30a0}') {
         return style.word_break != WordBreak::KeepAll;
     }
+    if style.line_break != LineBreak::Loose {
+        return false;
+    }
+    // Everywhere: before iteration marks, between leaders, and before a hyphen that follows an
+    // ideograph, or a letter that `break-all` treats as one.
+    let ideographic =
+        |class| class == Lb::Ideographic || style.word_break == WordBreak::BreakAll && breaks_as_ideograph(class);
+    if matches!(
+        right,
+        '\u{3005}' | '\u{303b}' | '\u{309d}' | '\u{309e}' | '\u{30fd}' | '\u{30fe}'
+    ) || a == Lb::Inseparable && b == Lb::Inseparable
+        || matches!(right, '\u{2010}' | '\u{2013}') && ideographic(a)
+    {
+        return true;
+    }
+    // In Chinese and Japanese: before centered punctuation and suffixes, and after prefixes.
     let wide = |c| {
         matches!(
             CodePointMapData::<Width>::new().get(c),
-            Width::Wide | Width::Fullwidth | Width::Halfwidth
+            Width::Ambiguous | Width::Wide | Width::Fullwidth
         )
     };
-    style.line_break == LineBreak::Loose
-        && (matches!(right, '\u{3005}' | '\u{303b}' | '\u{309d}'..='\u{309e}' | '\u{30fd}'..='\u{30fe}'
-            | '\u{30fb}' | '\u{ff65}' | '\u{ff1a}' | '\u{ff1b}' | '\u{ff01}' | '\u{ff1f}')
-            || a == Lb::Inseparable && b == Lb::Inseparable
-            || b == Lb::PostfixNumeric && wide(right)
-            || a == Lb::PrefixNumeric && wide(left))
+    cjk && (matches!(
+        right,
+        '\u{30fb}' | '\u{ff65}' | '\u{ff1a}' | '\u{ff1b}' | '\u{ff01}' | '\u{ff1f}' | '\u{203c}' | '\u{2047}'
+            ..='\u{2049}'
+    ) || b == Lb::PostfixNumeric && wide(right)
+        || a == Lb::PrefixNumeric && wide(left))
+}
+
+/// The language of a tag and the script it names, if any. An explicit script overrides the one the
+/// language is usually written in (css-text-3 #writing-system).
+pub(crate) fn language_and_script(tag: &str) -> (&str, Option<&str>) {
+    let mut parts = tag.split('-');
+    let language = parts.next().unwrap_or_default();
+    let script = parts.find(|part| part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()));
+    (language, script)
+}
+
+/// Whether a tag names one of `languages` in the script it is usually written in.
+pub(crate) fn is_language(tag: Option<&str>, languages: &[&str], usual: &str) -> bool {
+    tag.is_some_and(|tag| {
+        let (language, script) = language_and_script(tag);
+        languages.iter().any(|name| language.eq_ignore_ascii_case(name))
+            && script.is_none_or(|script| script.eq_ignore_ascii_case(usual))
+    })
+}
+
+fn chinese_or_japanese(tag: &str) -> bool {
+    let is = |part: &str, names: &[&str]| names.iter().any(|name| part.eq_ignore_ascii_case(name));
+    let (language, script) = language_and_script(tag);
+    match script {
+        Some(script) => is(
+            script,
+            &["Hani", "Hans", "Hant", "Hanb", "Bopo", "Jpan", "Hrkt", "Hira", "Kana"],
+        ),
+        None => is(language, &["zh", "ja"]),
+    }
+}
+
+/// CSS Text §5.2: the classes that `word-break: break-all` treats as ideographs.
+fn breaks_as_ideograph(class: icu_properties::props::LineBreak) -> bool {
+    use icu_properties::props::LineBreak as Lb;
+    matches!(
+        class,
+        Lb::Alphabetic | Lb::Numeric | Lb::ComplexContext | Lb::Ambiguous | Lb::HebrewLetter
+    )
 }
 
 // Break-all may split letter units before a numeric prefix, but a
@@ -820,6 +1152,9 @@ fn text_boundary(left: &str, right: &str, left_style: &ComputedValues, style: &C
             Boundary::None
         };
     }
+    if left.ends_with(SOFT_HYPHEN) && shows_hyphen(left_style) && wraps(left_style) {
+        return Boundary::Hyphen;
+    }
     let opportunities = word_breaks(&joined, style);
     let soft_hyphen = left.ends_with(SOFT_HYPHEN);
     if (!soft_hyphen || left_style.hyphens != Hyphens::None)
@@ -828,11 +1163,7 @@ fn text_boundary(left: &str, right: &str, left_style: &ComputedValues, style: &C
             .binary_search_by_key(&left.len(), |&(offset, _)| offset)
             .is_ok()
     {
-        if soft_hyphen && shows_hyphen(left_style) && wraps(left_style) {
-            Boundary::Hyphen
-        } else {
-            Boundary::Ordinary
-        }
+        Boundary::Ordinary
     } else if effective_overflow_wrap(style) != OverflowWrap::Normal
         && grapheme_boundaries(&joined).binary_search(&left.len()).is_ok()
     {
@@ -910,7 +1241,10 @@ fn clamp_wrap_limit(
                             && (!left.ends_with(SOFT_HYPHEN) || style.hyphens != Hyphens::None)
                             && !(style.word_break == WordBreak::BreakAll && between_prefixes(&t.text, at)))
                 };
-                for cluster in t.glyphs.chunk_by(|a, b| a.cluster == b.cluster) {
+                // a shaper gives the glyphs of right-to-left text from left to right
+                let mut clusters: Vec<_> = t.glyphs.chunk_by(|a, b| a.cluster == b.cluster).collect();
+                clusters.sort_by_key(|cluster| cluster[0].cluster);
+                for cluster in clusters {
                     let at = cluster[0].cluster as usize;
                     if at > 0 && wraps(style) && can_break(at) && fits(t, &t.text[..at], visible) {
                         best = visible;
@@ -947,6 +1281,93 @@ fn clamp_wrap_limit(
     limit
 }
 
+/// A block ellipsis displaces the end of its line in logical order (css-overflow-4 §5), which stands
+/// anywhere on a line of both directions. Moves what goes at `limit` behind the rest, and closes the
+/// rest up: a suffix taken off leaves the order of what is before it (UAX #9 L2).
+fn gather_displaced(
+    line: &mut LineFragment,
+    block: &ComputedValues,
+    limit: f32,
+    edge: impl Fn(f32, f32) -> f32,
+    hyphen: impl FnMut(&TextFragment) -> f32,
+) {
+    // each cluster and atomic inline in logical order: its child, cluster, start and width
+    let mut cells: Vec<(usize, u32, f32, f32)> = Vec::new();
+    for (i, child) in line.children.iter().enumerate() {
+        match child {
+            Fragment::Text(t) => {
+                let own = cells.len();
+                for g in &t.glyphs {
+                    let end = edge(t.rect.x + g.x, g.advance);
+                    cells.push((i, g.cluster, end - g.advance, g.advance));
+                }
+                cells[own..].sort_by_key(|cell| cell.1);
+            }
+            Fragment::Box(b) if b.kind != FragmentKind::Inline && !b.style.position.is_absolute() => {
+                let r = b.margin_box();
+                cells.push((i, 0, edge(r.x, r.width) - r.width, r.width));
+            }
+            _ => {}
+        }
+    }
+    cells.dedup_by(|next, cell| {
+        let same = (next.0, next.1) == (cell.0, cell.1);
+        if same {
+            cell.2 = cell.2.min(next.2);
+            cell.3 += next.3;
+        }
+        same
+    });
+    let turned = cells.windows(2).any(|pair| pair[1].2 < pair[0].2 - 0.01);
+    if !turned || cells.iter().all(|&(_, _, start, width)| start + width <= limit) {
+        return;
+    }
+    let toward_end = edge(1., 0.) - edge(0., 0.);
+    let shift = |line: &mut LineFragment, moves: &[f32]| {
+        for (i, child) in line.children.iter_mut().enumerate() {
+            let by = |cluster| {
+                let at = cells.binary_search_by_key(&(i, cluster), |cell| (cell.0, cell.1));
+                at.map_or(0., |at| moves[at] * toward_end)
+            };
+            match child {
+                Fragment::Text(t) => t.glyphs.iter_mut().for_each(|g| g.x += by(g.cluster)),
+                Fragment::Box(b) => b.content.x += by(0),
+                Fragment::Line(_) => {}
+            }
+        }
+    };
+    let mut at = cells.iter().map(|cell| cell.2).fold(f32::INFINITY, f32::min);
+    let mut moves = Vec::with_capacity(cells.len());
+    for cell in &cells {
+        moves.push(at - cell.2);
+        at += cell.3;
+    }
+    let mut straight = line.clone();
+    shift(&mut straight, &moves);
+    let fit = clamp_wrap_limit(&straight, block, limit, edge, hyphen);
+    let ends = |i: usize| cells[i].2 + moves[i] + cells[i].3;
+    let kept = (0..cells.len()).find(|&i| ends(i) > fit + 0.01).unwrap_or(cells.len());
+    // what goes from before a cluster lets it move up
+    let mut order: Vec<usize> = (0..cells.len()).collect();
+    order.sort_by(|&a, &b| cells[a].2.total_cmp(&cells[b].2));
+    let mut gone = 0.;
+    for i in order {
+        if i < kept {
+            moves[i] = -gone;
+        } else {
+            gone += cells[i].3;
+        }
+    }
+    shift(line, &moves);
+    for child in &mut line.children {
+        if let Fragment::Text(t) = child
+            && let Some(left) = t.glyphs.iter().map(|g| g.x).reduce(f32::min)
+        {
+            set_left(t, t.rect.x + left);
+        }
+    }
+}
+
 /// Whether `text-overflow` cuts the lines of a block that overflow it.
 pub(crate) fn text_overflow_cuts(block: &ComputedValues) -> bool {
     block.text_overflow.marker().is_some() && block.overflow_x.clips()
@@ -970,7 +1391,8 @@ fn avoided_width(
     continuations: &[Continuation],
     avoid: BoxId,
     cb_width: f32,
-    block: &ComputedValues,
+    bidi: &ParagraphLevels,
+    line: &LineSpec,
 ) -> Option<(Boundary, f32)> {
     let tree = cx.tree;
     let mut width = 0.;
@@ -984,7 +1406,7 @@ fn avoided_width(
             Item::Start(b) => width += inline_edges(tree.get(b), cb_width).0,
             Item::End(b) => width += inline_edges(tree.get(b), cb_width).1,
             Item::Break(_) => break,
-            Item::Placeholder(_) => {}
+            Item::Placeholder(_) | Item::Float(_) => {}
             Item::Atomic { id, wrap_before } => {
                 let before = if wrap_before {
                     Boundary::Ordinary
@@ -995,21 +1417,25 @@ fn avoided_width(
                     return None;
                 }
                 autospace = Autospace::default();
-                width += cx.outer_intrinsic_widths(id).1;
-                end = width + next.width;
+                width += bidi.atomic_gap(id) + cx.outer_intrinsic_widths(id).1;
+                end = width + next.at(line.width + width);
             }
             Item::Text(b, before) => {
                 if !boundary.get_or_insert(before).ordinary() {
                     return None;
                 }
-                let style = &tree.get(b).style;
+                let style = line.style(tree, b);
                 let text = text_of(tree, b);
-                let segments = cx.segments(b, block);
-                for segment in segments.iter() {
+                let ch = cx.font_info(style).ch;
+                let mut trailing = 0.;
+                for segment in line.segments(cx, b).iter() {
                     let whole = &segment.whole;
-                    width += autospace.before(&text[whole.start..whole.end], style) + whole.width;
+                    width += autospace.before(&text[whole.start..whole.end], style) + whole.before;
+                    let whole = whole.at(text, line.width + width, ch);
+                    width += whole.width;
+                    trailing = whole.trailing;
                 }
-                end = width + next.width - segments.last().map_or(0., |s| s.whole.trailing);
+                end = width + next.at(line.width + width) - trailing;
             }
         }
     }
@@ -1211,28 +1637,118 @@ fn text_of(tree: &BoxTree, id: BoxId) -> &str {
     }
 }
 
-/// Intersect a line-break segment with the text box's script runs. Each request
-/// has one script and language, while glyph clusters remain relative to the segment.
-fn shape_segment(
-    system: &mut dyn TextSystem,
+// Insert implicit selectors without disturbing explicit presentation sequences
+// or the byte offsets used by line breaking and hit testing.
+fn emoji_selectors(text: &str, mode: &str) -> Option<(String, Vec<u32>)> {
+    use icu_properties::{
+        CodePointSetData,
+        props::{Emoji, EmojiPresentation},
+    };
+    if mode == "normal" {
+        return None;
+    }
+    let mut output = String::new();
+    let mut offsets = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        output.push(c);
+        if CodePointSetData::new::<Emoji>().contains(c) && !matches!(chars.peek(), Some((_, '\u{fe0e}' | '\u{fe0f}'))) {
+            let color =
+                mode == "emoji" || mode == "unicode" && CodePointSetData::new::<EmojiPresentation>().contains(c);
+            output.push(if color { '\u{fe0f}' } else { '\u{fe0e}' });
+        }
+        offsets.resize(output.len(), i as u32);
+    }
+    (output.len() != text.len()).then_some((output, offsets))
+}
+
+fn is_mirrored(c: char) -> bool {
+    use icu_properties::{CodePointMapData, props::BidiMirroringGlyph};
+    !c.is_ascii_alphanumeric()
+        && CodePointMapData::<BidiMirroringGlyph>::new()
+            .get(c)
+            .mirroring_glyph
+            .is_some()
+}
+
+/// Parts `text[range]` at the mirrored characters (UAX #9 L4) that a text system would turn the
+/// wrong way. It finds the levels from the text of the request, the paragraph from all of its own.
+fn mirrored_apart(
     text: &str,
     range: Range<usize>,
+    direction: Direction,
+    levels: &[u8],
+) -> Vec<(Range<usize>, Direction)> {
+    let mut parts = Vec::new();
+    let mut start = range.start;
+    if levels
+        .get(range.clone())
+        .is_some_and(|levels| levels.iter().any(|&level| level != 0))
+    {
+        for run in bidi_runs(&text[range.clone()], Some(direction)) {
+            for (offset, c) in text[range.start + run.range.start..range.start + run.range.end].char_indices() {
+                let at = range.start + run.range.start + offset;
+                if (levels[at] ^ run.level) & 1 == 0 || !is_mirrored(c) {
+                    continue;
+                }
+                if start < at {
+                    parts.push((start..at, direction));
+                }
+                // with the marks on it
+                let cluster = text[at..range.end].graphemes(true).next();
+                start = at + cluster.map_or(c.len_utf8(), str::len);
+                let turned = [Direction::Ltr, Direction::Rtl][usize::from(levels[at] & 1)];
+                parts.push((at..start, turned));
+            }
+        }
+    }
+    if start < range.end {
+        parts.push((start..range.end, direction));
+    }
+    parts
+}
+
+/// Intersect a line-break segment with the text box's script runs. Each request
+/// has one script and language, while glyph clusters remain relative to the segment.
+/// `levels` are the bidi levels of the text where its paragraph has given them.
+#[allow(clippy::too_many_arguments)]
+fn shape_segment(
+    system: &mut dyn TextSystem,
+    (text, levels): (&str, &[u8]),
+    (range, direction): (Range<usize>, Direction),
     scripts: &[(Range<usize>, Script)],
     style: &ComputedValues,
     query: &FontQuery,
     size: f32,
+    context: [&str; 2],
 ) -> ShapedRun {
-    let mut segment = ShapedRun::default();
+    let mut segment = ShapedRun {
+        direction,
+        ..ShapedRun::default()
+    };
     let spacing = style.word_spacing.resolve(Some(style.font_size));
-    let tabular = style.font_variant_numeric.spacing == Some(NumericSpacing::TabularNums);
-    let features: &[FontFeature] = if tabular { &[TABULAR_NUMS] } else { &[] };
+    let settings = style.open_type_features();
+    let tabular =
+        style.font_variant_numeric.spacing == Some(NumericSpacing::TabularNums) && settings.get(b"tnum") != Some(&0);
+    let features: &[_] = &settings
+        .into_iter()
+        .map(|(tag, value)| FontFeature { tag, value })
+        .collect::<Vec<_>>();
     let first = scripts.partition_point(|(r, _)| r.end <= range.start);
-    for (r, script) in &scripts[first..] {
-        if r.start >= range.end {
-            break;
-        }
-        let start = r.start.max(range.start);
-        let source = &text[start..r.end.min(range.end)];
+    let end = scripts.partition_point(|(r, _)| r.start < range.end);
+    let runs = (0..end.saturating_sub(first)).flat_map(|i| {
+        let (r, script) = &scripts[match direction {
+            Direction::Rtl => end - 1 - i,
+            Direction::Ltr => first + i,
+        }];
+        let run = r.start.max(range.start)..r.end.min(range.end);
+        mirrored_apart(text, run, direction, levels)
+            .into_iter()
+            .map(move |(run, direction)| (run, direction, script))
+    });
+    for (r, direction, script) in runs {
+        let start = r.start;
+        let source = &text[r.clone()];
         let filtered;
         let slice = if source.contains(SOFT_HYPHEN) {
             filtered = source.replace(SOFT_HYPHEN, "");
@@ -1243,17 +1759,29 @@ fn shape_segment(
         } else {
             source
         };
+        let presentation = emoji_selectors(slice, style.font_variant_emoji);
         let mut run = system.shape(&ShapeRequest {
-            text: slice,
+            text: presentation.as_ref().map_or(slice, |(text, _)| text),
             font: query,
             size,
-            direction: Direction::Ltr,
+            direction,
             script: Some(*script),
-            language: style.language.as_deref(),
+            language: style.shaping_language(),
             features,
             letter_spacing: style.letter_spacing,
+            context: [
+                if start == range.start { context[0] } else { "" },
+                if r.end == range.end { context[1] } else { "" },
+            ],
             size_adjust: crate::size_adjust(style),
         });
+        if let Some((_, offsets)) = presentation {
+            for g in &mut run.glyphs {
+                if let Some(&offset) = offsets.get(g.cluster as usize) {
+                    g.cluster = offset;
+                }
+            }
+        }
         if !slice.is_ascii() {
             pad_wide_cells(system, &mut run, slice, size, style.letter_spacing);
         }
@@ -1267,11 +1795,12 @@ fn shape_segment(
                             text: &digit,
                             font: query,
                             size,
-                            direction: Direction::Ltr,
+                            direction,
                             script: Some(*script),
-                            language: style.language.as_deref(),
+                            language: style.shaping_language(),
                             features,
                             letter_spacing: style.letter_spacing,
+                            context: [""; 2],
                             size_adjust: crate::size_adjust(style),
                         })
                         .width
@@ -1313,11 +1842,18 @@ impl TextFragment {
         let start = self.text.len() - SOFT_HYPHEN.len_utf8();
         self.text.truncate(start);
         self.text.push_str(&hyphen.text);
+        let x = x + self.style.letter_spacing;
         self.glyphs.extend(hyphen.run.glyphs.iter().map(|glyph| ShapedGlyph {
             cluster: start as u32,
             x: x + glyph.x,
             ..*glyph
         }));
+        if self.style.letter_spacing != 0.
+            && !hyphen.run.glyphs.is_empty()
+            && let Some(glyph) = self.glyphs.last_mut()
+        {
+            glyph.advance -= self.style.letter_spacing;
+        }
         self.rect.width += hyphen.run.width;
     }
 }
@@ -1330,7 +1866,16 @@ fn shape_hyphen(
     font: Option<lhtml_text::FontId>,
 ) -> Hyphen {
     let shape = |system: &mut dyn TextSystem, text: &str| {
-        shape_segment(system, text, 0..text.len(), &script_runs(text), style, query, size)
+        shape_segment(
+            system,
+            (text, &[]),
+            (0..text.len(), Direction::Ltr),
+            &script_runs(text),
+            style,
+            query,
+            size,
+            [""; 2],
+        )
     };
     if let Some(text) = &style.hyphenate_character {
         return Hyphen {
@@ -1338,7 +1883,13 @@ fn shape_hyphen(
             text: text.clone(),
         };
     }
-    let mut text = "\u{2010}";
+    // css-text-4 `hyphenate-character: auto`: the hyphen of the language. Uyghur lengthens the letter before it.
+    let is = |language, script| is_language(style.language.as_deref(), &[language], script);
+    let mut text = match () {
+        _ if is("ug", "Arab") => "\u{640}",
+        _ if is("cr", "Cans") => "\u{1400}",
+        _ => "\u{2010}",
+    };
     let mut run = shape(system, text);
     if run.glyphs.is_empty()
         || run
@@ -1387,12 +1938,17 @@ fn word_separator(ch: char) -> bool {
 }
 
 fn apply_word_spacing(run: &mut ShapedRun, text: &str, spacing: f32) {
-    run.width += space_words(&mut run.glyphs, text, || spacing);
+    run.width += space_clusters(&mut run.glyphs, text, false, || spacing);
 }
 
 /// Insert space after the entire shaped cluster so combining marks keep their
 /// placement. The shaper has already applied letter spacing to its advances.
-fn space_words(glyphs: &mut [ShapedGlyph], text: &str, mut next_spacing: impl FnMut() -> f32) -> f32 {
+fn space_clusters(
+    glyphs: &mut [ShapedGlyph],
+    text: &str,
+    characters: bool,
+    mut next_spacing: impl FnMut() -> f32,
+) -> f32 {
     let mut shift = 0.0;
     for cluster in glyphs.chunk_by_mut(|a, b| a.cluster == b.cluster) {
         for glyph in &mut *cluster {
@@ -1400,7 +1956,7 @@ fn space_words(glyphs: &mut [ShapedGlyph], text: &str, mut next_spacing: impl Fn
         }
         let last = cluster.last_mut().unwrap();
         let first_char = text.get(last.cluster as usize..).and_then(|s| s.chars().next());
-        if first_char.is_some_and(word_separator) {
+        if characters || first_char.is_some_and(word_separator) {
             let spacing = next_spacing();
             last.advance += spacing;
             shift += spacing;
@@ -1442,6 +1998,96 @@ fn additional_breaks(text: &str, style: &ComputedValues) -> Vec<(usize, bool)> {
         .collect()
 }
 
+/// Where the segments of a box's text end, and the breaks inside them that serve only when a
+/// whole segment does not fit. What the font can do with a space is asked of `normal`, so that
+/// the first line and the others number their segments alike.
+fn segment_ends(text: &str, style: &ComputedValues, normal: &ComputedValues) -> (Vec<usize>, Vec<(usize, bool)>) {
+    let opportunities = if style.word_break == WordBreak::KeepAll && wraps(style) {
+        keep_all_opportunities(text)
+    } else if style.word_break == WordBreak::KeepHangul && wraps(style) {
+        keep_hangul_opportunities(text)
+    } else if style.word_break == WordBreak::Manual && wraps(style) {
+        manual_opportunities(text)
+    } else {
+        normal_opportunities(text)
+    };
+    let mut subdivisions = additional_breaks(text, style);
+    let mut ends: Vec<usize> = opportunities
+        .into_iter()
+        .filter(|&(offset, opportunity)| {
+            opportunity == BreakOpportunity::Allowed
+                && offset > 0
+                && offset < text.len()
+                && (!text[..offset].ends_with(SOFT_HYPHEN) || style.hyphens != Hyphens::None)
+                && !(style.word_break == WordBreak::BreakAll && between_prefixes(text, offset))
+        })
+        .map(|(offset, _)| offset)
+        .collect();
+    // A discretionary hyphen is an explicit opportunity even after
+    // a Hebrew letter (where UAX #14 suppresses an ordinary break).
+    if shows_hyphen(style) && wraps(style) {
+        ends.extend(
+            text.match_indices(SOFT_HYPHEN)
+                .map(|(start, _)| start + SOFT_HYPHEN.len_utf8()),
+        );
+    }
+    // A liga lookup may consume a space. Position synthesis likewise depends
+    // on coverage of the entire run. Keep the ordinary breaks available to
+    // split_at_breaks if a line actually needs to wrap.
+    if text.contains(' ')
+        && (normal.font_synthesis_position && normal.font_variant_position != "normal"
+            || normal.font_feature_settings.values().any(|&v| v != 0)
+            || crate::web_settings(normal)
+                .iter()
+                .any(|s| s.features.iter().any(|f| f.value != 0))
+            || normal
+                .font_variant_ligatures
+                .iter()
+                .any(|k| *k != "none" && !k.starts_with("no-")))
+        && collapses_spaces(style.white_space)
+    {
+        ends.retain(|&end| {
+            if text[..end].ends_with(' ') {
+                if wraps(style) {
+                    subdivisions.push((end, true));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        subdivisions.sort_unstable_by_key(|&(offset, regular)| (offset, !regular));
+        subdivisions.dedup_by_key(|p| p.0);
+    }
+    // Isolate tabs for position-dependent measurement. A cut before
+    // a tab is not by itself a soft break.
+    let break_spaces = style.white_space == WhiteSpace::BreakSpaces;
+    if matches!(style.line_break, LineBreak::Normal | LineBreak::Loose) && wraps(style) {
+        for offset in grapheme_boundaries(text) {
+            if let Some((a, b)) = text[..offset].chars().next_back().zip(text[offset..].chars().next())
+                && tailored_break(a, b, style)
+            {
+                ends.push(offset);
+            }
+        }
+    }
+    for (i, c) in text.char_indices() {
+        if c == '\t' {
+            if i > 0 {
+                ends.push(i);
+            }
+            ends.push(i + 1);
+        }
+    }
+    if break_spaces {
+        ends.extend(preserved_space_ends(text));
+    }
+    ends.push(text.len());
+    ends.sort_unstable();
+    ends.dedup();
+    (ends, subdivisions)
+}
+
 /// Subdivide a shaped word at the available breaks, keeping its original kerning and
 /// joining forms. Only a cut through a shaper cluster (e.g. a ligature) needs new glyphs.
 fn split_at_breaks(
@@ -1462,6 +2108,7 @@ fn split_at_breaks(
             start,
             end,
             width: 0.0,
+            before: 0.,
             trailing: 0.0,
             glyphs: Vec::new(),
             regular,
@@ -1513,14 +2160,14 @@ impl Layout<'_> {
             return *info;
         }
 
-        let metrics = self
-            .text
-            .match_font(&font_query(style))
-            .and_then(|font| self.text.metrics(font));
+        let primary = self.text.match_font(&font_query(style));
+        let metrics = primary.and_then(|font| self.text.metrics(font));
         let size = crate::used_font_size(style, metrics);
         let info = match metrics {
             Some(m) => FontInfo {
                 size,
+                ch: m.zero_advance.unwrap_or(0.5) * size,
+                x_height: m.x_height * size,
                 ascent: m.ascent * size,
                 descent: m.descent * size,
                 line_gap: m.line_gap * size,
@@ -1532,6 +2179,8 @@ impl Layout<'_> {
             // no font at all: the fixed system's proportions
             None => FontInfo {
                 size,
+                ch: 0.5 * size,
+                x_height: 0.5 * size,
                 ascent: 0.8 * size,
                 descent: 0.2 * size,
                 line_gap: 0.0,
@@ -1559,68 +2208,37 @@ impl Layout<'_> {
     }
 
     /// A text box's segments, shaped once per layout run.
-    fn segments(&mut self, id: BoxId, block: &ComputedValues) -> Rc<Vec<Segment>> {
+    fn segments(&mut self, id: BoxId, block: &ComputedValues, bidi: Option<&ParagraphLevels>) -> Rc<Vec<Segment>> {
         if let Some((segments, truncated)) = self.segments.get(&id) {
             // The measurement that shaped this prefix may have been discarded.
             self.budget.truncated |= *truncated;
             return segments.clone();
         }
+        let (segments, truncated) = self.shape_segments(id, block, &self.tree.get(id).style, bidi);
+        self.segments.insert(id, (segments.clone(), truncated));
+        segments
+    }
+
+    fn shape_segments(
+        &mut self,
+        id: BoxId,
+        block: &ComputedValues,
+        style: &Arc<ComputedValues>,
+        bidi: Option<&ParagraphLevels>,
+    ) -> (Rc<Vec<Segment>>, bool) {
         let tree = self.tree;
         let text = text_of(tree, id);
-        let style = tree.get(id).style.clone();
-        let query = font_query(&style);
-        let size = self.font_info(&style).size;
+        let levels = bidi.map_or(&[][..], |bidi| &bidi.levels[bidi.starts[&id]..]);
+        let normal = &tree.get(id).style;
+        let query = font_query(style);
+        let size = self.font_info(style).size;
         let scripts = script_runs(text);
         // preserved spaces at a line's end hang except under break-spaces and pre
-        let hangs = hangs_at_line_end(&style);
-        let opportunities = if style.word_break == WordBreak::KeepAll && wraps(&style) {
-            keep_all_opportunities(text)
-        } else if style.word_break == WordBreak::KeepHangul && wraps(&style) {
-            keep_hangul_opportunities(text)
-        } else if style.word_break == WordBreak::Manual && wraps(&style) {
-            manual_opportunities(text)
-        } else {
-            normal_opportunities(text)
-        };
-        let subdivisions = additional_breaks(text, &style);
-        let mut ends: Vec<usize> = opportunities
-            .into_iter()
-            .filter(|&(offset, opportunity)| {
-                opportunity == BreakOpportunity::Allowed
-                    && offset > 0
-                    && offset < text.len()
-                    && (!text[..offset].ends_with(SOFT_HYPHEN) || style.hyphens != Hyphens::None)
-                    && !(style.word_break == WordBreak::BreakAll && between_prefixes(text, offset))
-            })
-            .map(|(offset, _)| offset)
-            .collect();
-        // Isolate tabs for position-dependent measurement. A cut before
-        // a tab is not by itself a soft break.
+        let hangs = hangs_at_line_end(style);
+        let (ends, subdivisions) = segment_ends(text, style, normal);
         let break_spaces = style.white_space == WhiteSpace::BreakSpaces;
-        if matches!(style.line_break, LineBreak::Normal | LineBreak::Loose) && wraps(&style) {
-            for offset in grapheme_boundaries(text) {
-                if let Some((a, b)) = text[..offset].chars().next_back().zip(text[offset..].chars().next())
-                    && tailored_break(a, b, &style)
-                {
-                    ends.push(offset);
-                }
-            }
-        }
-        for (i, c) in text.char_indices() {
-            if c == '\t' {
-                if i > 0 {
-                    ends.push(i);
-                }
-                ends.push(i + 1);
-            }
-        }
         let mut after_space = false;
-        if break_spaces {
-            ends.extend(preserved_space_ends(text));
-        }
-        ends.push(text.len());
-        ends.sort_unstable();
-        ends.dedup();
+        let mut joined = self.joined.remove(&id).unwrap_or_default();
         let mut segments = Vec::with_capacity(ends.len());
         let mut start = 0;
         let mut tab_run = None;
@@ -1636,12 +2254,13 @@ impl Layout<'_> {
                         let metrics = self.text.match_font(&font).and_then(|id| self.text.metrics(id));
                         let mut space = shape_segment(
                             self.text,
-                            " ",
-                            0..1,
+                            (" ", &[]),
+                            (0..1, Direction::Ltr),
                             &script_runs(" "),
                             block,
                             &font,
                             crate::used_font_size(block, metrics),
+                            [""; 2],
                         );
                         space.width = match style.tab_size {
                             TabSize::Spaces(n) => lhtml_css::clamp_length(n * space.width).max(0.),
@@ -1653,8 +2272,20 @@ impl Layout<'_> {
                         space
                     })
                     .clone()
+            } else if let Some(run) = joined.runs.remove(&start) {
+                run
             } else {
-                shape_segment(self.text, text, start..end, &scripts, &style, &query, size)
+                let context = context_of(text, &(start..end), &joined.context);
+                shape_segment(
+                    self.text,
+                    (text, levels),
+                    (start..end, Direction::Ltr),
+                    &scripts,
+                    style,
+                    &query,
+                    size,
+                    context,
+                )
             };
             let kept = slice.trim_end_matches(hanging_space).len();
             let trailing = if hangs {
@@ -1666,7 +2297,8 @@ impl Layout<'_> {
             } else {
                 0.0
             };
-            let whole = TextPiece {
+            let mut whole = TextPiece {
+                before: 0.,
                 start,
                 end,
                 width: run.width,
@@ -1683,14 +2315,30 @@ impl Layout<'_> {
                 end
             };
             let last = subdivisions[first..].partition_point(|&(offset, _)| offset < limit);
-            let parts = split_at_breaks(&whole, &subdivisions[first..first + last], text, hangs, |range| {
-                shape_segment(self.text, text, range, &scripts, &style, &query, size)
+            let mut parts = split_at_breaks(&whole, &subdivisions[first..first + last], text, hangs, |range| {
+                let context = context_of(text, &range, &joined.context);
+                shape_segment(
+                    self.text,
+                    (text, levels),
+                    (range, Direction::Ltr),
+                    &scripts,
+                    style,
+                    &query,
+                    size,
+                    context,
+                )
             });
-            let hyphen = (wraps(&style) && shows_hyphen(&style) && slice.ends_with(SOFT_HYPHEN)).then(|| {
+            if let Some(bidi) = bidi.filter(|b| !b.tracking.before.is_empty()) {
+                whole.track(text, style, bidi, id);
+                for part in &mut parts {
+                    part.track(text, style, bidi, id);
+                }
+            }
+            let hyphen = (wraps(style) && shows_hyphen(style) && slice.ends_with(SOFT_HYPHEN)).then(|| {
                 let font = whole.glyphs.last().map(|g| g.font);
                 hyphens
                     .entry(font)
-                    .or_insert_with(|| Rc::new(shape_hyphen(self.text, &style, &query, size, font)))
+                    .or_insert_with(|| Rc::new(shape_hyphen(self.text, style, &query, size, font)))
                     .clone()
             });
             if !self.budget.cache(
@@ -1716,16 +2364,72 @@ impl Layout<'_> {
             next_width = segment
                 .whole
                 .regular
-                .then_some(segment.whole.width - segment.whole.trailing + segment.hyphen_fit);
+                .then_some(segment.whole.fit() + segment.hyphen_fit);
         }
-        let segments = Rc::new(segments);
-        self.segments.insert(id, (segments.clone(), start < text.len()));
-        segments
+        (Rc::new(segments), start < text.len())
+    }
+
+    fn first_line_fonts(
+        &mut self,
+        root: BoxId,
+        first: &Arc<ComputedValues>,
+        items: &[Item],
+        bidi: &ParagraphLevels,
+    ) -> Option<Rc<FirstLineFonts>> {
+        if let Some(cached) = self.first_line_fonts.get(&root) {
+            return Some(cached.clone());
+        }
+        let tree = self.tree;
+        let block = &tree.get(root).style;
+        let strut = Arc::new(block.with_first_line_font(block, first, false)?);
+        let mut fonts = FirstLineFonts::default();
+        fonts.styles.insert(root, strut.clone());
+        // CSS Pseudo 4 §2.1. The first line's inherited font takes part in
+        // shaping and wrapping, through the inline boxes that begin on it.
+        let mut stack = vec![(block, strut.clone())];
+        for item in items {
+            let id = match *item {
+                Item::Start(id) | Item::Text(id, _) => id,
+                Item::End(_) => {
+                    stack.pop();
+                    continue;
+                }
+                Item::Break(_) => break,
+                _ => continue,
+            };
+            let (parent, inherited) = stack.last().unwrap();
+            let normal = &tree.get(id).style;
+            let inline = matches!(*item, Item::Start(_));
+            let styled = normal.with_first_line_font(parent, inherited, inline).map(Arc::new);
+            if inline {
+                stack.push((normal, styled.as_ref().unwrap_or(normal).clone()));
+            }
+            if let Some(style) = styled {
+                if !inline {
+                    let (segments, truncated) = self.shape_segments(id, &strut, &style, Some(bidi));
+                    if truncated && segments.len() != self.segments[&id].0.len() {
+                        self.budget.truncated = true;
+                        continue;
+                    }
+                    fonts.segments.insert(id, segments);
+                }
+                fonts.styles.insert(id, style);
+            }
+        }
+        let fonts = Rc::new(fonts);
+        self.first_line_fonts.insert(root, fonts.clone());
+        Some(fonts)
     }
 
     // Use the same start edge for breaking, intrinsic measurement and
     // positioning. A non-empty inline edge prevents punctuation hanging.
-    fn indents(&mut self, style: &ComputedValues, items: &[Item], basis: Option<f32>) -> (f32, f32) {
+    fn indents(
+        &mut self,
+        style: &ComputedValues,
+        items: &[Item],
+        basis: Option<f32>,
+        bidi: Option<&ParagraphLevels>,
+    ) -> (f32, f32) {
         use icu_properties::{CodePointMapData, props::GeneralCategory as G};
         let (length, hanging) = style.text_indent;
         let amount = length.resolve(basis);
@@ -1733,7 +2437,7 @@ impl Layout<'_> {
         if style.hanging_punctuation.first {
             for item in items {
                 match *item {
-                    Item::Placeholder(_) => continue,
+                    Item::Placeholder(_) | Item::Float(_) => continue,
                     Item::Start(id) if inline_edges(self.tree.get(id), basis.unwrap_or(0.)).0 == 0. => continue,
                     Item::Text(id, _) => {
                         let Some(c) = text_of(self.tree, id).chars().next() else {
@@ -1743,7 +2447,7 @@ impl Layout<'_> {
                             CodePointMapData::<G>::new().get(c),
                             G::OpenPunctuation | G::InitialPunctuation | G::FinalPunctuation
                         ) || matches!(c, '"' | '\'' | '\u{3000}');
-                        if opening && let Some(segment) = self.segments(id, style).first() {
+                        if opening && let Some(segment) = self.segments(id, style, bidi).first() {
                             first -= segment
                                 .whole
                                 .glyphs
@@ -1767,7 +2471,7 @@ impl Layout<'_> {
         let b = self.tree.get(reading);
         let text = text_of(self.tree, reading);
         let size = self.font_info(&b.style).size;
-        let run = self.text.shape(&ShapeRequest {
+        let mut run = self.text.shape(&ShapeRequest {
             text,
             font: &font_query(&b.style),
             size,
@@ -1780,8 +2484,18 @@ impl Layout<'_> {
             language: b.style.language.as_deref(),
             features: &[],
             letter_spacing: b.style.letter_spacing,
+            context: [""; 2],
             size_adjust: crate::size_adjust(&b.style),
         });
+        // The reading has no following cell. Center its ink on the base
+        // without counting a gap beyond its final letter.
+        if b.style.letter_spacing != 0.
+            && let Some(g) = run.glyphs.iter_mut().rfind(|g| g.advance != 0.)
+            && !lhtml_text::unicode::suppress_tracking(text, g.cluster as usize..text.len())
+        {
+            g.advance -= b.style.letter_spacing;
+            run.width -= b.style.letter_spacing;
+        }
         TextFragment {
             node: b.node,
             style: b.style.clone(),
@@ -1809,43 +2523,67 @@ impl Layout<'_> {
     /// actual height to find the available width beside floats on the next.
     pub(crate) fn inline_content(&mut self, id: BoxId, cb: ContainingBlock) -> Vec<LineFragment> {
         let style = &self.tree.get(id).style;
-        if !(style.text_wrap_balance && style.text_wrap_mode) || !self.floats.is_empty() {
-            return self.inline_lines(id, cb, 0., true);
+        if !(style.text_wrap_balance && style.text_wrap_mode) {
+            return self.inline_lines(id, cb, &[], true);
         }
+        // Every attempt places the floats anew, but they are laid out once.
+        let floats = self.measure_line_floats(id, cb);
+        let lines = self.balanced_lines(id, cb);
+        for id in floats {
+            self.float_layouts.remove(&id);
+        }
+        lines
+    }
+
+    fn balanced_lines(&mut self, id: BoxId, cb: ContainingBlock) -> Vec<LineFragment> {
+        let style = &self.tree.get(id).style;
+        let placed = self.floats.len();
         let clamp = self.clamp_for(id, style);
         if clamp.is_some_and(|(n, ..)| n >= crate::flow::CLAMP_PROBE / 2) {
             // A `line-clamp: auto` container is choosing its clamp: balance once it has.
             self.balance_deferred = true;
-            return self.inline_lines(id, cb, 0., true);
+            return self.inline_lines(id, cb, &[], true);
         }
         // css-text-4 §6.1 `balance`, after the clamp (css-overflow-4 §4.3): the
         // narrowest wrap width that keeps the kept lines' content on as many lines,
-        // with room for the marker.
+        // with room for the marker. Floats narrow the lines beside them first. A forced break
+        // starts a group of lines with a wrap width of its own.
         let budget = self.budget.clone();
         let mut marker_style = style.clone();
         if let Some((_, owner, _)) = clamp.filter(|&(_, owner, _)| owner != id) {
             Arc::make_mut(&mut marker_style).block_ellipsis = self.tree.get(owner).style.block_ellipsis.clone();
         }
-        let reference = self.inline_lines(id, cb, 0., false);
-        let lines = reference.iter().filter(|l| !is_placeholder_line(l)).count();
-        let kept = clamp.map_or(lines, |(n, ..)| lines.min(n as usize));
-        let content = |cx: &mut Self, mut lines: Vec<LineFragment>, squeeze: f32| {
+        let reference = self.inline_lines(id, cb, &[], false);
+        let lines_wanted = reference.iter().filter(|l| !is_placeholder_line(l)).count();
+        let kept = clamp.map_or(lines_wanted, |(n, ..)| lines_wanted.min(n as usize));
+        let groups: Vec<_> = reference
+            .split_inclusive(|l| l.forced_break)
+            .map(|group| group.iter().filter(|l| !is_placeholder_line(l)).count())
+            .collect();
+        let content = |cx: &mut Self, mut lines: Vec<LineFragment>, squeeze: &[f32]| {
             let count = lines.iter().filter(|l| !is_placeholder_line(l)).count();
             if let Some((n, _, follows)) = clamp
                 && (count > n as usize || (count == n as usize && follows))
+                && let kept = lines
+                    .iter()
+                    .filter(|l| !is_placeholder_line(l))
+                    .take(n.saturating_sub(1) as usize)
+                && let group = kept.filter(|l| l.forced_break).count()
                 && let Some(last) = lines
                     .iter_mut()
                     .filter(|l| !is_placeholder_line(l))
                     .nth((n as usize).saturating_sub(1))
             {
                 let direction = last.direction;
-                cx.clamp_marker(last, cb.width - squeeze, &marker_style, direction);
+                let width = cb.width - squeeze.get(group).copied().unwrap_or(0.);
+                cx.clamp_marker(last, width, &marker_style, direction);
                 // the marker, at the line's end, is no content that a wrap could keep
                 if marker_style.block_ellipsis.as_deref().is_some_and(|m| !m.is_empty()) {
                     last.children.pop();
                 }
             }
-            kept_content(&lines, kept)
+            // An added line may push out one that is empty: its content is not missed.
+            (clamp.is_some() || count <= lines_wanted).then(|| kept_content(&lines, kept))
         };
         // Balancing never breaks inside a word that greedy wrapping kept whole.
         let narrowest = if effective_overflow_wrap(style) == OverflowWrap::Normal {
@@ -1853,29 +2591,57 @@ impl Layout<'_> {
         } else {
             widest_word(&reference)
         };
-        let target = content(self, reference, 0.);
-        let (mut fits, mut over) = (0., (cb.width - narrowest).max(0.) + 0.01);
-        if (2..=MAX_BALANCED_LINES).contains(&kept) && self.floats.is_empty() {
+        let target = content(self, reference, &[]);
+        let mut squeeze = vec![0.; groups.len()];
+        for group in (0..groups.len()).filter(|&i| groups[i] > 1 && kept <= MAX_BALANCED_LINES) {
+            let (mut fits, mut over) = (0., (cb.width - narrowest).max(0.) + 0.01);
             while over - fits > 0.25 {
                 let mid = (fits + over) / 2.;
-                let lines = self.inline_lines(id, cb, mid, false);
-                if content(self, lines, mid) == target {
+                squeeze[group] = mid;
+                self.floats.truncate(placed);
+                let lines = self.inline_lines(id, cb, &squeeze, false);
+                if content(self, lines, &squeeze) == target {
                     fits = mid;
                 } else {
                     over = mid;
                 }
             }
+            squeeze[group] = fits;
         }
         self.budget = budget;
-        self.inline_lines(id, cb, fits, true)
+        self.floats.truncate(placed);
+        self.inline_lines(id, cb, &squeeze, true)
     }
 
-    fn inline_lines(&mut self, id: BoxId, cb: ContainingBlock, squeeze: f32, clamp: bool) -> Vec<LineFragment> {
+    /// `squeeze` is what is withheld from the wrap width in each group of lines that a forced
+    /// break ends, to balance it.
+    fn inline_lines(&mut self, id: BoxId, cb: ContainingBlock, squeeze: &[f32], clamp: bool) -> Vec<LineFragment> {
         let tree = self.tree;
         let (items, ruby) = inline_items(tree, id);
         let block_style = &tree.get(id).style;
-        let continuations = self.word_continuations(&items, cb.width, block_style);
-        let strut = if self.floats.is_empty() {
+        let bidi = ParagraphLevels::new(tree, id, &items);
+        self.join_texts(id, &items, &ruby, Some(&bidi));
+        // Shape in document order, including when a font is first seen in a later span.
+        for item in &items {
+            if let Item::Text(b, _) = item {
+                self.segments(*b, block_style, Some(&bidi));
+            }
+        }
+        let continuations = self.word_continuations(&items, cb.width, None);
+        let mut first_line = tree.first_lines.get(&id);
+        let first_fonts = first_line.and_then(|first| self.first_line_fonts(id, first, &items, &bidi));
+        let first_continuations = first_fonts
+            .as_deref()
+            .map(|fonts| self.word_continuations(&items, cb.width, Some(fonts)));
+        let continuations_for = |line: &LineSpec| {
+            if line.first_fonts.is_some() {
+                first_continuations.as_ref().unwrap()
+            } else {
+                &continuations
+            }
+        };
+        let floating = items.iter().any(|item| matches!(item, Item::Float(_)));
+        let strut = if self.floats.is_empty() && !floating {
             0.0
         } else {
             let (above, below) = self.line_parts(block_style);
@@ -1884,43 +2650,42 @@ impl Layout<'_> {
         let mut atomics = Vec::new();
         let mut open = Vec::new();
         let mut lines = Vec::new();
-        let new_line = |y: f32| LineSpec {
-            squeeze,
+        let new_line = |y: f32, group: usize| LineSpec {
+            squeeze: squeeze.get(group).copied().unwrap_or(0.),
             ..LineSpec::new(y, cb.width, strut)
         };
-        let mut line = new_line(0.);
-        let (first_indent, rest_indent) = self.indents(block_style, &items, Some(cb.width));
+        let mut line = new_line(0., 0);
+        let mut group = 0;
+        line.first_fonts = first_fonts;
+        if line.first_fonts.is_some() && (floating || !self.floats.is_empty()) {
+            let (above, below) = self.line_parts(line.style(tree, id));
+            line.band.height = above + below;
+        }
+        let (first_indent, rest_indent) = self.indents(block_style, &items, Some(cb.width), Some(&bidi));
         line.indent = first_indent;
         line.width = line.indent;
         // P2/P3 apply once per hard-break-delimited paragraph, including
         // when its first strong character is beyond the first soft wrap.
         let mut paragraphs = items.split(|i| matches!(i, Item::Break(_)));
+        let mut paragraph_direction = block_style.direction;
         let mut next_direction = || {
-            if block_style.unicode_bidi != UnicodeBidi::Plaintext {
-                return block_style.direction;
+            if block_style.unicode_bidi == UnicodeBidi::Plaintext {
+                let strong = strong_direction(tree, paragraphs.next().unwrap_or_default());
+                paragraph_direction = strong.unwrap_or(paragraph_direction);
             }
-            let strong = paragraphs
-                .next()
-                .unwrap_or_default()
-                .iter()
-                .find_map(|item| match item {
-                    Item::Text(id, _) => lhtml_text::unicode::paragraph_direction(text_of(tree, *id)),
-                    _ => None,
-                });
-            if strong == Some(Direction::Rtl) {
-                CssDirection::Rtl
-            } else {
-                CssDirection::Ltr
-            }
+            paragraph_direction
         };
+        // Each float comes before the line with this index.
+        let placed = self.floats.len();
+        let mut line_floats: Vec<(usize, BoxFragment)> = Vec::new();
         let mut line_offsets = Vec::new();
         let mut readings = HashMap::new();
-        let bidi = ParagraphLevels::new(tree, &items, block_style);
         let mut direction = next_direction();
         let mut clamp_direction = direction;
         let mut remaining = if clamp { self.clamp_limit(id, block_style) } else { None };
-        let mut first_line = tree.first_lines.get(&id);
         let mut finish = |cx: &mut Self, spec: &mut LineSpec, atomics: &mut Vec<Option<BoxFragment>>| {
+            spec.settle_floats(cx, cb);
+            line_floats.extend(spec.beside.drain(..).map(|b| (lines.len(), b)));
             // CSS 2.2 §9.4.2. Preserve the static positions and their inline
             // containing blocks even when there is no in-flow line box.
             let empty = !spec.has_content
@@ -1932,7 +2697,10 @@ impl Layout<'_> {
                 && !spec.pieces.iter().any(|p| decorated_edge(p, tree, cb.width));
             if empty && !spec.pieces.iter().any(|p| matches!(p, Piece::Placeholder(_))) {
                 open = carried_over(&open, spec);
-                *spec = new_line(spec.band.y);
+                *spec = LineSpec {
+                    first_fonts: spec.first_fonts.take(),
+                    ..new_line(spec.band.y, group)
+                };
                 return true;
             }
             let openings = if spec.forced.is_none() {
@@ -1943,11 +2711,8 @@ impl Layout<'_> {
             if !spec.reserve(&mut cx.budget, tree, &open) {
                 return false;
             }
-            let line_style = if spec.forced.is_some() && !spec.has_content {
-                first_line.unwrap_or(block_style)
-            } else {
-                block_style
-            };
+            spec.first_align = first_line.map(|s| s.vertical_align);
+            let line_style = spec.style(tree, id);
             let mut directed;
             let line_style = if direction != line_style.direction {
                 directed = line_style.clone();
@@ -1990,7 +2755,7 @@ impl Layout<'_> {
                     && style.background_color != lhtml_css::Color::Rgba(lhtml_css::Rgba::TRANSPARENT)
                     && cx.budget.take(1, 0)
                 {
-                    let font = cx.font_info(block_style);
+                    let font = cx.font_info(line_style);
                     fragment.children.insert(
                         0,
                         Fragment::Box(BoxFragment {
@@ -2018,14 +2783,23 @@ impl Layout<'_> {
                     );
                 }
             }
+            for (mut b, offset) in spec.below.drain(..) {
+                let line = Rect::new(0., fragment.rect.bottom(), cb.width, 0.);
+                cx.floats.place_beside(&mut b, line, None);
+                b.content = b.content.translate(offset.x, offset.y);
+                line_floats.push((lines.len() + 1, b));
+            }
             if let Some(id) = spec.forced {
                 // A clearing br advances the next line below matching
                 // floats, including when it is alone on the line.
                 let floor = cx.floats.clear(tree.get(id).style.clear);
-                fragment.rect.height = fragment.rect.height.max(floor - fragment.rect.y);
+                let height = fragment.rect.height;
+                fragment.rect.height = height.max(floor - fragment.rect.y);
+                fragment.cleared = fragment.rect.height - height;
             }
             if empty {
                 fragment.rect.height = 0.0;
+                fragment.cleared = 0.0;
                 fragment.baseline = 0.0;
             }
             // Attach after bidi and clamping. A reading has no independent
@@ -2035,7 +2809,12 @@ impl Layout<'_> {
                     readings.insert(node, reading);
                 }
             }
-            *spec = new_line(fragment.rect.bottom());
+            group += usize::from(spec.forced.is_some());
+            let first_fonts = empty.then(|| spec.first_fonts.take()).flatten();
+            *spec = LineSpec {
+                first_fonts,
+                ..new_line(fragment.rect.bottom(), group)
+            };
             (spec.pieces, spec.width) = openings;
             spec.indent = rest_indent;
             spec.width += rest_indent;
@@ -2045,6 +2824,7 @@ impl Layout<'_> {
             true
         };
         let mut autospace = Autospace::default();
+        let mut relative: Vec<(BoxId, Point)> = Vec::new();
         for (item_index, &item) in items.iter().enumerate() {
             if matches!(item, Item::Atomic { .. } | Item::Break(_)) {
                 autospace = Autospace::default();
@@ -2057,8 +2837,15 @@ impl Layout<'_> {
                     if tree.get(b).style.avoid_wrap_inside
                         && line.has_content
                         && let after = item_index + 1
-                        && let Some((before, width)) =
-                            avoided_width(self, &items[after..], &continuations[after..], b, cb.width, block_style)
+                        && let Some((before, width)) = avoided_width(
+                            self,
+                            &items[after..],
+                            &continuations_for(&line)[after..],
+                            b,
+                            cb.width,
+                            &bidi,
+                            &line,
+                        )
                         && !line.fits(edge + width)
                     {
                         if before == Boundary::Hyphen {
@@ -2070,9 +2857,22 @@ impl Layout<'_> {
                     }
                     line.pieces.push(Piece::Start(b));
                     line.width += edge;
+                    let style = &tree.get(b).style;
+                    if floating && style.position == lhtml_css::properties::Position::Relative {
+                        let (dx, dy) = crate::positioned::relative_offset(style, cb, block_style.direction);
+                        let outer = relative.last().map_or(Point::default(), |r| r.1);
+                        relative.push((
+                            b,
+                            Point {
+                                x: outer.x + dx,
+                                y: outer.y + dy,
+                            },
+                        ));
+                    }
                 }
                 Item::End(b) => {
                     line.pieces.push(Piece::End(b));
+                    relative.pop_if(|r| r.0 == b);
                     let edge = inline_edges(tree.get(b), cb.width).1;
                     line.width += edge;
                     // CSS Text §4.1.3: preserved spaces still end the line (and hang)
@@ -2089,18 +2889,32 @@ impl Layout<'_> {
                     }
                 }
                 Item::Placeholder(b) => line.pieces.push(Piece::Placeholder(b)),
+                Item::Float(b) => {
+                    line.pending
+                        .push((b, relative.last().map_or(Point::default(), |r| r.1)));
+                    if !line.has_content {
+                        line.settle_floats(self, cb);
+                    }
+                }
                 Item::Atomic { id: b, wrap_before } => {
                     if !self.budget.take(1, 0) {
                         return lines;
                     }
                     let fragment = self.atomic(b, cb);
                     let margin = fragment.margin_box();
-                    let advance = margin.width + continuations[item_index].width;
+                    let gap = bidi.atomic_gap(b);
+                    let advance = gap + margin.width;
+                    let next = continuations_for(&line)[item_index];
+                    let advance = advance + next.at(line.width + advance);
+                    if wrap_before {
+                        line.settle_floats(self, cb);
+                    }
                     if wrap_before && line.has_content && !line.fits(advance) && !finish(self, &mut line, &mut atomics)
                     {
                         return lines;
                     }
-                    line.start(self, advance, margin.height);
+                    line.start(self, advance - gap, margin.height);
+                    line.add_gap(gap);
                     line.pieces.push(Piece::Atomic(atomics.len(), b));
                     atomics.push(Some(fragment));
                     line.has_content = true;
@@ -2108,9 +2922,10 @@ impl Layout<'_> {
                     line.trailing = 0.0;
                 }
                 Item::Text(b, before) => {
-                    let style = &tree.get(b).style;
-                    let wrap = wraps(style);
-                    let segments = self.segments(b, block_style);
+                    let wrap = wraps(&tree.get(b).style);
+                    let normal = self.segments[&b].0.clone();
+                    let styled = line.segments(self, b).clone();
+                    let segments_for = |line: &LineSpec| if line.first_fonts.is_some() { &styled } else { &normal };
                     if let Some(ids) = ruby.get(&b) {
                         let rt = self.measure_ruby(ids);
                         if rt
@@ -2120,12 +2935,21 @@ impl Layout<'_> {
                         {
                             return lines;
                         }
-                        let base = segments.iter().map(|s| s.whole.width).sum::<f32>();
-                        let width = base.max(rt.width);
-                        let gap = autospace.before(text_of(tree, b), style);
+                        let base_width = |segments: &[Segment]| {
+                            let before = segments.first().map_or(0., |s| s.whole.before);
+                            let base = segments.iter().map(|s| s.whole.width + s.whole.before).sum::<f32>() - before;
+                            (before, base)
+                        };
+                        let (before_gap, base) = base_width(segments_for(&line));
+                        let gap = autospace.before(text_of(tree, b), line.style(tree, b));
+                        if before != Boundary::None {
+                            line.settle_floats(self, cb);
+                        }
+                        let width = before_gap + gap + base.max(rt.width);
+                        let next = continuations_for(&line)[item_index];
                         if line.has_content
                             && before != Boundary::None
-                            && !line.fits(gap + width + continuations[item_index].width)
+                            && !line.fits(width + next.at(line.width + width))
                         {
                             if before == Boundary::Hyphen {
                                 line.end_with_hyphen(self);
@@ -2134,6 +2958,9 @@ impl Layout<'_> {
                                 return lines;
                             }
                         }
+                        let segments = segments_for(&line);
+                        let (_, base) = base_width(segments);
+                        let width = base.max(rt.width);
                         line.start(self, width, 0.);
                         let gap = if line.has_content { gap } else { 0. };
                         line.width += gap + width - base;
@@ -2151,22 +2978,39 @@ impl Layout<'_> {
                         line.ruby.insert(b, rt);
                         continue;
                     }
-                    for (i, segment) in segments.iter().enumerate() {
+                    for i in 0..normal.len() {
+                        let ch = self.font_info(line.style(tree, b)).ch;
+                        let segment = &segments_for(&line)[i];
                         let may_break = if i == 0 {
                             before.ordinary()
                         } else {
                             wrap && segment.whole.regular
                         };
-                        let whole = segment.whole.at(text_of(tree, b), line.width, style.font_size);
-                        let gap = autospace.before(&text_of(tree, b)[whole.start..whole.end], style);
-                        let width = whole.width - whole.trailing + gap;
-                        let continuation = if i + 1 == segments.len() {
-                            continuations[item_index]
-                        } else {
-                            Continuation::default()
+                        if may_break && !line.pending.is_empty() {
+                            line.settle_floats(self, cb);
+                        }
+                        let segment = &segments_for(&line)[i];
+                        let whole = segment.whole.at(
+                            text_of(tree, b),
+                            line.width + if line.has_content { segment.whole.before } else { 0. },
+                            ch,
+                        );
+                        let gap = autospace.before(&text_of(tree, b)[whole.start..whole.end], line.style(tree, b));
+                        let width = whole.fit() + gap;
+                        let continuation = |line: &LineSpec, ch: f32| {
+                            let next = continuations_for(line)[item_index];
+                            if i + 1 == normal.len() {
+                                next
+                            } else if i == 0 && !wrap {
+                                let segments = segments_for(line);
+                                unwrapped_rest(text_of(tree, b), segments, next, ch).after(segments[0].whole.trailing)
+                            } else {
+                                Continuation::default()
+                            }
                         };
-                        let tail = continuation.width;
-                        let fit_width = width + segment.hyphen_fit + continuation.hyphen_fit;
+                        let next = continuation(&line, ch);
+                        let tail = next.at(line.width + width);
+                        let fit_width = width + segment.hyphen_fit + next.hyphen_fit;
                         let has_regular_break = segment.parts.iter().skip(1).any(|part| part.regular);
                         // Only hanging spaces add nothing: they stay at the end of
                         // a line that already overflows instead of wrapping alone.
@@ -2182,7 +3026,26 @@ impl Layout<'_> {
                                 return lines;
                             }
                         }
-                        let first = segment.parts.first().map_or(fit_width + tail, |p| p.width - p.trailing);
+                        let segment = &segments_for(&line)[i];
+                        let ch = self.font_info(line.style(tree, b)).ch;
+                        let whole = segment.whole.at(
+                            text_of(tree, b),
+                            line.width + if line.has_content { segment.whole.before } else { 0. },
+                            ch,
+                        );
+                        let width = whole.fit() + gap;
+                        let next = continuation(&line, ch);
+                        let tail = next.at(line.width + width);
+                        let first = segment.parts.first().map_or(
+                            whole.fit() + tail + segment.hyphen_fit + next.hyphen_fit - whole.before,
+                            |p| p.width - p.trailing,
+                        );
+                        // CSS 2.2 §9.5: the line moves below a float if no content fits beside it.
+                        // Text that does not wrap overflows its line anyway: its start is content.
+                        let first = match whole.glyphs.first() {
+                            Some(glyph) if !wrap => first.min(glyph.advance),
+                            _ => first,
+                        };
                         line.start(self, first, 0.);
                         let piece = |part, gap| Piece::Text {
                             id: b,
@@ -2190,8 +3053,17 @@ impl Layout<'_> {
                             part,
                             gap,
                         };
-                        if segment.parts.is_empty() || line.fits(width + tail) {
-                            let whole = segment.whole.at(text_of(tree, b), line.width, style.font_size);
+                        // A waiting float gets its place where the segment could break first.
+                        let floats_wait = has_regular_break && !line.pending.is_empty();
+                        if segment.parts.is_empty()
+                            || !floats_wait
+                                && line.fits(width + tail - if line.has_content { 0. } else { whole.before + gap })
+                        {
+                            let whole = segment.whole.at(
+                                text_of(tree, b),
+                                line.width + if line.has_content { segment.whole.before } else { 0. },
+                                ch,
+                            );
                             let gap = if line.has_content { gap } else { 0. };
                             line.width += gap;
                             line.add_text(piece(None, gap), &whole);
@@ -2199,12 +3071,18 @@ impl Layout<'_> {
                         }
                         let mut index = 0;
                         for group in regular_groups(&segment.parts) {
-                            let width = group.iter().map(|p| p.width).sum::<f32>() - group[group.len() - 1].trailing;
+                            let group = &segments_for(&line)[i].parts[index..index + group.len()];
+                            let count = group.len();
+                            let width =
+                                group.iter().map(|p| p.before + p.width).sum::<f32>() - group[group.len() - 1].trailing;
                             let width = if index + group.len() == segment.parts.len() {
-                                width + tail
+                                width + continuation(&line, ch).at(line.width + width)
                             } else {
                                 width
                             };
+                            if index != 0 {
+                                line.settle_floats(self, cb);
+                            }
                             if (index != 0 || may_break) && line.has_content && !line.fits(width) {
                                 if index == 0 && (i != 0 || before == Boundary::Hyphen) {
                                     line.end_with_hyphen(self);
@@ -2212,18 +3090,22 @@ impl Layout<'_> {
                                 if !finish(self, &mut line, &mut atomics) {
                                     return lines;
                                 }
-                                line.start(self, group[0].width - group[0].trailing, 0.);
+                                let segment = &segments_for(&line)[i].parts[index];
+                                line.start(self, segment.width - segment.trailing, 0.);
                             }
-                            for part in group {
+                            for _ in 0..count {
+                                let part = &segments_for(&line)[i].parts[index];
                                 if line.has_content
-                                    && !line.fits(part.width - part.trailing)
+                                    && !line.fits(part.fit())
                                     && (index != 0 || before == Boundary::Emergency)
                                 {
                                     if !finish(self, &mut line, &mut atomics) {
                                         return lines;
                                     }
+                                    let part = &segments_for(&line)[i].parts[index];
                                     line.start(self, part.width - part.trailing, 0.);
                                 }
+                                let part = &segments_for(&line)[i].parts[index];
                                 let gap = if index == 0 && line.has_content { gap } else { 0. };
                                 line.width += gap;
                                 line.add_text(piece(Some(index), gap), part);
@@ -2238,25 +3120,104 @@ impl Layout<'_> {
             line.final_line = true;
             finish(self, &mut line, &mut atomics);
         }
-        let reordered = bidi.levels.iter().any(|&level| level != 0);
-        let mut first = 0;
-        for paragraph in lines.split_inclusive_mut(|line| line.forced_break) {
-            let offsets = &line_offsets[first..first + paragraph.len()];
-            first += paragraph.len();
-            if reordered && !place_wrapped(paragraph, offsets, &bidi, &mut self.budget) {
-                for (line, offsets) in paragraph.iter_mut().zip(offsets) {
-                    place_line(&mut line.children, offsets, &bidi);
-                }
+        line_floats.extend(line.beside.drain(..).map(|b| (lines.len(), b)));
+        // UAX #9: the levels are the paragraph's (P2 to L1), the reordering is each line's (L2).
+        if bidi.levels.iter().any(|&level| level != 0) {
+            for (line, offsets) in lines.iter_mut().zip(&line_offsets) {
+                place_line(&mut line.children, offsets, &bidi);
             }
         }
         if clamp {
-            self.line_clamp(id, &mut lines, cb.width, clamp_direction);
+            // The floats past the clamp point go with their lines (css-overflow-4 §4).
+            if let Some(cut) = self.line_clamp(id, &mut lines, cb.width, clamp_direction) {
+                let kept = line_floats.iter().take_while(|(line, _)| *line < cut).count();
+                line_floats.truncate(kept);
+                self.floats.truncate(placed + kept);
+                if line_floats.last().is_none_or(|(line, _)| line + 1 < cut) {
+                    self.raise_marker_line(&mut lines, cb.width);
+                }
+            }
         }
         resolve_decoration_insets(&mut lines);
         for line in &mut lines {
             self.annotate(&mut line.children, &mut readings);
         }
+        self.line_floats = line_floats;
         lines
+    }
+
+    /// css-overflow-4 #block-ellipsis: the block overflow ellipsis can displace everything else on
+    /// its line, which then holds a strut and the ellipsis. Such a line stands as high as the
+    /// ellipsis fits beside the floats, not where the displaced word would have had room.
+    fn raise_marker_line(&self, lines: &mut [LineFragment], width: f32) {
+        let Some(index) = lines.iter().rposition(|l| !is_placeholder_line(l)) else {
+            return;
+        };
+        let top = lines[..index].last().map_or(0., |l| l.rect.bottom());
+        let line = &mut lines[index];
+        let mut leaves = Vec::new();
+        inline_leaves(&mut line.children, 0., &mut leaves);
+        let [(Fragment::Text(marker), _)] = leaves.as_mut_slice() else {
+            return;
+        };
+        if marker.node.is_some() || line.rect.y <= top {
+            return;
+        }
+        let (x, y, room) = self.floats.band(top, line.rect.height, width, marker.rect.width);
+        if y < line.rect.y {
+            let free = line.rect.width - marker.rect.width;
+            if free > 0. {
+                marker.rect.x *= ((room - marker.rect.width) / free).max(0.);
+            }
+            line.rect = Rect::new(x, y, room, line.rect.height);
+        }
+    }
+
+    /// The lines of a block and the floats among them, in the order of their places.
+    pub(crate) fn with_line_floats(&mut self, lines: Vec<LineFragment>) -> Vec<Fragment> {
+        let mut floats = std::mem::take(&mut self.line_floats).into_iter().peekable();
+        let mut out = Vec::with_capacity(lines.len() + floats.len());
+        for (index, line) in lines.into_iter().enumerate() {
+            while let Some((_, b)) = floats.next_if(|(at, _)| *at <= index) {
+                out.push(Fragment::Box(b));
+            }
+            out.push(Fragment::Line(line));
+        }
+        out.extend(floats.map(|(_, b)| Fragment::Box(b)));
+        out
+    }
+
+    /// Like an inline-block, a float has auto margins of zero, shrink-to-fit width and an
+    /// independent formatting context.
+    fn line_float(&mut self, id: BoxId, cb: ContainingBlock) -> BoxFragment {
+        if let Some(b) = self.float_layouts.get(&id) {
+            return b.clone();
+        }
+        let mut b = self.atomic(id, cb);
+        if b.kind == FragmentKind::InlineBlock {
+            b.kind = FragmentKind::Block;
+        }
+        b
+    }
+
+    /// Lays out the floats among a block's inline content and keeps them until it is balanced.
+    fn measure_line_floats(&mut self, id: BoxId, cb: ContainingBlock) -> Vec<BoxId> {
+        let mut measured = Vec::new();
+        let mut pending = self.tree.get(id).children.clone();
+        while let Some(child) = pending.pop() {
+            let b = self.tree.get(child);
+            if b.style.position.is_absolute() {
+                continue;
+            }
+            if b.is_float() && self.tree.drop_caps.get(&id) != Some(&child) {
+                let fragment = self.line_float(child, cb);
+                self.float_layouts.insert(child, fragment);
+                measured.push(child);
+            } else if matches!(b.kind, BoxKind::Inline | BoxKind::InlinePart { .. }) {
+                pending.extend(&b.children);
+            }
+        }
+        measured
     }
 
     fn annotate(&mut self, children: &mut Vec<Fragment>, readings: &mut HashMap<lhtml_dom::NodeId, Ruby>) {
@@ -2267,6 +3228,10 @@ impl Layout<'_> {
                     let mut extent = [0., 0.];
                     if let Some(ruby) = t.node.and_then(|node| readings.remove(&node)) {
                         let upright = t.upright_vertical();
+                        // Line-over is on the right of every column, and `vertical_column`
+                        // mirrors those of `vertical-rl` afterwards.
+                        let mirrored = self.vertical_line && t.style.writing_mode == WritingMode::VerticalRl;
+                        let downwards = self.vertical_line && t.style.writing_mode == WritingMode::VerticalLr;
                         for mut rt in ruby.levels {
                             // A mixed-orientation reading shares the base's
                             // inline axis even when its first glyph differs.
@@ -2281,13 +3246,17 @@ impl Layout<'_> {
                             let offset = &mut extent[under as usize];
                             rt.rect.x = t.rect.x + (t.rect.width - rt.rect.width) * 0.5;
                             rt.rect.y = if upright {
-                                t.rect.y
-                                    + if under {
-                                        -rt.font_size - *offset
-                                    } else {
-                                        t.font_size + *offset
-                                    }
-                            } else if under {
+                                let right = if under {
+                                    -rt.font_size - *offset
+                                } else {
+                                    t.font_size + *offset
+                                };
+                                if mirrored {
+                                    t.rect.bottom() - rt.rect.height - right
+                                } else {
+                                    t.rect.y + right
+                                }
+                            } else if under != downwards {
                                 t.rect.bottom() + *offset
                             } else {
                                 t.rect.y - rt.rect.height - *offset
@@ -2311,7 +3280,6 @@ impl Layout<'_> {
     /// Shape once per fragment, after wrapping and bidi placement. A ligature's
     /// advance is shared between its constituent typographic characters.
     fn emphasis(&mut self, t: &TextFragment, ruby: [f32; 2]) -> Option<Box<TextFragment>> {
-        use unicode_segmentation::UnicodeSegmentation;
         let style = &t.style;
         let vertical = style.writing_mode != WritingMode::HorizontalTb;
         let mark = match &style.text_emphasis_style {
@@ -2338,6 +3306,7 @@ impl Layout<'_> {
             language: style.language.as_deref(),
             features: &[],
             letter_spacing: 0.,
+            context: [""; 2],
             size_adjust: None,
         });
         if run.glyphs.is_empty() {
@@ -2395,7 +3364,7 @@ impl Layout<'_> {
                     return None;
                 }
                 // Tracking belongs between cells, outside the character's own advance.
-                let offset = x + j as f32 * step + (step - style.letter_spacing - run.width) * 0.5;
+                let offset = x + j as f32 * step + (step - run.width) * 0.5;
                 let start = marks.text.len() as u32;
                 marks.text.push_str(mark);
                 marks.glyphs.extend(run.glyphs.iter().map(|g| ShapedGlyph {
@@ -2411,21 +3380,23 @@ impl Layout<'_> {
     /// `line-clamp` (css-overflow-4 §4), and `-webkit-line-clamp` under
     /// `-webkit-box-orient: vertical`: the lines after the Nth are dropped, so the
     /// block's height ends at the clamp, and the last kept line ends in an ellipsis.
-    fn line_clamp(&mut self, id: BoxId, lines: &mut Vec<LineFragment>, width: f32, direction: CssDirection) {
+    fn line_clamp(
+        &mut self,
+        id: BoxId,
+        lines: &mut Vec<LineFragment>,
+        width: f32,
+        direction: CssDirection,
+    ) -> Option<usize> {
         let style = &self.tree.get(id).style;
-        let Some(max) = self.clamp_limit(id, style) else {
-            return;
-        };
+        let max = self.clamp_limit(id, style)?;
         let mut kept = 0;
-        let Some(cut) = lines.iter().position(|l| {
+        let cut = lines.iter().position(|l| {
             if is_placeholder_line(l) {
                 return false;
             }
             kept += 1;
             kept > max
-        }) else {
-            return;
-        };
+        })?;
         // out-of-flow boxes past the clamp still lay out and paint: only their
         // placeholder lines stay
         let mut index = 0;
@@ -2439,6 +3410,7 @@ impl Layout<'_> {
         let (kept, after) = lines.split_at_mut(cut);
         drop_orphans(kept.iter(), after.iter_mut());
         lines.retain(|l| l.rect.height > 0. || !l.children.is_empty());
+        Some(cut)
     }
 
     pub(crate) fn clamp_marker(
@@ -2492,17 +3464,27 @@ impl Layout<'_> {
         marker: &'a str,
         direction: CssDirection,
     ) -> (Cow<'a, str>, ShapedRun) {
-        // Forced breaks in a custom marker collapse even under white-space:pre.
+        // CSS Overflow 4 §4.3 and §5.1: forced breaks in an overflow string
+        // are collapsible segment breaks, regardless of white-space.
         let forced = ['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
         let marker = if marker.contains(forced) {
-            let mut normalized = String::new();
-            let mut in_break = false;
-            for c in marker.chars() {
-                let is_break = forced.contains(&c);
-                if !in_break || !is_break {
-                    normalized.push(if is_break { ' ' } else { c });
+            let mut normalized = String::with_capacity(marker.len());
+            let mut chars = marker.chars().peekable();
+            while let Some(c) = chars.next() {
+                if forced.contains(&c) {
+                    while normalized.ends_with([' ', '\t']) {
+                        normalized.pop();
+                    }
+                    while chars
+                        .next_if(|c| forced.contains(c) || matches!(c, ' ' | '\t'))
+                        .is_some()
+                    {}
+                    if !removes_break(normalized.chars().next_back(), chars.peek().copied()) {
+                        normalized.push(' ');
+                    }
+                } else {
+                    normalized.push(c);
                 }
-                in_break = is_break;
             }
             Cow::Owned(normalized)
         } else {
@@ -2510,28 +3492,25 @@ impl Layout<'_> {
         };
         let size = self.font_info(style).size;
         let font = crate::font_query(style);
-        let mut shape = |text: &str, direction| {
-            self.text.shape(&ShapeRequest {
-                text,
-                font: &font,
-                size,
-                direction,
-                script: None,
-                language: style.language.as_deref(),
-                features: &[],
-                letter_spacing: style.letter_spacing,
-                size_adjust: crate::size_adjust(style),
-            })
-        };
+        let scripts = script_runs(&marker);
         // The marker is isolated in the line's direction (css-overflow-4 §5.1): its
-        // bidi runs are shaped apart and drawn in visual order.
+        // bidi runs are shaped like inline text and drawn in visual order.
         let base = match direction {
             CssDirection::Rtl => Direction::Rtl,
             CssDirection::Ltr => Direction::Ltr,
         };
-        let bidi = lhtml_text::unicode::bidi_runs(&marker, Some(base));
+        let bidi = bidi_runs(&marker, Some(base));
         if bidi.iter().all(|r| r.level == 0) {
-            let run = shape(&marker, Direction::Ltr);
+            let run = shape_segment(
+                self.text,
+                (&marker, &[]),
+                (0..marker.len(), Direction::Ltr),
+                &scripts,
+                style,
+                &font,
+                size,
+                [""; 2],
+            );
             return (marker, run);
         }
         let levels: Vec<u8> = bidi.iter().map(|r| r.level).collect();
@@ -2544,7 +3523,16 @@ impl Layout<'_> {
         };
         for i in lhtml_text::unicode::reorder_line(&levels) {
             let piece = &bidi[i];
-            let shaped = shape(&marker[piece.range.clone()], piece.direction());
+            let shaped = shape_segment(
+                self.text,
+                (&marker, &[]),
+                (piece.range.clone(), piece.direction()),
+                &scripts,
+                style,
+                &font,
+                size,
+                [""; 2],
+            );
             run.glyphs.extend(shaped.glyphs.into_iter().map(|mut g| {
                 g.x += run.width;
                 g.cluster += piece.range.start as u32;
@@ -2561,8 +3549,8 @@ impl Layout<'_> {
     /// clipped: each line passing the content box's end loses the glyphs and atomic inlines
     /// that would cross the ellipsis, which follows the last glyph kept in that text's
     /// style. The marker (`…` or a `<string>`) is styled by the block (css-overflow-3 §5.1).
-    /// Horizontal lines only.
-    /// On the first formatted line a `::first-line` style takes the block's place.
+    /// CSS Overflow 3 §5.1. The room reserved for the marker uses the
+    /// block's font, including when the first formatted line has its own font.
     pub(crate) fn ellipsize(
         &mut self,
         lines: &mut [LineFragment],
@@ -2571,20 +3559,26 @@ impl Layout<'_> {
         first_line: Option<&Arc<ComputedValues>>,
         marker: &str,
     ) {
-        let mut first_line = first_line;
+        let mut first_marker = first_line.filter(|first| first.color != block.color).map(|first| {
+            let mut style = block.clone();
+            Arc::make_mut(&mut style).color = first.color;
+            style
+        });
         for line in lines {
-            let style = if is_placeholder_line(line) {
-                block
-            } else {
-                first_line.take().unwrap_or(block)
-            };
-            let direction = if is_placeholder_line(line) {
-                block.direction
-            } else {
-                line.direction
-            };
+            let placeholder = is_placeholder_line(line);
+            let style = (!placeholder).then(|| first_marker.take()).flatten();
+            let direction = if placeholder { block.direction } else { line.direction };
             let mut depths = unnest(&mut line.children);
-            self.ellipsize_line(line, width, direction, None, (style, marker), &mut depths);
+            // The content is cut where it overflows its line box, which a float makes shorter
+            // than the block (css-overflow-3 §5.1).
+            self.ellipsize_line(
+                line,
+                width.min(line.rect.right()),
+                direction,
+                None,
+                (style.as_ref().unwrap_or(block), marker),
+                &mut depths,
+            );
             renest(&mut line.children, &depths);
         }
     }
@@ -2607,12 +3601,24 @@ impl Layout<'_> {
         let (style, marker, cut) = if let Some((style, marker)) = clamp {
             (style, marker, None)
         } else {
+            // The mark that ends a block ellipsis hangs, and what hangs does not overflow
+            // (css-overflow-4 §5, css-text-3 §8.2).
+            let last = line.children.len().checked_sub(1);
+            let hanging = last.and_then(|last| match &line.children[last] {
+                Fragment::Text(t)
+                    if t.node.is_none() && t.style.hanging_punctuation.last && t.text.ends_with(closing_mark) =>
+                {
+                    let (at, _) = t.text.char_indices().next_back()?;
+                    Some((last, at as u32))
+                }
+                _ => None,
+            });
             // the text the cut falls in gives the ellipsis its style
-            let crossing = line.children.iter().position(|c| match c {
+            let crossing = line.children.iter().enumerate().position(|(i, c)| match c {
                 Fragment::Text(t) => t
                     .glyphs
                     .iter()
-                    .any(|g| edge(t.rect.x + g.x, g.advance) > limit_line + 0.01),
+                    .any(|g| edge(t.rect.x + g.x, g.advance) > limit_line + 0.01 && hanging != Some((i, g.cluster))),
                 _ => false,
             });
             let Some(cut) = crossing else {
@@ -2674,6 +3680,9 @@ impl Layout<'_> {
             0.
         };
         let limit = limit_line - (run.width - hanging) + start;
+        if cut.is_none() {
+            gather_displaced(line, &style, limit, edge, |t| self.hyphen(t).run.width);
+        }
         let fit = if cut.is_none() {
             clamp_wrap_limit(line, &style, limit, edge, |t| self.hyphen(t).run.width)
         } else {
@@ -2723,6 +3732,7 @@ impl Layout<'_> {
                     .collect();
                 if let Some(&first) = removed.iter().min() {
                     displaced = true;
+                    let marks = t.emphasis.take();
                     t.glyphs.retain(|g| !removed.contains(&g.cluster));
                     if t.glyphs.iter().all(|g| g.cluster < first) && t.text.is_char_boundary(first as usize) {
                         t.text.truncate(first as usize);
@@ -2736,16 +3746,27 @@ impl Layout<'_> {
                             g.cluster -= kept;
                         }
                     }
+                    // Emphasis marks go with their characters (css-text-decor-3 §3.4).
+                    if let Some(old) = marks {
+                        t.emphasis = self.emphasis(t, [0.; 2]).map(|mut marks| {
+                            marks.rect.x = old.rect.x;
+                            marks.baseline = old.baseline;
+                            marks
+                        });
+                    }
                 }
                 if cut.is_none() {
-                    if t.glyphs.is_empty() {
+                    let Some(left) = t.glyphs.iter().map(|g| g.x).reduce(f32::min) else {
                         return false;
+                    };
+                    if !removed.is_empty() {
+                        set_left(t, x + left);
                     }
                     t.rect.width = t.glyphs.iter().map(|g| g.x + g.advance).fold(0., f32::max);
                     content = true;
                 }
                 for g in &t.glyphs {
-                    end = end.max(edge(x + g.x, g.advance));
+                    end = end.max(edge(t.rect.x + g.x, g.advance));
                 }
                 true
             }
@@ -2860,7 +3881,8 @@ impl Layout<'_> {
                 || a.font_size != b.font_size
                 || a.font_weight != b.font_weight
                 || a.font_style != b.font_style
-                || a.color != b.color)
+                || a.color != b.color
+                || a.visibility != b.visibility)
         {
             // in the block's font: its own fragment after the kept content
             let x = if rtl { limit_line - end - run.width } else { end };
@@ -2950,26 +3972,30 @@ impl Layout<'_> {
     /// The following width up to an ordinary break when a word continues in the
     /// next inline box. Without this lookahead an emergency break late in the word
     /// could hide a space earlier on the same line.
-    fn word_continuations(&mut self, items: &[Item], available: f32, block: &ComputedValues) -> Vec<Continuation> {
+    fn word_continuations(
+        &mut self,
+        items: &[Item],
+        available: f32,
+        first: Option<&FirstLineFonts>,
+    ) -> Vec<Continuation> {
         let tree = self.tree;
         let mut widths = vec![Continuation::default(); items.len()];
-        // Shape in document order, including when a font is first seen in a later span.
-        for item in items {
-            if let Item::Text(b, _) = item {
-                self.segments(*b, block);
-            }
-        }
         let mut last = true;
-        let mut following = None;
+        let mut following: Option<Continuation> = None;
         // At a discretionary break, the previous text can either use its
         // replacement glyphs or fit this much farther without breaking.
         let mut after_hyphen = None;
         for (index, &item) in items.iter().enumerate().rev() {
             match item {
                 Item::Text(b, before) => {
-                    let segments = &self.segments[&b].0;
+                    let text = text_of(tree, b);
+                    let style = first.and_then(|f| f.styles.get(&b)).unwrap_or(&tree.get(b).style);
+                    let ch = self.font_info(style).ch;
+                    let segments = first
+                        .and_then(|f| f.segments.get(&b))
+                        .unwrap_or_else(|| &self.segments[&b].0);
                     let continuation = &mut widths[index];
-                    continuation.width = following.unwrap_or(0.0);
+                    *continuation = following.unwrap_or_default();
                     if let Some((hyphen, width)) =
                         segments.last().and_then(|s| s.hyphen.as_ref()).zip(after_hyphen.take())
                     {
@@ -2977,21 +4003,20 @@ impl Layout<'_> {
                     }
                     // A hanging closing mark still paints at its full advance. Discount
                     // it only when fitting the final word, including across inline edges.
-                    if last && tree.get(b).style.hanging_punctuation.last {
-                        let text = text_of(tree, b);
-                        if let Some((offset, c)) = text.char_indices().next_back()
-                            && closing_mark(c)
-                            && let Some(segment) = self.segments[&b].0.last()
-                        {
-                            continuation.width -= segment
-                                .whole
-                                .glyphs
-                                .iter()
-                                .filter(|g| segment.whole.start + g.cluster as usize == offset)
-                                .map(|g| g.advance)
-                                .sum::<f32>();
-                            following = Some(continuation.width);
-                        }
+                    if last
+                        && tree.get(b).style.hanging_punctuation.last
+                        && let Some((offset, c)) = text.char_indices().next_back()
+                        && closing_mark(c)
+                        && let Some(segment) = segments.last()
+                    {
+                        continuation.width -= segment
+                            .whole
+                            .glyphs
+                            .iter()
+                            .filter(|g| segment.whole.start + g.cluster as usize == offset)
+                            .map(|g| g.advance)
+                            .sum::<f32>();
+                        following = Some(*continuation);
                     }
                     last = false;
                     let Some(first) = segments.first() else {
@@ -3001,21 +4026,33 @@ impl Layout<'_> {
                     let ordinary = first.parts.iter().skip(1).position(|part| part.regular);
                     let head = if let Some(pos) = ordinary {
                         let head = &first.parts[..=pos];
-                        head.iter().map(|p| p.width).sum::<f32>() - head[pos].trailing
+                        let width = head.iter().map(|p| p.before + p.width).sum::<f32>() - head[pos].trailing;
+                        Continuation::default().after(width)
+                    } else if !wraps(&tree.get(b).style) {
+                        // CSS Text §3: without wrapping the text is one unbreakable piece.
+                        unwrapped_rest(text, segments, *continuation, ch).after_piece(&first.whole, text, ch)
                     } else if segments.len() == 1 {
-                        first.whole.width + continuation.width + continuation.hyphen_fit
-                            - if following.is_none() { first.whole.trailing } else { 0. }
+                        let piece = &first.whole;
+                        let next = Continuation {
+                            width: continuation.width + continuation.hyphen_fit,
+                            hyphen_fit: 0.,
+                            ..*continuation
+                        };
+                        // White space hangs where nothing follows it, a tab too.
+                        if following.is_none() && piece.trailing != 0. {
+                            next.after(piece.before + piece.width - piece.trailing)
+                        } else {
+                            next.after_piece(piece, text, ch)
+                        }
                     } else {
-                        first.whole.width - first.whole.trailing + first.hyphen_fit
+                        Continuation::default().after(first.whole.fit() + first.hyphen_fit)
                     };
-                    after_hyphen = (before == Boundary::Hyphen).then_some(head);
+                    after_hyphen = (before == Boundary::Hyphen).then_some(head.width);
                     following = (!before.ordinary()).then_some(head);
                 }
                 Item::Start(b) => {
                     let edge = inline_edges(tree.get(b), available).0;
-                    if let Some(width) = &mut following {
-                        *width += edge;
-                    }
+                    following = following.map(|next| next.after(edge));
                     if let Some(width) = &mut after_hyphen {
                         *width += edge;
                     }
@@ -3028,12 +4065,12 @@ impl Layout<'_> {
                     // hanging when there is no following word.
                     let edge = inline_edges(tree.get(b), available).1;
                     if edge != 0. {
-                        *following.get_or_insert(0.) += edge;
+                        following = Some(following.unwrap_or_default().after(edge));
                     }
                 }
                 Item::Atomic { .. } => {
                     last = false;
-                    widths[index].width = following.take().unwrap_or(0.);
+                    widths[index] = following.take().unwrap_or_default();
                     after_hyphen = None;
                 }
                 Item::Break(_) => {
@@ -3041,10 +4078,44 @@ impl Layout<'_> {
                     following = None;
                     after_hyphen = None;
                 }
-                Item::Placeholder(_) => {}
+                Item::Placeholder(_) | Item::Float(_) => {}
             }
         }
         widths
+    }
+
+    /// [`atomic_baseline`], or in a column what puts the baseline of the box's own column on that
+    /// of the text: the middle, or the alphabetic one of sideways text (css-writing-modes-4 §4.4).
+    fn atomic_baseline(&mut self, fragment: &BoxFragment, block: &Arc<ComputedValues>) -> f32 {
+        use WritingMode::{SidewaysLr, SidewaysRl, VerticalLr, VerticalRl};
+        let mode = block.writing_mode;
+        if !self.vertical_line {
+            return atomic_baseline(fragment);
+        }
+        let alphabetic = block.text_orientation == TextOrientation::Sideways || matches!(mode, SidewaysLr | SidewaysRl);
+        // The box lies along the line here: what crosses it is the width of its contents.
+        let width = fragment.margin_box().height;
+        let clips = fragment.style.overflow_x.clips();
+        let own = (!clips).then(|| column_baseline(fragment, false, alphabetic)).flatten();
+        let from_left = own.map(|x| fragment.content.y + x).unwrap_or(match (alphabetic, mode) {
+            (false, _) => width / 2.,
+            (true, SidewaysLr) => width,
+            (true, _) => 0.,
+        });
+        // `vertical_column` mirrors the columns that follow one another from the right.
+        let across = if matches!(mode, VerticalRl | SidewaysRl) {
+            width - from_left
+        } else {
+            from_left
+        };
+        // The baseline of the text itself, after its glyphs are turned.
+        let font = self.font_info(block);
+        let turned = match (alphabetic, mode) {
+            (false, _) => (font.ascent - font.descent) / 2.,
+            (true, VerticalLr) => font.ascent - font.descent,
+            (true, _) => 0.,
+        };
+        across + turned
     }
 
     /// CSS 2.2 §10.8.1. Each top/bottom-aligned subtree has its own baseline.
@@ -3069,7 +4140,17 @@ impl Layout<'_> {
             below,
             bottom: false,
         }];
-        let mut parents = vec![(0, 0.0, block)];
+        // CSS Pseudo 4 §2.1: the contents of the first line stand in an inline box of its own,
+        // which `vertical-align` can align with the line box.
+        if let Some(align @ (VerticalAlign::Top | VerticalAlign::Bottom)) = spec.first_align {
+            groups.push(Extent {
+                above,
+                below,
+                bottom: align == VerticalAlign::Bottom,
+            });
+        }
+        let content = groups.len() - 1;
+        let mut parents = vec![(content, 0.0, block)];
         let mut positions = Vec::with_capacity(open.len() + spec.pieces.len());
         for piece in open
             .iter()
@@ -3080,14 +4161,14 @@ impl Layout<'_> {
             let &(parent, offset, parent_style) = parents.last().unwrap();
             let (style, above, below) = match piece {
                 Piece::Start(b) => {
-                    let style = &tree.get(b).style;
+                    let style = spec.style(tree, b);
                     let (a, b) = self.line_parts(style);
                     (style, a, b)
                 }
                 Piece::Atomic(i, _) => {
                     let fragment = atomics[i].as_ref().unwrap();
                     let height = fragment.margin_box().height;
-                    let baseline = atomic_baseline(fragment);
+                    let baseline = self.atomic_baseline(fragment, block);
                     (&fragment.style, baseline, height - baseline)
                 }
                 Piece::End(_) | Piece::Placeholder(_) => {
@@ -3099,8 +4180,30 @@ impl Layout<'_> {
                 }
                 Piece::Text { id, segment, part, .. } => {
                     // Text shares its parent's style. Its shift is already included.
-                    let style = &tree.get(id).style;
+                    let style = spec.style(tree, id);
                     let (mut a, mut b) = self.line_parts(style);
+                    // CSS Inline 3 §5.1, layout bounds: with normal line height
+                    // each fallback face contributes its own ascent and descent.
+                    if style.line_height == ComputedLineHeight::Normal {
+                        let primary = self.text.match_font(&font_query(style));
+                        let segments = spec.segments(self, id).clone();
+                        let s = &segments[segment];
+                        let run = part.map_or(&s.whole, |p| &s.parts[p]);
+                        for group in run.glyphs.chunk_by(|x, y| x.font == y.font && x.size == y.size) {
+                            let g = &group[0];
+
+                            if primary != Some(g.font)
+                                && let Some(scale) = self.text.face(g.font).map(|f| f.overrides.scale)
+                                && scale > 0.
+                                && let Some(metrics) = self.text.metrics(g.font)
+                            {
+                                // Shaping and metrics both include the face scale.
+                                let size = g.size / scale;
+                                a = a.max(metrics.ascent * size);
+                                b = b.max(metrics.descent * size);
+                            }
+                        }
+                    }
                     let mut extra = spec.ruby.get(&id).map_or([0., 0.], |rt| rt.extent);
                     let has_mark = match &style.text_emphasis_style {
                         EmphasisStyle::None => false,
@@ -3108,12 +4211,15 @@ impl Layout<'_> {
                         EmphasisStyle::Auto { .. } => true,
                     };
                     if has_mark {
-                        let s = &self.segments[&id].0[segment];
+                        let s = &spec.segments(self, id)[segment];
                         let run = part.map_or(&s.whole, |p| &s.parts[p]);
                         if text_of(tree, id)[run.start..run.end].chars().any(takes_emphasis) {
                             let font = self.font_info(style);
                             extra[emphasis_below(style) as usize] += (font.ascent + font.descent) * 0.5;
                         }
+                    }
+                    if self.vertical_line && style.writing_mode == WritingMode::VerticalLr {
+                        extra.swap(0, 1);
                     }
                     if extra != [0., 0.] {
                         let font = self.font_info(style);
@@ -3148,8 +4254,10 @@ impl Layout<'_> {
                             }
                             VerticalAlign::TextTop => above - self.font_info(parent_style).ascent,
                             VerticalAlign::TextBottom => self.font_info(parent_style).descent - below,
-                            // As for ex lengths, approximate the x-height by half an em.
-                            VerticalAlign::Middle => (above - below) * 0.5 - parent_style.font_size * 0.25,
+                            // Half the x-height of the parent's font above the baseline.
+                            VerticalAlign::Middle => {
+                                (above - below) * 0.5 - self.font_info(parent_style).x_height * 0.5
+                            }
                             // CSS2 §10.8.1 leaves the shift to the UA: a third of the parent's
                             // em up for super, a fifth down for sub (as Blink and WebKit).
                             VerticalAlign::Super => -(parent_style.font_size / 3. + 1.),
@@ -3166,15 +4274,32 @@ impl Layout<'_> {
             }
             positions.push((group, dy));
         }
-        let height = groups.iter().map(|g| g.above + g.below).fold(0.0, f32::max);
+        // Neither edge of the line box has a place yet when a top- or bottom-aligned subtree is
+        // taller than the rest. A top-aligned one then grows the line box below the baseline of
+        // the rest, a bottom-aligned one above it (as browsers do; CSS 2.2 leaves it open).
+        for bottom in [false, true] {
+            let tallest = groups[1..]
+                .iter()
+                .filter(|g| g.bottom == bottom)
+                .map(|g| g.above + g.below)
+                .fold(0., f32::max);
+            let rest = &mut groups[0];
+            if bottom {
+                rest.above = rest.above.max(tallest - rest.below);
+            } else {
+                rest.below = rest.below.max(tallest - rest.above);
+            }
+        }
+        let height = groups[0].above + groups[0].below;
+        let baseline = |index: usize| {
+            let g: &Extent = &groups[index];
+            if g.bottom { height - g.below } else { g.above }
+        };
         let baselines = positions
             .into_iter()
-            .map(|(index, shift)| {
-                let g = &groups[index];
-                (if g.bottom { height - g.below } else { g.above }) + shift
-            })
+            .map(|(index, shift)| baseline(index) + shift)
             .collect();
-        (groups[0].above, height, baselines)
+        (baseline(content), height, baselines)
     }
 
     fn decoration(
@@ -3226,7 +4351,7 @@ impl Layout<'_> {
 
     /// Word separators between content in the final tab field. Expanding
     /// earlier fields would move tab stops. Count across inline boundaries.
-    fn justification_spaces(&self, spec: &LineSpec) -> Range<usize> {
+    fn justification_spaces(&self, spec: &LineSpec, characters: bool) -> Range<usize> {
         let tree = self.tree;
         let mut spaces = 0..0;
         let mut count = 0;
@@ -3238,9 +4363,22 @@ impl Layout<'_> {
                     spaces.end = count;
                 }
                 Piece::Text { id, segment, part, .. } => {
-                    let s = &self.segments[&id].0[segment];
+                    let s = &spec.segments(self, id)[segment];
                     let run = part.map_or(&s.whole, |p| &s.parts[p]);
-                    for ch in text_of(tree, id)[run.start..run.end].chars() {
+                    let text = &text_of(tree, id)[run.start..run.end];
+                    if characters {
+                        for cluster in run.glyphs.chunk_by(|a, b| a.cluster == b.cluster) {
+                            let c = text.get(cluster[0].cluster as usize..).and_then(|s| s.chars().next());
+                            if c == Some('\t') {
+                                spaces = count + 1..count + 1;
+                            } else if !c.is_some_and(hanging_space) {
+                                spaces.end = count;
+                            }
+                            count += 1;
+                        }
+                        continue;
+                    }
+                    for ch in text.chars() {
                         match ch {
                             '\t' => {
                                 content = false;
@@ -3279,7 +4417,7 @@ impl Layout<'_> {
         cb_width: f32,
         first_color: Option<lhtml_css::Rgba>,
         at_clamp: bool,
-    ) -> (LineFragment, Vec<usize>) {
+    ) -> (LineFragment, LineText) {
         let tree = self.tree;
         let (baseline, height, baselines) = self.alignment(block_style, open, spec, atomics);
         let block_baseline = baseline;
@@ -3297,83 +4435,23 @@ impl Layout<'_> {
             .rposition(|p| matches!(p, Piece::Text { .. } | Piece::Atomic(..)));
         let collapsed = match last.map(|i| &spec.pieces[i]) {
             Some(Piece::Text { id, segment, part, .. }) if collapses_spaces(tree.get(*id).style.white_space) => {
-                let s = &self.segments[id].0[*segment];
+                let s = &spec.segments(self, *id)[*segment];
                 part.map_or(&s.whole, |p| &s.parts[p])
                     .collapsed_width(text_of(tree, *id))
             }
             _ => 0.,
         };
-        // Shaping puts tracking on the physical right of each cell. Its
-        // final advance belongs to the visual edge, even in an RTL run.
-        let spacing = |id| {
-            let s = &tree.get(id).style;
-            if collapses_spaces(s.white_space) {
-                s.letter_spacing
-            } else {
-                0.
-            }
-        };
-        let mut edge = last;
-        if spec
-            .pieces
-            .iter()
-            .any(|p| matches!(p,Piece::Text{id,..} if spacing(*id)!=0.))
-        {
-            let mut owners = Vec::new();
-            let mut levels = Vec::new();
-            for (i, p) in spec.pieces.iter().enumerate() {
-                match *p {
-                    Piece::Text { id, segment, part, .. } => {
-                        let s = &self.segments[&id].0[segment];
-                        let run = part.map_or(&s.whole, |p| &s.parts[p]);
-                        let text = &text_of(tree, id)[run.start..run.end];
-                        let visible = if Some(i) == last && hangs_at_line_end(&tree.get(id).style) {
-                            text.trim_end_matches([' ', '\t'])
-                        } else {
-                            text
-                        };
-                        for (byte, ch) in visible.char_indices() {
-                            // Only the last tab field can own the visual end.
-                            if ch == '\t' {
-                                owners.clear();
-                                levels.clear();
-                                continue;
-                            }
-                            owners.push(i);
-                            levels.push(bidi.levels[bidi.starts[&id] + run.start + byte]);
-                        }
-                    }
-                    Piece::Atomic(_, id) => {
-                        owners.push(i);
-                        levels.push(bidi.levels[bidi.starts[&id]]);
-                    }
-                    _ => {}
-                }
-            }
-            edge = reorder_line(&levels).last().map(|&i| owners[i]);
-        }
-        let tracking = match edge.map(|i| spec.pieces[i]) {
-            Some(Piece::Text { id, .. }) => spacing(id),
-            _ => 0.,
-        };
-        let trim = collapsed + tracking;
         // Preserved pre-wrap spaces only hang conditionally on a forced
         // or final line. On a soft wrap the entire suffix hangs.
         let preserved = matches!(last.map(|i| &spec.pieces[i]), Some(Piece::Text { id, .. })
             if tree.get(*id).style.white_space == WhiteSpace::Preserve);
-        // Bidi placement already excludes hanging suffixes from the
-        // reordered body. Keep its right edge anchored in RTL.
         let rtl = block_style.direction == CssDirection::Rtl;
-        let hanging = if !rtl
-            && preserved
-            && (spec.final_line || spec.forced.is_some())
-            && spec.width - tracking < spec.band.width
-        {
+        let hanging = if preserved && (spec.final_line || spec.forced.is_some()) && spec.width < spec.band.width {
             0.
         } else {
             spec.trailing.max(collapsed)
         };
-        let free = spec.band.width - (spec.width - tracking - hanging);
+        let free = spec.band.width - (spec.width - hanging);
         let align = if spec.final_line || spec.forced.is_some() {
             block_style.text_align_last.unwrap_or(match block_style.text_align {
                 TextAlign::Justify => TextAlign::Start,
@@ -3382,12 +4460,15 @@ impl Layout<'_> {
         } else {
             block_style.text_align
         };
-        let spaces =
-            if matches!(align, TextAlign::Justify | TextAlign::JustifyAll) && block_style.justify_words && free > 0. {
-                self.justification_spaces(spec)
-            } else {
-                0..0
-            };
+        let characters = block_style.text_justify == "inter-character";
+        let spaces = if matches!(align, TextAlign::Justify | TextAlign::JustifyAll)
+            && block_style.text_justify != "none"
+            && free > 0.
+        {
+            self.justification_spaces(spec, characters)
+        } else {
+            0..0
+        };
         let expansion = if spaces.is_empty() {
             0.
         } else {
@@ -3462,11 +4543,14 @@ impl Layout<'_> {
                 Arc::make_mut(style).color = color;
             }
         };
-        let mut offsets = Vec::new();
+        let mut offsets = LineText {
+            hanging: if rtl && preserved { hanging } else { 0. },
+            ..LineText::default()
+        };
         for &b in open.iter() {
             let baseline = positions.next().unwrap();
             children.push(Fragment::Box(self.inline_fragment(
-                b,
+                (b, spec.style(tree, b)),
                 x,
                 x,
                 (false, false),
@@ -3479,11 +4563,18 @@ impl Layout<'_> {
         }
         // the text fragment being extended: its box, its index, its text's start in the box
         let mut last_text: Option<(BoxId, usize, usize)> = None;
+        let mut gaps = spec.gaps.iter().peekable();
+        let mut pending_gap = 0.;
+        let mut previous_text = None;
         for (index, (piece, baseline)) in spec.pieces.iter().zip(positions).enumerate() {
+            if gaps.peek().is_some_and(|(at, _)| *at == index) {
+                pending_gap = gaps.next().unwrap().1;
+                x += pending_gap;
+            }
             match *piece {
                 Piece::Start(b) => {
                     children.push(Fragment::Box(self.inline_fragment(
-                        b,
+                        (b, spec.style(tree, b)),
                         x,
                         x,
                         (true, false),
@@ -3499,7 +4590,14 @@ impl Layout<'_> {
                     if let Some(at) = stack.iter().rposition(|entry| entry.0 == b) {
                         let (b, index, start, starts_here, baseline) = stack.remove(at);
                         x += right_edge(b, starts_here, true);
-                        let mut piece = self.inline_fragment(b, start, x, (starts_here, true), baseline, cb_width);
+                        let mut piece = self.inline_fragment(
+                            (b, spec.style(tree, b)),
+                            start,
+                            x,
+                            (starts_here, true),
+                            baseline,
+                            cb_width,
+                        );
                         if color_barrier.is_none() {
                             paint(&mut piece.style, first_color);
                         } else if color_barrier == Some(at) {
@@ -3511,16 +4609,21 @@ impl Layout<'_> {
                 }
                 Piece::Text { id, segment, part, gap } => {
                     x += gap;
-                    let segments = self.segments(id, block_style);
+                    let segments = spec.segments(self, id).clone();
                     let cached = &segments[segment];
                     let segment = part.map_or(&cached.whole, |index| &cached.parts[index]);
-                    let mut segment = segment.at(text_of(tree, id), x - line_origin, tree.get(id).style.font_size);
+                    let ch = self.font_info(spec.style(tree, id)).ch;
+                    let styled = spec.style(tree, id);
+                    let mut segment = segment.at(text_of(tree, id), x - line_origin, ch);
+                    if gap != 0. {
+                        offsets.autospace.insert(bidi.starts[&id] + segment.start, gap);
+                    }
                     let text = &text_of(tree, id)[segment.start..segment.end];
-                    if expansion > 0. && text.contains(word_separator) {
+                    if expansion > 0. && (characters || text.contains(word_separator)) {
                         // Keep cached shaping intact. Bidi placement uses advances
                         // while unreordered lines use the glyph positions directly.
                         let run = segment.to_mut();
-                        let extra = space_words(&mut run.glyphs, text, || {
+                        let extra = space_clusters(&mut run.glyphs, text, characters, || {
                             let expand = spaces.contains(&space_index);
                             space_index += 1;
                             if expand { expansion } else { 0. }
@@ -3544,8 +4647,8 @@ impl Layout<'_> {
                         }
                         _ => {
                             let b = tree.get(id);
-                            let font = self.font_info(&b.style);
-                            let mut style = b.style.clone();
+                            let font = self.font_info(styled);
+                            let mut style = styled.clone();
                             if color_barrier.is_none() {
                                 paint(&mut style, first_color);
                             }
@@ -3567,7 +4670,8 @@ impl Layout<'_> {
                             }
                             for d in &mut layers {
                                 d.phase = x - line_start;
-                                d.line_width = spec.width - trim - spec.indent + if expansion > 0. { free } else { 0. };
+                                d.line_width =
+                                    spec.width - collapsed - spec.indent + if expansion > 0. { free } else { 0. };
                             }
                             layers.extend(
                                 stack
@@ -3588,6 +4692,21 @@ impl Layout<'_> {
                                 decorated.text_decorations = layers.into();
                                 decorated.decoration_start = first == Some(index);
                             }
+                            // A continuous decoration spans the measured letter gap.
+                            // Keep that advance outside the inline's own background.
+                            if pending_gap != 0.
+                                && !style.text_decorations.is_empty()
+                                && let Some(Fragment::Text(prev)) = previous_text.and_then(|i| children.get_mut(i))
+                                && prev
+                                    .style
+                                    .text_decorations
+                                    .iter()
+                                    .map(|d| (d.line, d.color, d.style))
+                                    .eq(style.text_decorations.iter().map(|d| (d.line, d.color, d.style)))
+                            {
+                                Arc::make_mut(&mut prev.style).decoration_trim -= pending_gap;
+                            }
+                            previous_text = Some(children.len());
                             children.push(Fragment::Text(TextFragment {
                                 node: b.node,
                                 style,
@@ -3598,10 +4717,11 @@ impl Layout<'_> {
                                 glyphs: segment.glyphs.clone(),
                                 text: text.to_string(),
                             }));
-                            offsets.push(bidi.starts[&id] + segment.start);
+                            offsets.starts.push(bidi.starts[&id] + segment.start);
                             last_text = Some((id, children.len() - 1, segment.start));
                         }
                     }
+                    pending_gap = 0.;
                     x += segment.width;
                     if spec.hyphen == Some(index)
                         && let Some(hyphen) = &cached.hyphen
@@ -3618,22 +4738,15 @@ impl Layout<'_> {
                         t.rect.x += extra * 0.5;
                         x += extra;
                     }
-                    if last == Some(index) || edge == Some(index) {
+                    if last == Some(index) {
                         if let Some(Fragment::Text(t)) = children.last_mut()
                             && !t.style.text_decorations.is_empty()
                         {
                             let decorated = Arc::make_mut(&mut t.style);
-                            decorated.decoration_end = last == Some(index);
-                            if last == Some(index) {
-                                decorated.decoration_trim += collapsed;
-                            }
-                            if edge == Some(index) {
-                                decorated.decoration_trim += tracking;
-                            }
+                            decorated.decoration_end = true;
+                            decorated.decoration_trim += collapsed;
                         }
-                        if last == Some(index) {
-                            x -= trim;
-                        }
+                        x -= collapsed;
                     }
                 }
                 Piece::Placeholder(id) => {
@@ -3652,11 +4765,13 @@ impl Layout<'_> {
                     last_text = None;
                 }
                 Piece::Atomic(i, id) => {
-                    offsets.push(bidi.starts[&id]);
+                    previous_text = None;
+                    pending_gap = 0.;
+                    offsets.starts.push(bidi.starts[&id]);
                     if let Some(mut fragment) = atomics[i].take() {
                         let margin_box = fragment.margin_box();
                         fragment.content.x += x;
-                        fragment.content.y += baseline - atomic_baseline(&fragment);
+                        fragment.content.y += baseline - self.atomic_baseline(&fragment, block_style);
                         x += margin_box.width;
                         children.push(Fragment::Box(fragment));
                     }
@@ -3668,7 +4783,14 @@ impl Layout<'_> {
         *open = stack.iter().map(|entry| entry.0).collect();
         for (at, (b, index, start, starts_here, baseline)) in stack.into_iter().enumerate().rev() {
             x += right_edge(b, starts_here, false);
-            let mut piece = self.inline_fragment(b, start, x, (starts_here, false), baseline, cb_width);
+            let mut piece = self.inline_fragment(
+                (b, spec.style(tree, b)),
+                start,
+                x,
+                (starts_here, false),
+                baseline,
+                cb_width,
+            );
             if color_barrier.is_none_or(|depth| at < depth) {
                 paint(&mut piece.style, first_color);
             }
@@ -3704,6 +4826,7 @@ impl Layout<'_> {
             LineFragment {
                 rect: Rect { height, ..spec.band },
                 forced_break: spec.forced.is_some(),
+                cleared: 0.,
                 baseline,
                 children,
                 direction: block_style.direction,
@@ -3716,7 +4839,7 @@ impl Layout<'_> {
     /// end edges only where the box starts and ends (`ends`).
     fn inline_fragment(
         &mut self,
-        id: BoxId,
+        (id, style): (BoxId, &Arc<ComputedValues>),
         start: f32,
         end: f32,
         ends: (bool, bool),
@@ -3724,7 +4847,7 @@ impl Layout<'_> {
         cb_width: f32,
     ) -> BoxFragment {
         let b = self.tree.get(id);
-        let style = b.style.clone();
+        let style = style.clone();
         let mut padding = padding(&style, cb_width);
         let mut border = border(&style);
         let mut margin = margins_auto_zero(&style, cb_width);
@@ -3764,6 +4887,13 @@ impl Layout<'_> {
     /// Inline content's min-content width (its widest unbreakable piece) and max-content
     /// width (its widest line when only forced breaks break it).
     pub(crate) fn inline_intrinsic_widths(&mut self, id: BoxId) -> (f32, f32) {
+        let (min, max, _) = self.inline_run_widths(id, 0.);
+        (min, max)
+    }
+
+    /// The intrinsic widths of lines whose first one stands beside `floats` of this width, and the
+    /// width that the last one reaches.
+    pub(crate) fn inline_run_widths(&mut self, id: BoxId, floats: f32) -> (f32, f32, f32) {
         let tree = self.tree;
         let (items, ruby) = inline_items(tree, id);
         let (mut min, mut max) = (0.0f32, 0.0f32);
@@ -3774,8 +4904,11 @@ impl Layout<'_> {
             .get(&id)
             .map_or((0., 0.), |&cap| self.outer_intrinsic_widths(cap));
         min = min.max(cap_min);
-        let (first_indent, rest_indent) = self.indents(&tree.get(id).style, &items, None);
-        let (mut line, mut unbreakable, mut hang) = (cap_max + first_indent, first_indent, 0.0f32);
+        let bidi = (Tracking::needed(tree, id, &items) || ParagraphLevels::turn_glyphs(tree, id, &items))
+            .then(|| ParagraphLevels::new(tree, id, &items));
+        self.join_texts(id, &items, &ruby, bidi.as_ref());
+        let (first_indent, rest_indent) = self.indents(&tree.get(id).style, &items, None, bidi.as_ref());
+        let (mut line, mut unbreakable, mut hang) = (floats + cap_max + first_indent, first_indent, 0.0f32);
         // Max-content has no soft wraps. Preserved spaces count even
         // when they would hang at a min-content soft break.
         let mut collapsed = 0.;
@@ -3784,6 +4917,9 @@ impl Layout<'_> {
         let mut opening = 0.;
         let mut hyphen_width = 0.;
         let mut autospace = Autospace::default();
+        // CSS 2.2 §16.1: the indent stands before the first box of the line, whatever that box
+        // is. No line can break between the two.
+        let mut indented = first_indent != 0.;
         for item in items {
             if matches!(item, Item::Atomic { .. } | Item::Break(_)) {
                 autospace = Autospace::default();
@@ -3800,6 +4936,7 @@ impl Layout<'_> {
                     unbreakable += std::mem::take(&mut opening) + edge;
                 }
                 Item::Break(_) => {
+                    indented = false;
                     hyphen_width = 0.;
                     max = max.max(line - collapsed);
                     collapsed = 0.;
@@ -3807,14 +4944,25 @@ impl Layout<'_> {
                     (line, unbreakable, hang) = (rest_indent, rest_indent, 0.0);
                 }
                 Item::Placeholder(_) => {}
+                // CSS 2.2 §10.3.5. Without soft wraps the float stands beside its line.
+                Item::Float(b) => {
+                    let (float_min, float_max) = self.outer_intrinsic_widths(b);
+                    min = min.max(float_min);
+                    line += float_max;
+                }
                 Item::Atomic { id: b, wrap_before } => {
                     hyphen_width = 0.;
                     let (atomic_min, atomic_max) = self.outer_intrinsic_widths(b);
-                    if wrap_before {
+                    let first = std::mem::take(&mut indented);
+                    if wrap_before && !first {
                         min = min.max(unbreakable - hang);
                         unbreakable = rest_indent;
                     }
-                    line += atomic_max;
+                    let gap = bidi.as_ref().map_or(0., |levels| levels.atomic_gap(b));
+                    if !wrap_before {
+                        unbreakable += gap;
+                    }
+                    line += gap + atomic_max;
                     collapsed = 0.;
                     unbreakable += std::mem::take(&mut opening) + atomic_min;
                     hang = 0.0;
@@ -3823,14 +4971,13 @@ impl Layout<'_> {
                     let style = &tree.get(b).style;
                     let wrap = wraps(style);
                     let emergency_min = effective_overflow_wrap(style) == OverflowWrap::Anywhere;
+                    indented &= text_of(tree, b).is_empty();
                     if let Some(ids) = ruby.get(&b) {
-                        let base = self
-                            .segments(b, &tree.get(id).style)
-                            .iter()
-                            .map(|s| s.whole.width)
-                            .sum::<f32>();
+                        let segments = self.segments(b, &tree.get(id).style, bidi.as_ref());
+                        let before_gap = segments.first().map_or(0., |s| s.whole.before);
+                        let base = segments.iter().map(|s| s.whole.width + s.whole.before).sum::<f32>() - before_gap;
                         let width = base.max(self.measure_ruby(ids).width);
-                        let gap = autospace.before(text_of(tree, b), style);
+                        let gap = before_gap + autospace.before(text_of(tree, b), style);
                         if before != Boundary::None {
                             let marker = if before == Boundary::Hyphen { hyphen_width } else { 0. };
                             min = min.max(unbreakable - hang + marker);
@@ -3845,7 +4992,8 @@ impl Layout<'_> {
                         collapsed = 0.;
                         continue;
                     }
-                    for (i, segment) in self.segments(b, &tree.get(id).style).iter().enumerate() {
+                    let ch = self.font_info(style).ch;
+                    for (i, segment) in self.segments(b, &tree.get(id).style, bidi.as_ref()).iter().enumerate() {
                         let may_break = if i == 0 {
                             before.ordinary() || before == Boundary::Emergency && emergency_min
                         } else {
@@ -3861,8 +5009,8 @@ impl Layout<'_> {
                             unbreakable = rest_indent;
                         }
                         unbreakable += std::mem::take(&mut opening);
-                        let whole = segment.whole.at(text_of(tree, b), line, style.font_size);
-                        let gap = autospace.before(&text_of(tree, b)[whole.start..whole.end], style);
+                        let whole = segment.whole.at(text_of(tree, b), line + segment.whole.before, ch);
+                        let gap = whole.before + autospace.before(&text_of(tree, b)[whole.start..whole.end], style);
                         line += gap;
                         if !may_break {
                             unbreakable += gap;
@@ -3872,12 +5020,14 @@ impl Layout<'_> {
                                 && style.word_break != WordBreak::BreakAll
                                 && !emergency_min)
                         {
-                            unbreakable += segment.whole.at(text_of(tree, b), unbreakable, style.font_size).width;
+                            unbreakable += segment.whole.at(text_of(tree, b), unbreakable, ch).width;
                         } else {
                             for (j, part) in segment.parts.iter().enumerate() {
                                 if j != 0 && (part.regular || emergency_min) {
                                     min = min.max(unbreakable - hang);
                                     unbreakable = rest_indent;
+                                } else if j != 0 {
+                                    unbreakable += part.before;
                                 }
                                 unbreakable += part.width;
                                 hang = part.trailing;
@@ -3885,11 +5035,11 @@ impl Layout<'_> {
                         }
                         line += whole.width;
                         collapsed = if collapses_spaces(style.white_space) {
-                            whole.hanging_width(collapsed)
+                            whole.hanging_width(collapsed + gap)
                         } else {
                             0.
                         };
-                        hang = whole.hanging_width(hang);
+                        hang = whole.hanging_width(hang + if may_break { 0. } else { gap });
                         hyphen_width = segment.hyphen.as_ref().map_or(0., |h| h.run.width);
                     }
                 }
@@ -3899,15 +5049,160 @@ impl Layout<'_> {
         // Measure a word at the next break, after any closing inline
         // margins. A negative end margin can reduce its contribution.
         min = min.max(unbreakable - hang);
-        (min, max.max(min))
+        (min, max.max(min), line - collapsed)
+    }
+}
+
+/// The direction of a paragraph with `unicode-bidi: plaintext`, unless it has no strong character:
+/// then its lines keep that of the paragraph before it, or of the block (css-text-3 #bidi-linebox).
+fn strong_direction(tree: &BoxTree, paragraph: &[Item]) -> Option<CssDirection> {
+    let strong = paragraph.iter().find_map(|item| match item {
+        Item::Text(id, _) => lhtml_text::unicode::paragraph_direction(text_of(tree, *id)),
+        _ => None,
+    })?;
+    Some(match strong {
+        Direction::Rtl => CssDirection::Rtl,
+        Direction::Ltr => CssDirection::Ltr,
+    })
+}
+
+// A logical boundary travels with its adjacent runs through UAX #9 L2.
+// A gap reverses with them exactly when BOTH sides reverse. This also
+// identifies the visual neighbours of a split inline before soft wrapping.
+fn spaced_order(levels: &[u8], tabs: Vec<usize>) -> Vec<usize> {
+    let mut slots = Vec::with_capacity(levels.len() * 2);
+    for (i, &level) in levels.iter().enumerate() {
+        if i != 0 {
+            slots.push(level.min(levels[i - 1]));
+        }
+        slots.push(level);
+    }
+    if tabs.is_empty() {
+        return reorder_line(&slots);
+    }
+    // A tab and its two adjoining boundaries stay fixed.
+    let mut order: Vec<_> = (0..slots.len()).collect();
+    let mut start = 0;
+    for end in tabs.into_iter().map(|i| (2 * i).saturating_sub(1)).chain([slots.len()]) {
+        if start < end {
+            for (at, i) in reorder_line(&slots[start..end]).into_iter().enumerate() {
+                order[start + at] = start + i;
+            }
+        }
+        start = end + 3;
+    }
+    order
+}
+
+#[derive(Default)]
+struct Tracking {
+    // Only leaf and direction changes need an entry. Inside a directional
+    // run the shaper has already used that text's own letter-spacing.
+    before: HashMap<usize, f32>,
+}
+
+impl Tracking {
+    fn gap(&self, base: usize, text: &str, byte: usize, previous: Option<usize>, spacing: f32) -> f32 {
+        self.before.get(&(base + byte)).copied().unwrap_or_else(|| {
+            if previous.is_some_and(|start| lhtml_text::unicode::suppress_tracking(text, start..byte)) {
+                0.
+            } else {
+                spacing
+            }
+        })
+    }
+
+    fn needed(tree: &BoxTree, root: BoxId, items: &[Item]) -> bool {
+        tree.get(root).style.letter_spacing != 0.
+            || items.iter().any(
+                |item| matches!(*item, Item::Start(b) | Item::Text(b, _) if tree.get(b).style.letter_spacing != 0.),
+            )
+    }
+
+    fn new(tree: &BoxTree, root: BoxId, items: &[Item], bidi: &ParagraphLevels) -> Self {
+        let mut spacing = Self::default();
+        if !Self::needed(tree, root, items) {
+            return spacing;
+        }
+        let mut parents = HashMap::new();
+        let mut stack = vec![root];
+        for paragraph in items.split(|item| matches!(item, Item::Break(_))) {
+            let mut runs = Vec::new();
+            let mut levels = Vec::new();
+            let mut tabs = Vec::new();
+            for item in paragraph {
+                match *item {
+                    Item::Start(b) => {
+                        parents.insert(b, (stack.len(), *stack.last().unwrap()));
+                        stack.push(b);
+                    }
+                    Item::End(_) => {
+                        stack.pop();
+                    }
+                    Item::Atomic { id, .. } => {
+                        parents.insert(id, (stack.len(), *stack.last().unwrap()));
+                        let byte = bidi.starts[&id];
+                        runs.push((id, byte, true, false));
+                        levels.push(bidi.levels[byte]);
+                    }
+                    Item::Text(id, _) => {
+                        parents.insert(id, (stack.len(), *stack.last().unwrap()));
+                        let mut previous = None;
+                        for (i, c) in text_of(tree, id).char_indices() {
+                            if c == SOFT_HYPHEN || c != '\t' && lhtml_text::unicode::zero_width_control(c) {
+                                continue;
+                            }
+                            let byte = bidi.starts[&id] + i;
+                            let level = bidi.levels[byte];
+                            let cursive = lhtml_text::unicode::cursive_letter(c);
+                            if c == '\t' {
+                                tabs.push(runs.len());
+                            } else if previous == Some((level, cursive)) {
+                                continue;
+                            }
+                            runs.push((id, byte, false, cursive));
+                            levels.push(level);
+                            previous = (c != '\t').then_some((level, cursive));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(&(_, byte, _, _)) = runs.first() {
+                spacing.before.insert(byte, 0.);
+            }
+            let order = spaced_order(&levels, tabs.clone());
+            for i in (1..order.len()).step_by(2) {
+                let (mut left, _, atom, cursive) = runs[order[i - 1] / 2];
+                let (mut right, _, other_atom, _) = runs[order[i + 1] / 2];
+                let mut gap = 0.;
+                if !(cursive || atom && other_atom || tabs.binary_search(&(order[i - 1] / 2)).is_ok()) {
+                    while left != right {
+                        let depth = |b| parents.get(&b).map_or(0, |(d, _)| *d);
+                        if depth(left) >= depth(right) {
+                            left = parents[&left].1;
+                        } else {
+                            right = parents[&right].1;
+                        }
+                    }
+                    gap = tree.get(left).style.letter_spacing;
+                }
+                let byte = runs[order[i].div_ceil(2)].1;
+                spacing.before.insert(byte, gap);
+            }
+        }
+        spacing
     }
 }
 
 // Resolve the complete logical stream before wrapping. Inline edges and
 // positioned containers have geometry but no character in this stream.
 struct ParagraphLevels {
+    tracking: Tracking,
     starts: std::collections::HashMap<BoxId, usize>,
     levels: Vec<u8>,
+    /// Where each paragraph starts in the stream, and its embedding level.
+    bases: Vec<(usize, u8)>,
     /// Where the isolate controls sit in the stream, in order.
     isolates: Vec<usize>,
 }
@@ -3924,14 +5219,34 @@ impl ParagraphLevels {
             .min()
     }
 
-    /// Whether the isolates in `gap` keep what is around it from being reversed together.
-    fn parts(&self, gap: std::ops::Range<usize>) -> bool {
-        let level = |at: Option<usize>| at.and_then(|at| self.levels.get(at).copied()).unwrap_or(0);
-        let around = level(gap.start.checked_sub(1)).min(level(Some(gap.end)));
-        self.isolate_level(gap).is_some_and(|l| l < around)
+    /// Whether the levels can decide which of two mirrored characters is drawn. What is shaped to
+    /// measure the text is drawn later.
+    fn turn_glyphs(tree: &BoxTree, root: BoxId, items: &[Item]) -> bool {
+        let rtl = |id| tree.get(id).style.direction == CssDirection::Rtl;
+        let turned = rtl(root)
+            || items.iter().any(|item| match *item {
+                Item::Start(id) => rtl(id),
+                Item::Text(id, _) => !text_of(tree, id).is_ascii(),
+                _ => false,
+            });
+        turned
+            && items
+                .iter()
+                .any(|item| matches!(*item, Item::Text(id, _) if text_of(tree, id).contains(is_mirrored)))
     }
 
-    fn new(tree: &BoxTree, items: &[Item], style: &ComputedValues) -> Self {
+    /// The embedding level of the paragraph that holds the place `at`.
+    fn base_level(&self, at: usize) -> u8 {
+        let next = self.bases.partition_point(|&(start, _)| start <= at);
+        next.checked_sub(1).map_or(0, |i| self.bases[i].1)
+    }
+
+    fn atomic_gap(&self, id: BoxId) -> f32 {
+        self.tracking.before.get(&self.starts[&id]).copied().unwrap_or(0.)
+    }
+
+    fn new(tree: &BoxTree, root: BoxId, items: &[Item]) -> Self {
+        let style = &tree.get(root).style;
         let control = |b, start| {
             let s = &tree.get(b).style;
             let rtl = s.direction == CssDirection::Rtl;
@@ -3974,8 +5289,15 @@ impl ParagraphLevels {
 
         let mut starts = std::collections::HashMap::new();
         let mut levels = Vec::new();
+        let mut bases = Vec::new();
         let mut isolates = Vec::new();
         let mut open = Vec::new();
+        // Of a plaintext paragraph P2 and P3 find it, left to right if no character is strong.
+        let base = match style.direction {
+            _ if style.unicode_bidi == UnicodeBidi::Plaintext => None,
+            CssDirection::Rtl => Some(Direction::Rtl),
+            CssDirection::Ltr => Some(Direction::Ltr),
+        };
         for paragraph in items.split(|i| matches!(i, Item::Break(_))) {
             let mut text = String::new();
             let rtl = style.direction == CssDirection::Rtl;
@@ -4013,165 +5335,22 @@ impl ParagraphLevels {
                     _ => {}
                 }
             }
-            let base = if style.unicode_bidi == UnicodeBidi::Plaintext {
-                None
-            } else if rtl {
-                Some(Direction::Rtl)
-            } else {
-                Some(Direction::Ltr)
-            };
+            let direction = base.or_else(|| lhtml_text::unicode::paragraph_direction(&text));
+            bases.push((levels.len(), u8::from(direction == Some(Direction::Rtl))));
             for run in bidi_runs(&text, base) {
                 levels.resize(levels.len() + run.range.len(), run.level);
             }
         }
-        Self {
+        let mut bidi = Self {
             starts,
             levels,
+            bases,
             isolates,
-        }
-    }
-}
-
-// A mixed directional run can straddle a soft wrap. Use paragraph visual
-// order when it preserves every measured line and break opportunity.
-// Otherwise keep the breaker's geometry and apply L2 within each line.
-// Never split a cluster or move a positioned or decorated box between lines.
-fn place_wrapped(
-    lines: &mut [LineFragment],
-    offsets: &[Vec<usize>],
-    bidi: &ParagraphLevels,
-    budget: &mut Budget,
-) -> bool {
-    let levels = &bidi.levels;
-    if lines.len() < 2 {
-        return false;
-    }
-    let mut sources = Vec::new();
-    let mut ranks = Vec::new();
-    let mut slots = Vec::new();
-    let mut metrics = None;
-    let mut following = None;
-    for (row, (line, starts)) in lines.iter().zip(offsets).enumerate() {
-        let mut starts = starts.iter();
-        let index = slots.len();
-        let mut end = None;
-        for child in &line.children {
-            match child {
-                Fragment::Box(b)
-                    if b.kind == FragmentKind::Inline
-                        && b.children.is_empty()
-                        && b.margin_box().width == b.content.width
-                        && b.style.position == lhtml_css::properties::Position::Static =>
-                {
-                    continue;
-                }
-                Fragment::Text(t) if t.style.text_decorations.is_empty() && collapses_spaces(t.style.white_space) => {
-                    let Some(&base) = starts.next() else { return false };
-                    if following.is_some_and(|end| bidi.parts(end..base)) {
-                        return false;
-                    }
-                    following = Some(base + t.text.len());
-                    let m = (line.baseline, t.baseline, t.rect.y, t.rect.height);
-                    if metrics.replace(m).is_some_and(|old| old != m)
-                        || end.is_some_and(|x: f32| (x - t.rect.x).abs() > FIT_EPSILON)
-                    {
-                        return false;
-                    }
-                    let mut x = t.rect.x;
-                    let mut last = None;
-                    for g in &t.glyphs {
-                        if g.advance <= 0. || last.is_some_and(|c| c >= g.cluster) {
-                            return false;
-                        }
-                        last = Some(g.cluster);
-                        let byte = g.cluster as usize;
-                        let Some(&level) = levels.get(base + byte) else {
-                            return false;
-                        };
-                        ranks.push(level);
-                        slots.push((row, x, g.advance));
-                        sources.push((t, g, t.text.as_bytes().get(byte) == Some(&b' ')));
-                        x += g.advance;
-                    }
-                    end = Some(x);
-                }
-                _ => return false,
-            }
-        }
-        if index == slots.len() {
-            return false;
-        }
-    }
-    if ranks.iter().all(|&l| l == ranks[0]) {
-        return false;
-    }
-    let order = reorder_line(&ranks);
-    let mut destinations = vec![(0, 0.); slots.len()];
-    let mut changed = false;
-    for (i, &src) in order.iter().enumerate() {
-        let (row, x, width) = slots[i];
-        let (_, glyph, space) = sources[src];
-        if (glyph.advance - width).abs() > FIT_EPSILON || (i + 1 < slots.len() && row != slots[i + 1].0 && !space) {
-            return false;
-        }
-        destinations[src] = (row, x);
-        changed |= slots[src].0 != row;
-    }
-    if !changed {
-        return false;
-    }
-    let mut output: Vec<Vec<Fragment>> = vec![Vec::new(); lines.len()];
-    let mut i = 0;
-    while i < sources.len() {
-        let (t, _, _) = sources[i];
-        let row = destinations[i].0;
-        let first = i;
-        let mut left = f32::INFINITY;
-        let mut right = f32::NEG_INFINITY;
-        while i < sources.len() && std::ptr::eq(t, sources[i].0) && destinations[i].0 == row {
-            left = left.min(destinations[i].1);
-            right = right.max(destinations[i].1 + sources[i].1.advance);
-            i += 1;
-        }
-        let start = sources[first].1.cluster as usize;
-        let end = if i < sources.len() && std::ptr::eq(t, sources[i].0) {
-            sources[i].1.cluster as usize
-        } else {
-            t.text.len()
+            tracking: Tracking::default(),
         };
-        let Some(text) = t.text.get(start..end) else {
-            return false;
-        };
-        if first > 0 && std::ptr::eq(t, sources[first - 1].0) && (!budget.take(1, 0) || !budget.take_node(t.node, 1)) {
-            return false;
-        }
-        let glyphs = (first..i)
-            .map(|j| ShapedGlyph {
-                x: destinations[j].1 - left,
-                cluster: sources[j].1.cluster - start as u32,
-                ..*sources[j].1
-            })
-            .collect();
-        output[row].push(Fragment::Text(TextFragment {
-            node: t.node,
-            style: t.style.clone(),
-            rect: Rect {
-                x: left,
-                width: right - left,
-                ..t.rect
-            },
-            baseline: t.baseline,
-            font_size: t.font_size,
-            emphasis: None,
-            text: text.to_owned(),
-            glyphs,
-        }));
+        bidi.tracking = Tracking::new(tree, root, items, &bidi);
+        bidi
     }
-    for (line, texts) in lines.iter_mut().zip(output) {
-        line.children.retain(|c| !matches!(c, Fragment::Text(_)));
-        line.children.extend(texts);
-    }
-    true
 }
 
 // Keep the original DOM and paint order, carrying each local origin through
@@ -4207,11 +5386,29 @@ fn field_order(levels: &[u8], tabs: Vec<usize>) -> Vec<usize> {
     order
 }
 
-fn place_line(children: &mut [Fragment], offsets: &[usize], bidi: &ParagraphLevels) {
+/// Where one line's texts and atomic inlines come from.
+#[derive(Default)]
+struct LineText {
+    /// Their start in the paragraph's stream, in order.
+    starts: Vec<usize>,
+    /// The space `text-autospace` puts before a character on this line, by its place there.
+    autospace: HashMap<usize, f32>,
+    /// How much white space hangs out of a right-to-left line at its left end.
+    hanging: f32,
+}
+
+fn place_line(children: &mut [Fragment], line: &LineText, bidi: &ParagraphLevels) {
     let levels = &bidi.levels;
+    let base = line.starts.first().map_or(0, |&start| bidi.base_level(start));
+    // Neutral text goes from left to right and hangs on the right, also in a line of the other
+    // direction, which only aligns it.
+    let hanging = if base == 1 { line.hanging } else { 0. };
     let mut leaves = Vec::new();
     inline_leaves(children, 0., &mut leaves);
-    // Preserved whitespace can span several text leaves, including isolated tabs.
+    // UAX #9 L1: white space at the end of the line has the paragraph's level, whatever is
+    // around it. It can span several text leaves, including isolated tabs. Collapsible space is
+    // gone there (CSS Text §4.1.2): what the source run keeps of it stays behind the text.
+    let gone = |t: &TextFragment| collapses_spaces(t.style.white_space);
     let body = leaves
         .iter()
         .rposition(|(item, _)| match item {
@@ -4223,9 +5420,11 @@ fn place_line(children: &mut [Fragment], offsets: &[usize], bidi: &ParagraphLeve
     let mut clusters = Vec::new();
     let mut previous = None;
     let mut gaps = Vec::new();
+    let tracked = !bidi.tracking.before.is_empty() || !line.autospace.is_empty();
+    let mut tracking = Vec::new();
     let mut start = 0.;
     let mut following = None;
-    for (i, ((item, origin), &offset)) in leaves.iter().take(body).zip(offsets).enumerate() {
+    for (i, ((item, origin), &offset)) in leaves.iter().zip(&line.starts).enumerate() {
         let rect = match item {
             Fragment::Text(t) => t.rect,
             Fragment::Box(b) => b.margin_box(),
@@ -4234,13 +5433,14 @@ fn place_line(children: &mut [Fragment], offsets: &[usize], bidi: &ParagraphLeve
         let left = origin + rect.x;
         gaps.push(left - previous.unwrap_or(left));
         if i == 0 {
-            start = left;
+            start = left - hanging;
         }
         previous = Some(left + rect.width);
         if let Some(end) = following
             && let Some(level) = bidi.isolate_level(end..offset)
         {
             clusters.push((level, usize::MAX, Vec::new()));
+            tracking.push(0.);
         }
         following = Some(
             offset
@@ -4251,25 +5451,61 @@ fn place_line(children: &mut [Fragment], offsets: &[usize], bidi: &ParagraphLeve
         );
         match item {
             Fragment::Text(t) => {
-                let end = if i + 1 == body && hangs_at_line_end(&t.style) {
+                let end = if i >= body {
+                    0
+                } else if i + 1 == body && hangs_at_line_end(&t.style) {
                     t.text.trim_end_matches([' ', '\t']).len()
                 } else {
                     t.text.len()
                 };
                 let mut indices: Vec<_> = (0..t.glyphs.len())
-                    .filter(|&j| (t.glyphs[j].cluster as usize) < end)
+                    .filter(|&j| (t.glyphs[j].cluster as usize) < end || !gone(t))
                     .collect();
                 indices.sort_by_key(|&j| t.glyphs[j].cluster);
+                let mut previous_byte = None;
                 for group in indices.chunk_by(|&a, &b| t.glyphs[a].cluster == t.glyphs[b].cluster) {
                     let byte = t.glyphs[group[0]].cluster as usize;
-                    let level = levels.get(offset + byte).copied().unwrap_or(0);
-                    if t.text.as_bytes().get(byte) == Some(&b'\t') {
+                    let level = if byte < end {
+                        levels.get(offset + byte).copied().unwrap_or(0)
+                    } else {
+                        base
+                    };
+                    if byte < end && t.text.as_bytes().get(byte) == Some(&b'\t') {
                         tabs.push(clusters.len());
+                    }
+                    if tracked {
+                        if t.text
+                            .get(byte..)
+                            .and_then(|s| s.chars().next())
+                            .is_some_and(|c| c != '\t' && lhtml_text::unicode::zero_width_control(c))
+                        {
+                            continue;
+                        }
+                        let gap = bidi
+                            .tracking
+                            .gap(offset, &t.text, byte, previous_byte, t.style.letter_spacing);
+                        let space = line.autospace.get(&(offset + byte)).copied().unwrap_or(0.);
+                        tracking.push(gap + space);
+                        if previous_byte.is_none() && i > 0 {
+                            // The space stands inside the text after marks that belong to the letter
+                            // before it, and have their glyph there.
+                            gaps[i] -= if byte == 0 { gap + space } else { gap };
+                        }
+                        previous_byte = Some(byte);
                     }
                     clusters.push((level, i, group.to_vec()));
                 }
             }
-            Fragment::Box(_) => clusters.push((levels[offset], i, Vec::new())),
+            Fragment::Box(_) => {
+                if tracked {
+                    let gap = bidi.tracking.before.get(&offset).copied().unwrap_or(0.);
+                    tracking.push(gap);
+                    if i > 0 {
+                        gaps[i] -= gap;
+                    }
+                }
+                clusters.push((levels[offset], i, Vec::new()));
+            }
             _ => unreachable!(),
         }
     }
@@ -4279,8 +5515,20 @@ fn place_line(children: &mut [Fragment], offsets: &[usize], bidi: &ParagraphLeve
     }
     let mut x = start;
     let mut lefts = vec![f32::INFINITY; leaves.len()];
-    for index in field_order(&runs, tabs) {
-        let (_, i, group) = &clusters[index];
+    let order = if tracked {
+        spaced_order(&runs, tabs)
+    } else {
+        field_order(&runs, tabs)
+    };
+    for mut index in order {
+        if tracked {
+            if index % 2 == 1 {
+                x += tracking[index.div_ceil(2)];
+                continue;
+            }
+            index /= 2;
+        }
+        let (level, i, group) = &clusters[index];
         let Some((item, origin)) = leaves.get_mut(*i) else {
             continue;
         };
@@ -4289,10 +5537,24 @@ fn place_line(children: &mut [Fragment], offsets: &[usize], bidi: &ParagraphLeve
         match item {
             Fragment::Text(t) => {
                 lefts[*i] = lefts[*i].min(x - *origin);
+                // The first glyph that moves the pen stands on it. What is attached to that
+                // glyph, before or after it, keeps its offset.
+                let base = group.iter().position(|&j| t.glyphs[j].advance != 0.).unwrap_or(0);
+                let mut pen = t.glyphs[group[base]].x;
+                // Spacing comes after a word separator and its marks: on the left from right to
+                // left, where the shaper's order left it on the right.
+                let byte = t.glyphs[group[0]].cluster as usize;
+                let spaced = t.text.get(byte..).is_some_and(|s| s.starts_with(word_separator));
+                let lead = if level % 2 == 1 && spaced && base + 1 < group.len() {
+                    t.glyphs[group[group.len() - 1]].advance
+                } else {
+                    0.
+                };
                 for &j in group {
                     let g = &mut t.glyphs[j];
-                    g.x = x - *origin - t.rect.x;
+                    g.x = x - *origin - t.rect.x + lead + (g.x - pen);
                     x += g.advance;
+                    pen += g.advance;
                 }
             }
             Fragment::Box(b) => {
@@ -4307,16 +5569,21 @@ fn place_line(children: &mut [Fragment], offsets: &[usize], bidi: &ParagraphLeve
         if let Fragment::Text(t) = item
             && left.is_finite()
         {
-            let shift = left - t.rect.x;
-            for g in &mut t.glyphs {
-                g.x -= shift;
-            }
-            t.rect.x = left;
-            if shift != 0. && !t.style.text_decorations.is_empty() {
-                for d in Arc::make_mut(&mut Arc::make_mut(&mut t.style).text_decorations) {
-                    d.phase += shift;
-                }
-            }
+            set_left(t, left);
+        }
+    }
+}
+
+/// Moves the left edge of a text without moving its glyphs or the waves under them.
+fn set_left(t: &mut TextFragment, left: f32) {
+    let shift = left - t.rect.x;
+    for g in &mut t.glyphs {
+        g.x -= shift;
+    }
+    t.rect.x = left;
+    if shift != 0. && !t.style.text_decorations.is_empty() {
+        for d in Arc::make_mut(&mut Arc::make_mut(&mut t.style).text_decorations) {
+            d.phase += shift;
         }
     }
 }
@@ -4324,6 +5591,11 @@ fn place_line(children: &mut [Fragment], offsets: &[usize], bidi: &ParagraphLeve
 /// A placeholder-only line preserves tree order but cannot separate margins
 /// or supply an inline-block baseline. A real line can have zero height too.
 pub(crate) fn is_placeholder_line(line: &LineFragment) -> bool {
+    line.rect.height == 0.0 && line.baseline == 0.0 && holds_only_placeholders(line)
+}
+
+/// Whether there is something out of flow on the line and nothing else.
+pub(crate) fn holds_only_placeholders(line: &LineFragment) -> bool {
     fn only_placeholders(children: &[Fragment], found: &mut bool) -> bool {
         children.iter().all(|child| match child {
             Fragment::Box(b) if b.style.position.is_absolute() => {
@@ -4335,7 +5607,7 @@ pub(crate) fn is_placeholder_line(line: &LineFragment) -> bool {
         })
     }
     let mut found = false;
-    line.rect.height == 0.0 && line.baseline == 0.0 && only_placeholders(&line.children, &mut found) && found
+    only_placeholders(&line.children, &mut found) && found
 }
 
 /// Baselines relative to the fragment origin, synthesized at the border edge.
@@ -4348,6 +5620,10 @@ pub(crate) fn natural_flex_baseline(b: &BoxFragment, last: bool) -> Option<f32> 
     let own = b.flex_baselines[usize::from(last)];
     if own.is_some() || crate::box_tree::uses_flex_layout(&b.style) {
         return own.map(|y| b.content.y + y);
+    }
+    // Columns have no baseline across the block axis of a horizontal container.
+    if b.style.writing_mode != WritingMode::HorizontalTb {
+        return None;
     }
     let line = |child: &Fragment| match child {
         Fragment::Line(l) if !is_placeholder_line(l) => Some(l.rect.y + l.baseline),
@@ -4366,20 +5642,52 @@ pub(crate) fn natural_flex_baseline(b: &BoxFragment, last: bool) -> Option<f32> 
     y.map(|y| b.content.y + y)
 }
 
+/// The baseline of the column that gives a vertical box its own, in its content box: the last
+/// one of a block, the first one of a grid or a flex container.
+fn column_baseline(b: &BoxFragment, first: bool, alphabetic: bool) -> Option<f32> {
+    if b.style.writing_mode == WritingMode::HorizontalTb {
+        return None;
+    }
+    use lhtml_css::properties::Display::{Flex, Grid, InlineFlex, InlineGrid};
+    let first = first || matches!(b.style.display, Flex | Grid | InlineFlex | InlineGrid);
+    let column = |child: &Fragment| match child {
+        Fragment::Line(line) if !is_placeholder_line(line) => {
+            Some(crate::flow::vertical::column_baseline(line, alphabetic))
+        }
+        Fragment::Box(b) if !b.style.position.is_absolute() => {
+            column_baseline(b, first, alphabetic).map(|x| b.content.x + x)
+        }
+        _ => None,
+    };
+    if first {
+        b.children.iter().find_map(column)
+    } else {
+        b.children.iter().rev().find_map(column)
+    }
+}
+
 /// CSS 2.2 §10.8.1. An inline-block exports the baseline of its last
 /// in-flow line box if block-axis overflow is visible. Clipping only
 /// the inline ends of a line leaves its baseline intact. Otherwise, as for replaced
-/// elements, use the bottom margin edge (not for a button).
+/// elements, use the bottom margin edge (not for a button). An inline-table exports the
+/// baseline of its first row.
 fn atomic_baseline(fragment: &BoxFragment) -> f32 {
     use lhtml_css::properties::Display;
     match fragment.style.display {
-        Display::InlineFlex if fragment.style.writing_mode == lhtml_css::properties::WritingMode::HorizontalTb => {
+        Display::InlineFlex | Display::InlineGrid
+            if fragment.style.writing_mode == lhtml_css::properties::WritingMode::HorizontalTb =>
+        {
             return natural_flex_baseline(fragment, false).unwrap_or_else(|| fragment.margin_box().height);
         }
         Display::InlineTable if fragment.children.iter().any(|f| matches!(f, Fragment::Line(_))) => {
             // Direct inline content represents a single anonymous cell when
             // there are no grid fragments. Its first line is the row baseline.
             return flex_baseline(fragment, false);
+        }
+        Display::InlineTable => {
+            if let Some(y) = crate::flow::first_table_row_baseline(&fragment.children) {
+                return fragment.content.y + y;
+            }
         }
         _ => {}
     }
@@ -4409,6 +5717,7 @@ fn atomic_baseline(fragment: &BoxFragment) -> f32 {
             // A block child that clips its block axis gives its bottom margin
             // edge in place of its lines, as the inline-block itself would.
             Fragment::Box(b) if flow && b.style.overflow_y.clips() => Some(b.margin_box().bottom()),
+            Fragment::Box(b) if b.style.writing_mode != WritingMode::HorizontalTb => None,
             Fragment::Box(b) => last_line(&b.children, flows(&b.style), flows).map(|y| b.content.y + y),
             Fragment::Text(_) => None,
         })

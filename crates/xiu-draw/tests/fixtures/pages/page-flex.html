@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<!-- See: a dark bar with one word at its left and two at its right; below it a narrow orange box and a green one that
+     takes the rest of the width, equally high; then five blue boxes, three in the first row and two centred under them. -->
+<html lang=en>
+<meta charset=utf-8>
+<title>page: flex</title>
+<style>
+body { margin: 6px; font-size: 8px; line-height: 12px }
+nav { display: flex; gap: 6px; padding: 4px; background: #303030; color: white }
+nav b { margin-right: auto }
+main { display: flex; gap: 4px; margin: 6px 0 }
+aside { flex: 0 0 36px; background: #ffa000 }
+section { flex: 1; height: 32px; background: #40c040 }
+.row { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px }
+.row i { width: 44px; height: 14px; background: #4080ff }
+</style>
+<nav><b>Xiu</b><span>one</span><span>two</span></nav>
+<main><aside></aside><section></section></main>
+<div class=row><i></i><i></i><i></i><i></i><i></i></div>

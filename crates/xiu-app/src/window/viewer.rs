@@ -185,7 +185,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         any
     }
 
-    /// Only from the local session URL command or address bar.
+    /// Only from the local session URL command or address line.
     pub(super) fn view_session(&mut self, launch: &Launch) -> bool {
         self.focused
             && session_action(launch).is_some_and(|action| self.show_action(action).is_ok())

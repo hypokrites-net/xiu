@@ -142,13 +142,27 @@ fn at_rest_no_pass_of_the_switch_is_drawn_and_none_is_made() {
     assert!(!scene.painter.tube_made(), "made before the first switch");
     // While it moves the columns are added up into one row, and the lit area is drawn in the
     // panel's pass, in the panel's place.
-    let moving = frame(&mut scene, &gpu, &text, Some(0.5));
+    // (the rows are given once more at a switch's start, as shapes too; at this level only the
+    // line of light is there, and no letters are drawn)
+    let moving = frame(&mut scene, &gpu, &text, Some(0.3));
+    assert_eq!(
+        scene.painter.recorded.passes,
+        ["console", "background", "columns", "tube"]
+    );
+    assert!(scene.painter.tube_made());
+    assert!(moving != still);
+    // Once the picture itself is lit its letters are drawn pressed, from their shapes; open, it
+    // is the still picture again.
+    frame(&mut scene, &gpu, &text, Some(0.8));
+    assert_eq!(
+        scene.painter.recorded.passes,
+        ["background", "letters", "columns", "tube"]
+    );
+    frame(&mut scene, &gpu, &text, Some(OPEN));
     assert_eq!(
         scene.painter.recorded.passes,
         ["background", "columns", "tube"]
     );
-    assert!(scene.painter.tube_made());
-    assert!(moving != still);
     // At rest again: the panel as ever, the same pixels as before the switch.
     let after = frame(&mut scene, &gpu, &text, None);
     assert_eq!(scene.painter.recorded.passes, ["background", "panel"]);
@@ -169,7 +183,7 @@ fn over_a_page_the_text_is_drawn_after_it_and_covers_it_only_where_it_is_lit() {
     let before = frame(&mut scene, &gpu, &text, Some(0.6));
     assert_eq!(
         scene.painter.recorded.passes,
-        ["console", "background", "columns"]
+        ["console", "background", "letters", "columns"]
     );
     let top = scene.painter.margins().top as usize * scene.size.0 as usize;
     assert!(before.as_chunks::<4>().0[top..].iter().all(|p| *p == BLACK));
@@ -195,7 +209,7 @@ fn over_a_page_the_text_is_drawn_after_it_and_covers_it_only_where_it_is_lit() {
         .tube_after_page(&gpu.device, &gpu.queue, &target);
     assert_eq!(
         scene.painter.recorded.passes,
-        ["console", "background", "columns", "tube"]
+        ["console", "background", "letters", "columns", "tube"]
     );
     let pixels = scene.pixels(&gpu, false);
     let (w, h) = scene.size;
@@ -344,6 +358,114 @@ fn the_letters_are_squeezed_and_stretched_smoothly_no_stroke_drops_out() {
         roughest < 0.04 * mean,
         "a step differs from the next by {roughest}, the mean light is {mean}"
     );
+}
+
+/// A scene of peaks: letters of one shape, which have an outline or only its bitmap.
+fn peaks(gpu: &HeadlessDevice, text: &Term, outlines: bool) -> TestConsole {
+    let cache = xiu_glyphs::GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+    let source = crate::letters::tests::Peaks::source(outlines);
+    TestConsole::with_glyphs(gpu, text, 1., cache, source, Default::default())
+}
+
+/// The mean and the most two pictures differ, in levels of 255.
+fn differ(a: &[u8], b: &[u8]) -> (f64, u8) {
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    let most = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+    (sum as f64 / a.len() as f64, most.unwrap())
+}
+
+#[test]
+fn a_letter_with_an_outline_is_drawn_from_it_while_the_picture_is_pressed_and_only_then() {
+    let Some(gpu) = headless_device() else { return };
+    let text = shell_text();
+    let [mut shapes, mut bitmaps] = [true, false].map(|outlines| peaks(&gpu, &text, outlines));
+    let mut both = |level| {
+        let a = frame(&mut shapes, &gpu, &text, level);
+        let b = frame(&mut bitmaps, &gpu, &text, level);
+        differ(&a, &b)
+    };
+    for still in [None, Some(OPEN), None] {
+        assert_eq!(
+            both(still),
+            (0., 0),
+            "{still:?}: the still text is its bitmaps"
+        );
+    }
+    let (mean, most) = both(Some(0.8));
+    eprintln!("pressed, the shapes differ from resized bitmaps by {mean:.3}, at most {most}");
+    assert!(most > 8, "{most}");
+    // after a moment that is open, where there is no pressed picture, it is shown again
+    for open in [None, Some(OPEN)] {
+        frame(&mut shapes, &gpu, &text, open);
+        let again = frame(&mut shapes, &gpu, &text, Some(0.8));
+        let fresh = frame(&mut peaks(&gpu, &text, true), &gpu, &text, Some(0.8));
+        assert_eq!(differ(&again, &fresh), (0., 0), "{open:?}");
+    }
+}
+
+#[test]
+fn from_the_still_picture_to_the_shapes_nothing_jumps() {
+    let Some(gpu) = headless_device() else { return };
+    let text = shell_text();
+    // The last of the opening in even steps, onto the open picture, all the way over which the
+    // shapes take over (a pixel stands for half as much again at its start): no step is much
+    // further than the pressing itself makes it. On a flat tab, and on a panel moved closer,
+    // whose picture has more pixels than the tab.
+    let mut closer = xiu_core::scene::Scene::default();
+    closer.input(
+        xiu_core::scene::Input::Wheel(2.),
+        xiu_core::scene::Chord::Ctrl,
+        false,
+    );
+    for pose in [xiu_core::scene::Pose::FLAT, closer.pose()] {
+        let mut scene = peaks(&gpu, &text, true);
+        scene.painter.set_scene(pose, true);
+        let mut last: Option<Vec<u8>> = None;
+        let mut steps = Vec::new();
+        for i in 0..=320 {
+            let level = OPEN - 0.0002 * f64::from(320 - i);
+            let pixels = frame(&mut scene, &gpu, &text, Some(level));
+            if let Some(last) = &last {
+                steps.push(differ(&pixels, last).0);
+            }
+            last = Some(pixels);
+        }
+        let look = crate::tube::Look::at(OPEN - 0.064, scene.size, 1.);
+        assert!(4. * look.half.0 * look.half.1 < 1. / 1.5, "{look:?}");
+        let raster = scene.painter.console_texture().width();
+        assert_eq!(raster > scene.size.0, pose != xiu_core::scene::Pose::FLAT);
+        let mean = steps.iter().sum::<f64>() / steps.len() as f64;
+        let most = steps.iter().copied().fold(0., f64::max);
+        eprintln!(
+            "steps up to {most:.3} levels, {mean:.3} in the mean, the last {:.3}",
+            steps[319]
+        );
+        assert!(most < 3. * mean && most < 2., "{steps:?}");
+    }
+}
+
+#[test]
+fn text_that_changes_or_scrolls_while_it_is_switched_is_drawn_as_it_is() {
+    let Some(gpu) = headless_device() else { return };
+    let mut text = shell_text();
+    let mut scene = peaks(&gpu, &text, true);
+    frame(&mut scene, &gpu, &text, Some(0.8));
+    for change in [
+        "\x1b[3;5Hchanged \x1b[41mrow\x1b[0m",
+        "\x1b[12;1Hlast\r\n\r\nscrolled",
+    ] {
+        text.advance(change.as_bytes());
+        let after = frame(&mut scene, &gpu, &text, Some(0.8));
+        let fresh = frame(&mut peaks(&gpu, &text, true), &gpu, &text, Some(0.8));
+        assert!(
+            after == fresh,
+            "{change:?}: the switch draws the text before it"
+        );
+    }
 }
 
 /// What a run of frames did to the brightness.
@@ -583,11 +705,11 @@ fn a_tab_resized_while_it_is_switched_shows_its_new_picture() {
     );
 }
 
-/// A scheme that fills the frame with one blue.
+/// A scheme that fills the frame with one blue, and writes `ALPHA` of 255 as its alpha.
 #[derive(Default)]
-struct Blue(Option<wgpu::RenderPipeline>);
+pub(super) struct Blue<const ALPHA: u8 = 255>(Option<wgpu::RenderPipeline>);
 
-impl xiu_scheme::Scheme for Blue {
+impl<const ALPHA: u8> xiu_scheme::Scheme for Blue<ALPHA> {
     fn name(&self) -> &'static str {
         "blue"
     }
@@ -597,16 +719,22 @@ impl xiu_scheme::Scheme for Blue {
     }
 
     fn init(&mut self, gpu: &xiu_scheme::Gpu<'_>, _: &xiu_scheme::Theme) {
+        let alpha = f32::from(ALPHA) / 255.;
         let module = gpu
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: None,
                 source: wgpu::ShaderSource::Wgsl(
-                    "@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-                         return vec4f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1., 0, 1);
-                     }
-                     @fragment fn fragment() -> @location(0) vec4f { return vec4f(0, 0, 1, 1); }"
-                        .into(),
+                    format!(
+                        "@vertex fn vertex(@builtin(vertex_index) i: u32)
+                             -> @builtin(position) vec4f {{
+                             return vec4f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1., 0, 1);
+                         }}
+                         @fragment fn fragment() -> @location(0) vec4f {{
+                             return vec4f(0, 0, 1, {alpha});
+                         }}"
+                    )
+                    .into(),
                 ),
             });
         self.0 = Some(
@@ -651,16 +779,13 @@ impl xiu_scheme::Scheme for Blue {
     }
 }
 
-#[test]
-fn over_a_scheme_only_the_lit_area_is_dimmed_and_as_much_as_under_still_text() {
-    let Some(gpu) = headless_device() else { return };
-    let text = shell_text();
-    let mut scene = TestConsole::new(&gpu, &text, 1., 5 * 512 * 512);
+/// The painter of `scene` with a scheme of one blue chosen, its alpha `ALPHA` of 255.
+pub(super) fn blue_scheme<const ALPHA: u8>(scene: &mut TestConsole, gpu: &HeadlessDevice) {
     let registry = xiu_scheme::Registry::new().with(|registry| {
         registry.add(xiu_scheme::Entry {
             name: "blue",
             description: "one blue",
-            make: |_| Box::<Blue>::default(),
+            make: |_| Box::<Blue<ALPHA>>::default(),
         });
     });
     let schemes = crate::paint::Schemes {
@@ -669,25 +794,56 @@ fn over_a_scheme_only_the_lit_area_is_dimmed_and_as_much_as_under_still_text() {
     };
     scene.painter.set_schemes(&gpu.device, &gpu.queue, schemes);
     assert!(scene.painter.set_scheme("blue"));
+}
+
+/// A frame of `text` over the scheme at its start, the overlay shown.
+pub(super) fn over_scheme(scene: &mut TestConsole, gpu: &HeadlessDevice, text: &Term) -> Vec<u8> {
+    scheme_frame(scene, gpu, text, true)
+}
+
+/// As [`over_scheme`], the overlay hidden already: its text is on its way off.
+pub(super) fn switched_off_over_scheme(
+    scene: &mut TestConsole,
+    gpu: &HeadlessDevice,
+    text: &Term,
+) -> Vec<u8> {
+    scheme_frame(scene, gpu, text, false)
+}
+
+fn scheme_frame(
+    scene: &mut TestConsole,
+    gpu: &HeadlessDevice,
+    text: &Term,
+    shown: bool,
+) -> Vec<u8> {
+    scene.cache.begin_frame();
+    scene.painter.paint_term(
+        &gpu.device,
+        &gpu.queue,
+        &mut scene.cache,
+        &scene.target.create_view(&Default::default()),
+        scene.size,
+        text,
+        CellLook {
+            identity: 1,
+            ..CellLook::LINE_SHELL
+        },
+        Some(0.0),
+        Chrome::at_start(shown),
+    );
+    scene.pixels(gpu, false)
+}
+
+#[test]
+fn over_a_scheme_only_the_lit_area_is_dimmed_and_as_much_as_under_still_text() {
+    let Some(gpu) = headless_device() else { return };
+    let text = shell_text();
+    let mut scene = TestConsole::new(&gpu, &text, 1., 5 * 512 * 512);
+    blue_scheme::<255>(&mut scene, &gpu);
     let (w, h) = scene.size;
     let mut paint = |level: Option<f64>| {
         scene.painter.set_tube(level.map(Moment::from));
-        scene.cache.begin_frame();
-        scene.painter.paint_term(
-            &gpu.device,
-            &gpu.queue,
-            &mut scene.cache,
-            &scene.target.create_view(&Default::default()),
-            scene.size,
-            &text,
-            CellLook {
-                identity: 1,
-                ..CellLook::LINE_SHELL
-            },
-            Some(0.0),
-            Chrome::at_start(true),
-        );
-        scene.pixels(&gpu, false)
+        over_scheme(&mut scene, &gpu, &text)
     };
     // still text: the whole scheme is dimmed under it
     let still = paint(None);

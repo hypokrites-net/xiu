@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<!-- See: a centred caption over a table as wide as the page with thin grey lines; a blue head with white text; two rows
+     with numbers at the right, the second row on light grey; a foot whose first cell goes over two columns. -->
+<html lang=en>
+<meta charset=utf-8>
+<title>page: table</title>
+<style>
+body { margin: 6px; font-size: 8px; line-height: 12px }
+table { width: 100%; border-collapse: collapse }
+th, td { border: 1px solid #808080; padding: 2px 3px; text-align: left }
+thead th { background: #0000c0; color: white }
+tbody tr:nth-child(2) { background: #e0e0e0 }
+td:last-child { text-align: right }
+</style>
+<table>
+<caption>Sums</caption>
+<thead><tr><th>Name<th>Of<th>N</thead>
+<tbody><tr><td>One<td>a<td>1<tr><td>Two<td>bc<td>22</tbody>
+<tfoot><tr><td colspan=2>All<td>23</tfoot>
+</table>

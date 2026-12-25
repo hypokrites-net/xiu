@@ -124,8 +124,7 @@ mod imp {
 
         fn instance_for(&mut self, font: &WebFont, base: FontId, query: &FontQuery) -> Option<FontId> {
             // the descriptors stand for the face: synthesize only past what they claim
-            let synthesis = FontSynthesis::for_request(query.weight, query.style, font.weight.1, font.style);
-            self.on(base, |inner, id| inner.web_instance(id, query, synthesis))
+            self.on(base, |inner, id| inner.web_instance(id, query, font))
         }
 
         /// The document's face for a CSS family name nearest the query, among those whose
@@ -154,42 +153,67 @@ mod imp {
 
         /// The nearest face of a CSS family whose `unicode-range` and character map both take
         /// in `c`.
-        pub(crate) fn char_font(&mut self, name: &str, query: &FontQuery, c: char) -> Option<FontId> {
-            let mut candidates: Vec<(WebFont, FontId)> = self
+        pub(crate) fn char_font(&mut self, name: &str, query: &FontQuery, c: char) -> Option<(FontId, usize)> {
+            let mut candidates: Vec<_> = self
                 .active
                 .iter()
-                .filter(|(f, _)| f.family.eq_ignore_ascii_case(name) && f.in_range(c))
-                .cloned()
+                .enumerate()
+                .filter(|(_, (f, _))| f.family.eq_ignore_ascii_case(name) && f.in_range(c))
+                .map(|(index, (f, id))| (index, *id, f.distance(query)))
                 .collect();
-            candidates.sort_by_key(|(f, _)| f.distance(query));
-            for (font, base) in candidates {
+            candidates.sort_by_key(|(_, _, d)| *d);
+            for (index, base, _) in candidates {
                 if self.covers(base, c) {
-                    return self.instance_for(&font, base, query);
+                    let font = self.active[index].0.clone();
+                    return self.instance_for(&font, base, query).map(|id| (id, index));
                 }
             }
             None
         }
 
+        // Prefer explicit variation sequence coverage. For emoji without
+        // a cmap14 entry, use only the color capabilities of supplied faces.
+        pub(crate) fn supports_presentation(&self, index: usize, c: char, selector: char) -> bool {
+            use cosmic_text::skrifa::{
+                prelude::{FontRef, MetadataProvider},
+                raw::TableProvider,
+            };
+            let Ok(face) = FontRef::from_index(&self.active[index].0.data, 0) else {
+                return false;
+            };
+            if face.charmap().map_variant(c, selector).is_some() {
+                return true;
+            }
+            let color = face.colr().is_ok() || face.cbdt().is_ok() || face.sbix().is_ok();
+            color == (selector == '\u{fe0f}')
+        }
+
         /// Shapes text all drawn from one web face.
-        pub(crate) fn shape(&mut self, font: FontId, request: &ShapeRequest<'_>) -> ShapedRun {
+        pub(crate) fn shape(&mut self, font: FontId, index: usize, request: &ShapeRequest<'_>) -> ShapedRun {
             let Some(info) = self.face(font).cloned() else {
                 return ShapedRun::default();
             };
+            let web = &self.active[index].0;
+            let features = request.font.web_features(web, request.features);
             let query = FontQuery {
                 families: vec![Family::Named(info.family.clone())],
-                ..request.font.clone()
+                ..request.font.web_query(web).into_owned()
             };
             let (slot, _) = split(font);
             let Some(mut run) = self.with(slot, |inner| {
                 inner.shape(&ShapeRequest {
+                    size: info.overrides.glyph_size(request.size),
                     font: &query,
+                    features: &features,
                     ..*request
                 })
             }) else {
                 return ShapedRun::default();
             };
             for glyph in &mut run.glyphs {
-                glyph.font = join(slot, glyph.font).unwrap_or(font);
+                // The outer selection used CSS face descriptors. The inner
+                // database only knows the font file's intrinsic weight and style.
+                glyph.font = font;
             }
             run
         }
@@ -265,10 +289,13 @@ mod imp {
         pub(crate) fn family_match(&mut self, _: &str, _: &FontQuery) -> Option<FontId> {
             None
         }
-        pub(crate) fn char_font(&mut self, _: &str, _: &FontQuery, _: char) -> Option<FontId> {
+        pub(crate) fn char_font(&mut self, _: &str, _: &FontQuery, _: char) -> Option<(FontId, usize)> {
             None
         }
-        pub(crate) fn shape(&mut self, _: FontId, _: &ShapeRequest<'_>) -> ShapedRun {
+        pub(crate) fn supports_presentation(&self, _: usize, _: char, _: char) -> bool {
+            false
+        }
+        pub(crate) fn shape(&mut self, _: FontId, _: usize, _: &ShapeRequest<'_>) -> ShapedRun {
             ShapedRun::default()
         }
         pub(crate) fn by_fingerprint(&mut self, _: &[u8; 32], _: u32) -> Option<FontId> {

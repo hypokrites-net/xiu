@@ -154,9 +154,7 @@ fn profile_font_rebuilds_the_grid_and_chrome_together() {
                 place: crate::Place::Here,
             }],
             active: 7,
-            message: None,
-            focus: None,
-            right: &[],
+            ..Default::default()
         }),
         find: Some("000"),
         ..Default::default()
@@ -178,7 +176,7 @@ fn profile_font_rebuilds_the_grid_and_chrome_together() {
     };
     assert!(scene.painter.set_console(&console));
     let (cols, rows) = scene.painter.grid(size);
-    assert_eq!((cols, rows), (25, 4));
+    assert_eq!((cols, rows), (25, 5));
     t.resize(cols, rows);
     t.advance(b"\x1b[?25l\x1b[38;2;255;255;255m");
     write_lines(&mut t, rows);
@@ -195,12 +193,13 @@ fn profile_font_rebuilds_the_grid_and_chrome_together() {
         CellLook::LINE_SHELL,
     ));
     assert_eq!(scene.painter.submitted.unwrap().1.cell.height, 21);
-    assert_eq!(presented.tabs.tab_hit(41., 40.), Some(7));
-    assert!(!presented.tabs.address_hit(20., f64::from(height - 36)));
+    let (in_row, line) = (f64::from(height - 10), f64::from(height - 36));
+    assert_eq!(presented.tabs.tab_hit(41., in_row), Some(7));
+    assert!(!presented.tabs.row_hit(20., line));
 
     scene.full_frame(&gpu, &t, widgets);
     assert_eq!(presented.panel.unwrap().1.cell.height, 21);
-    assert_eq!(presented.tabs.tab_hit(41., 40.), Some(7));
+    assert_eq!(presented.tabs.tab_hit(41., in_row), Some(7));
     presented.update(&mut scene.painter);
     let pixels = scene.pixels(&gpu, false);
     let (camera, grid) = presented.panel.unwrap();
@@ -211,29 +210,34 @@ fn profile_font_rebuilds_the_grid_and_chrome_together() {
             height: 36
         }
     );
-    assert_eq!((grid.margins.left, grid.margins.top), (12, 72));
-    assert_eq!(presented.tabs.tab_hit(41., 40.), Some(0));
-    assert_eq!(presented.tabs.tab_hit(67., 71.), Some(0));
-    assert_eq!(presented.tabs.tab_hit(68., 71.), Some(7));
-    assert!(presented.tabs.address_hit(20., f64::from(height - 36)));
-    assert_eq!(pixel(&pixels, width, 80, 71), [0, 118, 156, 255]);
-    assert_eq!(pixel(&pixels, width, 0, height - 36), [28, 33, 42, 255]);
-    assert_eq!(camera.cell_at((12., 71.), grid), None);
-    assert_eq!(camera.cell_at((12., 72.), grid), Some((0, 0)));
-    assert_eq!(camera.cell_at((436., 215.), grid), Some((3, 24)));
-    assert_eq!(pixel(&pixels, width, 11, 72), BLACK);
+    assert_eq!((grid.margins.left, grid.margins.top), (12, 36));
+    assert_eq!(presented.tabs.tab_hit(41., in_row), Some(0));
+    assert_eq!(presented.tabs.tab_hit(67., line), Some(0));
+    assert_eq!(presented.tabs.tab_hit(68., line), Some(7));
+    assert!(presented.tabs.row_hit(20., line));
+    assert_eq!(pixel(&pixels, width, 80, height - 1), [0, 118, 156, 255]);
+    assert_eq!(pixel(&pixels, width, 0, height - 36), [238, 238, 238, 255]);
+    assert_eq!(camera.cell_at((12., 35.), grid), None);
+    assert_eq!(camera.cell_at((12., 36.), grid), Some((0, 0)));
+    assert_eq!(camera.cell_at((436., 215.), grid), Some((4, 24)));
+    assert_eq!(pixel(&pixels, width, 11, 36), BLACK);
     assert_eq!(pixel(&pixels, width, 437, 215), BLACK);
     for row in 0..rows {
-        let y = 72 + row as u32 * 36;
+        let y = 36 + row as u32 * 36;
         assert_eq!(pixel(&pixels, width, 12, y), colour(row));
         assert_eq!(pixel(&pixels, width, 436, y + 35), colour(row));
     }
     // The font's left-pointing arrow has its vertical edge on the right.
-    let ink = |pixels: &[u8]| pixel(pixels, width, 12 + 9, 72 + 16);
+    let ink = |pixels: &[u8]| pixel(pixels, width, 12 + 9, 36 + 16);
     assert_eq!(ink(&pixels), super::WHITE);
     let find = xiu_core::controls::menu_target(1.).2.ceil() as u32 + grid.cell.width;
-    for (x, y) in [(find, 0), (grid.cell.width, height - 36)] {
-        assert_eq!(pixel(&pixels, width, x + 9, y + 16), [240, 241, 244, 255]);
+    // The search field, and the tab's name behind λ, its number and the thin arrow.
+    let name = (4 + 6) * grid.cell.width;
+    for (x, y, ink) in [
+        (find, 0, [240, 241, 244, 255]),
+        (name, height - 36, super::WHITE),
+    ] {
+        assert_eq!(pixel(&pixels, width, x + 9, y + 16), ink);
     }
 
     assert!(!scene.painter.set_console(&console));

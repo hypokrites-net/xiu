@@ -1,7 +1,7 @@
 //! The URL or profile prompt is a window editor. A paste or IME commit inserts text,
 //! only a distinct Enter press submits it.
 use super::*;
-use winit::event::{ElementState, MouseButton};
+use winit::event::{ElementState, MouseButton, TouchPhase};
 use xiu_core::line::LineEditor;
 use xiu_core::shell::MAX_PASTE_CHARS;
 
@@ -15,11 +15,70 @@ pub(super) struct Address {
     caret: usize,
     invalid: bool,
     default_profile: String,
+    /// The profiles that the line can be completed to.
+    profiles: Vec<String>,
+    /// What was typed by hand. The suggestions go by it, not by the one that is chosen among them.
+    typed: String,
     /// The tab that gets what is typed as its name. Without one it opens a new tab.
     names: Option<u64>,
 }
 
 impl Address {
+    /// The profiles whose name has what was typed in it. All of them for an empty line and for a whole name.
+    pub(super) fn suggestions(&self) -> Vec<&str> {
+        let offered = self.offered().into_iter();
+        offered.map(|at| self.profiles[at].as_str()).collect()
+    }
+
+    /// The same by their numbers among all profiles, which stay while the line is open.
+    pub(super) fn offered(&self) -> Vec<usize> {
+        if self.names.is_some() || self.invalid {
+            return Vec::new();
+        }
+        let typed = self.typed.to_lowercase();
+        let all = self.profiles.contains(&self.typed);
+        let names = self.profiles.iter().enumerate();
+        names
+            .filter(|(_, name)| all || name.to_lowercase().contains(&typed))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    /// The suggestion that stands in the line.
+    pub(super) fn chosen(&self) -> Option<usize> {
+        let names = self.suggestions();
+        names.iter().position(|name| *name == self.edit.text())
+    }
+
+    /// The next suggestion, or the one before. From a line that is none of them: the profile that Enter would open,
+    /// if it is among them. What none of them fits gives way to all of them.
+    fn step(&mut self, back: bool) {
+        self.invalid = false;
+        if self.suggestions().is_empty() {
+            self.typed.clear();
+        }
+        let names = self.suggestions();
+        let Some(last) = names.len().checked_sub(1) else {
+            return;
+        };
+        let next = match self.chosen() {
+            Some(0) if back => last,
+            Some(at) if back => at - 1,
+            Some(at) => (at + 1) % names.len(),
+            None => names
+                .iter()
+                .position(|name| *name == self.default_profile)
+                .unwrap_or(if back { last } else { 0 }),
+        };
+        let name = names[next].to_owned();
+        self.edit.set(&name);
+    }
+
+    /// The line was changed by hand.
+    fn edited(&mut self) {
+        self.typed = self.edit.text().into();
+    }
+
     pub(super) fn name(&self) -> &'static str {
         match self.names {
             Some(_) => "Name of the tab",
@@ -40,6 +99,7 @@ impl Address {
             || text.chars().count() > self.edit.room(MAX_PASTE_CHARS);
         if !self.invalid {
             self.edit.insert(text);
+            self.edited();
         }
     }
 
@@ -48,7 +108,7 @@ impl Address {
         self.caret = 0;
     }
 
-    /// The address, unless the bar shows a refusal in its place, and a hint in words.
+    /// The address, unless the line shows a refusal in its place, and a hint in words.
     pub(super) fn spoken(&self) -> (Option<&LineEditor>, String) {
         if self.invalid {
             (None, self.refused().into())
@@ -109,16 +169,38 @@ impl Address {
 pub(super) enum Bar {
     Select(u64),
     Close(u64),
+    Menu(u64),
+    NewTab,
+    /// The line of an address.
     Address,
+    /// A profile, by its number among all of them: what is typed meanwhile changes the list.
+    Suggestion(usize),
+    /// Beside that line: it goes, and nothing else comes of the click.
+    Away,
 }
 
 impl Bar {
-    pub(super) fn hit(button: MouseButton, tab: Option<u64>, address: bool) -> Option<Self> {
+    /// In the row, by the tab there or the button for a new one.
+    pub(super) fn hit(button: MouseButton, tab: Option<u64>, new: bool) -> Option<Self> {
         match (button, tab) {
             (MouseButton::Left, Some(id)) => Some(Self::Select(id)),
             (MouseButton::Middle, Some(id)) => Some(Self::Close(id)),
-            (MouseButton::Left, None) if address => Some(Self::Address),
+            (MouseButton::Right, Some(id)) => Some(Self::Menu(id)),
+            (MouseButton::Left, None) if new => Some(Self::NewTab),
             _ => None,
+        }
+    }
+
+    /// While an address is typed.
+    fn beside(button: MouseButton, drawn: &WidgetPointer, (x, y): (f64, f64)) -> Self {
+        match drawn.bars.suggestion_hit(x, y) {
+            Some(at) if button == MouseButton::Left => {
+                let profile = drawn.offered.get(at);
+                profile.map_or(Self::Address, |&at| Self::Suggestion(at))
+            }
+            Some(_) => Self::Address,
+            None if drawn.bars.address_hit(x, y) => Self::Address,
+            None => Self::Away,
         }
     }
 }
@@ -151,16 +233,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             edit.set(slot.title());
             edit.key("a", true, false);
         }
+        let profiles = self.shell.as_ref().unwrap().profiles();
         self.surfaces.address = Some(Address {
             edit,
             names,
-            default_profile: self
-                .shell
-                .as_ref()
-                .unwrap()
-                .profiles()
-                .default_name()
-                .into(),
+            default_profile: profiles.default_name().into(),
+            profiles: profiles.all().iter().map(|p| p.name.clone()).collect(),
             ..Default::default()
         });
         self.surfaces.message = None;
@@ -175,33 +253,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
         let name = stroke.logical.as_str();
         let mods = stroke.mods;
+        let before = address.edit.text().to_owned();
         if name == "Escape" {
             self.cancel_composition();
             self.surfaces.address = None;
         } else if !self.composing && name != "Process" {
             if name == "Enter" && !stroke.repeat && !address.invalid {
-                let target = if address.edit.text().is_empty() && address.names.is_none() {
-                    address.default_profile.clone()
-                } else {
-                    address.edit.text().to_owned()
-                };
-                let names = address.names;
-                self.surfaces.address = None;
-                if let Some(id) = names {
-                    self.name_tab(id, target, host);
-                } else if target.contains("://") {
-                    self.open_address(&target, false, true, host);
-                } else if html::is_page(std::path::Path::new(&target))
-                    && self
-                        .shell
-                        .as_ref()
-                        .and_then(|s| s.profiles().get(&target))
-                        .is_none()
-                {
-                    self.ask_html(target.into(), None);
-                } else {
-                    self.open_profile(&target, true, host);
-                }
+                self.submit_address(host);
             } else if ((mods == ModifiersState::CONTROL
                 || mods == (ModifiersState::CONTROL | ModifiersState::SHIFT))
                 && stroke.shortcut_letter("v", "KeyV"))
@@ -216,27 +274,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 if matches!(name, "Backspace" | "Delete") {
                     address.invalid = false;
                 }
+                if address.edit.text() != before {
+                    address.edited();
+                }
             } else if stroke.altgr || (!mods.control_key() && !mods.alt_key() && !mods.super_key())
             {
                 match name {
                     "ArrowUp" | "ArrowDown" if address.names.is_none() => {
-                        let Some(shell) = &self.shell else { return };
-                        let profiles = shell.profiles();
-                        let all = profiles.all();
-                        let next =
-                            all.iter()
-                                .position(|p| p.name == address.edit.text())
-                                .map(|i| {
-                                    if name == "ArrowUp" {
-                                        (i + all.len() - 1) % all.len()
-                                    } else {
-                                        (i + 1) % all.len()
-                                    }
-                                });
-                        address
-                            .edit
-                            .set(next.map_or(profiles.default_name(), |i| all[i].name.as_str()));
-                        address.invalid = false;
+                        address.step(name == "ArrowUp");
                     }
                     _ => {
                         if let Some(text) = &stroke.text {
@@ -245,6 +290,33 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     }
                 }
             }
+        }
+    }
+
+    /// Opens what stands in the line, or gives the tab that name.
+    fn submit_address(&mut self, host: &tabs::Launchers<'_>) {
+        let Some(address) = self.surfaces.address.take() else {
+            return;
+        };
+        let target = if address.edit.text().is_empty() && address.names.is_none() {
+            address.default_profile
+        } else {
+            address.edit.text().to_owned()
+        };
+        if let Some(id) = address.names {
+            self.name_tab(id, target, host);
+        } else if target.contains("://") {
+            self.open_address(&target, false, true, host);
+        } else if html::is_page(std::path::Path::new(&target))
+            && self
+                .shell
+                .as_ref()
+                .and_then(|s| s.profiles().get(&target))
+                .is_none()
+        {
+            self.ask_html(target.into(), None);
+        } else {
+            self.open_profile(&target, true, host);
         }
     }
 
@@ -264,25 +336,96 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         true
     }
 
-    pub(super) fn bar_event(&mut self, event: &WindowEvent) -> bool {
-        if matches!(event, WindowEvent::CursorLeft { .. }) {
-            self.bar_press = None;
+    /// A key goes on from what the window said. What it says while an address is typed was not seen yet.
+    pub(super) fn message_read(&mut self) {
+        if self.surfaces.address.is_none() {
+            self.surfaces.message = None;
         }
-        let WindowEvent::MouseInput { state, button, .. } = event else {
-            return false;
-        };
-        if !self.shown() || self.keyboard.page.active() || self.surfaces.owner().is_some() {
-            self.bar_press = None;
-            return false;
-        }
-        let bars = &self.widget_pointer.bars;
-        let hit = self.widget_pointer.point.and_then(|(x, y)| {
-            if self.pointer.layout().zone(x, y) != controls::Zone::Content {
-                return None;
+    }
+
+    /// Whether the row is what a click would reach there.
+    fn row_free(&self) -> bool {
+        self.shown() && !self.keyboard.page.active() && self.surfaces.owner().is_none()
+    }
+
+    /// The pointer moves over the row, or away from it, or it presses: then no hint is in the way.
+    pub(super) fn rest_on_row(&mut self, event: &WindowEvent, now: u64) {
+        let on = match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x, position.y);
+                let bars = &self.widget_pointer.bars;
+                let tab = bars.tab_hit(x, y).map(controls::Stop::Tab);
+                tab.or(bars.new_tab_hit(x, y).then_some(controls::Stop::NewTab))
+                    .filter(|_| {
+                        // Not on the way of a selection, or of a drag that is a program's.
+                        self.row_free()
+                            && !self.dragging()
+                            && self.pointer.layout().zone(x, y) == controls::Zone::Content
+                    })
             }
-            Bar::hit(*button, bars.tab_hit(x, y), bars.address_hit(x, y))
+            WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::Touch(_) => None,
+            _ => return,
+        };
+        if self.widget_pointer.over_block(on, now) {
+            self.redraw_scene();
+        }
+    }
+
+    /// A finger does in the row what the left button does, and on the tab in front what the right one does.
+    pub(super) fn bar_event(&mut self, event: &WindowEvent, host: &tabs::Launchers<'_>) -> bool {
+        let (state, button, point) = match event {
+            WindowEvent::CursorLeft { .. } => {
+                self.bar_press = None;
+                return false;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                (*state, *button, self.widget_pointer.point)
+            }
+            WindowEvent::Touch(touch) => {
+                let state = match touch.phase {
+                    TouchPhase::Started => ElementState::Pressed,
+                    TouchPhase::Ended => ElementState::Released,
+                    TouchPhase::Moved => return self.bar_press.is_some(),
+                    TouchPhase::Cancelled => return self.bar_press.take().is_some(),
+                };
+                let at = (touch.location.x, touch.location.y);
+                (state, MouseButton::Left, Some(at))
+            }
+            _ => return false,
+        };
+        if !self.row_free() {
+            self.bar_press = None;
+            return false;
+        }
+        let typed = self.surfaces.address.is_some();
+        let bars = &self.widget_pointer.bars;
+        let zone = point.map(|(x, y)| self.pointer.layout().zone(x, y));
+        let content = point.filter(|_| zone == Some(controls::Zone::Content));
+        let hit = content.and_then(|(x, y)| {
+            if typed {
+                Some(Bar::beside(button, &self.widget_pointer, (x, y)))
+            } else {
+                Bar::hit(button, bars.tab_hit(x, y), bars.new_tab_hit(x, y))
+            }
         });
-        self.bar_button(*state, *button, hit)
+        // A finger has no right button and does not rest: on the tab in front it opens the menu.
+        let hit = match (event, hit) {
+            (WindowEvent::Touch(_), Some(Bar::Select(id))) if id == self.surfaces.active_id() => {
+                Some(Bar::Menu(id))
+            }
+            _ => hit,
+        };
+        // The line goes at the press, wherever that is. The symbols do what their keys do, and those leave it.
+        let symbol = matches!(zone, Some(controls::Zone::Symbol(_)));
+        let away = !symbol && matches!(hit, None | Some(Bar::Away));
+        if typed && away && state == ElementState::Pressed {
+            self.cancel_composition();
+            self.surfaces.address = None;
+            self.redraw_scene();
+        }
+        self.bar_button(state, button, hit, host)
     }
 
     pub(super) fn bar_button(
@@ -290,6 +433,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         state: ElementState,
         button: MouseButton,
         hit: Option<Bar>,
+        host: &tabs::Launchers<'_>,
     ) -> bool {
         if state == ElementState::Pressed {
             self.bar_press = hit.map(|h| (button, h));
@@ -306,22 +450,33 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
         self.bar_press = None;
         if hit == Some(action) {
-            self.use_bar(action);
+            self.use_bar(action, host);
         }
         true
     }
 
-    /// What a click on the bars does, and Enter where the keys stand. The keys go where a click
+    /// What a click on the row does, and Enter where the keys stand. The keys go where a click
     /// leaves them.
-    pub(super) fn use_bar(&mut self, action: Bar) {
+    pub(super) fn use_bar(&mut self, action: Bar, host: &tabs::Launchers<'_>) {
         self.pointer.focus = controls::Focus::default();
         match action {
             Bar::Select(id) => self.select_id(id),
             Bar::Close(0) => {}
             Bar::Close(id) => self.close_child(id),
+            Bar::Menu(id) => self.open_tab_menu(id),
             // What is typed already stays.
-            Bar::Address if self.surfaces.address.is_some() => {}
-            Bar::Address => self.ask_address(),
+            Bar::NewTab if self.surfaces.address.is_some() => {}
+            Bar::NewTab => self.ask_address(),
+            Bar::Suggestion(at) => {
+                self.cancel_composition();
+                if let Some(address) = &mut self.surfaces.address
+                    && let Some(name) = address.profiles.get(at).cloned()
+                {
+                    address.edit.set(&name);
+                    self.submit_address(host);
+                }
+            }
+            Bar::Address | Bar::Away => {}
         }
     }
 }

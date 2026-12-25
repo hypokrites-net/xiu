@@ -14,8 +14,8 @@
 //! - The UA style sheet slot ([`ua`]: the HTML standard's Rendering section) and the
 //!   presentational hints hook ([`hints`]: `bgcolor`, `<font>`, `align`, ... turned into
 //!   CSS so old pages draw through the same cascade).
-//! - The cascade ([`cascade`]: origins UA, user and author; importance; specificity; order;
-//!   inheritance), producing each element's [`ComputedValues`].
+//! - The cascade ([`cascade`]: origins UA, user and author; importance; layers ([`layers`]);
+//!   specificity; order; inheritance), producing each element's [`ComputedValues`].
 //!
 //! # What it must not do
 //!
@@ -33,6 +33,7 @@ pub mod computed;
 pub mod counters;
 pub mod cssom;
 pub mod hints;
+pub mod layers;
 pub mod media;
 pub mod properties;
 pub mod selectors;
@@ -47,6 +48,7 @@ pub mod values;
 pub use cascade::{ColumnMarkers, DetailsContent, StyleMap, Stylist};
 pub use counters::{CounterEntry, CounterValues, resolve_counters};
 pub use hints::{HtmlPresentationalHints, NoHints, PresentationalHints};
+pub use layers::SheetUse;
 pub use media::{ColorScheme, InputDevices, MediaContext, Pointer};
 pub use properties::{ComputedValues, Counter, CounterList, LonghandId, PropertyDeclaration, ShorthandId};
 pub use selectors::{ElementStates, FormStates, ScrollStates, StateUse};

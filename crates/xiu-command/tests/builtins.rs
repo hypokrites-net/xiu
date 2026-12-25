@@ -2,8 +2,8 @@
 //! bad value and unsafe characters. A fake window records what each one changed.
 
 use xiu_command::{
-    Command, Context, Help, Output, OutputClosed, ProfileRequest, Rating, RegisterError, Registry,
-    Status, TabInfo, TabRequest, Where, builtins, current_scheme, describe,
+    Command, Context, Help, Opacity, Output, OutputClosed, ProfileRequest, Rating, RegisterError,
+    Registry, Status, TabInfo, TabRequest, Where, builtins, current_scheme, describe,
 };
 
 #[derive(Default)]
@@ -24,6 +24,11 @@ struct Fake {
     row_plugins: Vec<String>,
     row_colours: usize,
     row_colour_sets: Vec<String>,
+    opacity: Opacity,
+    see_through_profile: bool,
+    solid: Option<&'static str>,
+    sharp: Option<&'static str>,
+    row_on_top: bool,
 }
 
 impl Fake {
@@ -53,7 +58,9 @@ impl Fake {
     /// Anything a command could have changed, for the Query check.
     fn changes(&self) -> String {
         format!(
-            "{:?} {} {:?} {} {} {:?} {:?} {:?} {:?} {}",
+            "{:?} {} {:?} {} {:?} {} {} {:?} {:?} {:?} {:?} {}",
+            self.opacity,
+            self.row_on_top,
             self.row,
             self.row_colours,
             self.active,
@@ -122,6 +129,32 @@ impl Context for Fake {
         let found = self.row_colour_sets.iter().position(|set| set == name);
         self.row_colours = found.unwrap_or(self.row_colours);
         found.is_some()
+    }
+    fn opacity(&self) -> Opacity {
+        self.opacity
+    }
+    fn set_opacity(&mut self, opacity: Opacity) -> bool {
+        let ok = Opacity::in_range(opacity.percent);
+        if ok {
+            self.opacity = opacity;
+        }
+        ok
+    }
+    fn opacity_limits(&self) -> (Option<&str>, Option<&str>) {
+        (self.solid, self.sharp)
+    }
+    fn see_through_profile(&self) -> bool {
+        self.see_through_profile
+    }
+    fn row_at(&self) -> &str {
+        if self.row_on_top { "top" } else { "bottom" }
+    }
+    fn set_row_at(&mut self, place: &str) -> bool {
+        let known = matches!(place, "bottom" | "top");
+        if known {
+            self.row_on_top = place == "top";
+        }
+        known
     }
     fn mystify(&self) -> bool {
         self.mystify
@@ -428,7 +461,7 @@ fn help_for_an_unknown_command_lists_the_valid_ones_without_echoing_controls() {
     assert_eq!(status, Status::Usage);
     assert_eq!(
         out.stderr,
-        "help: no such command: zap\u{fffd}; commands: backend, help, mystify, open, overlay, \
+        "help: no such command: zap\u{fffd}; commands: backend, help, mystify, opacity, open, overlay, \
          profile, row, scene, scheme, tab, times, title, version\n"
     );
 }
@@ -619,11 +652,11 @@ fn row_shows_sets_and_refuses_plug_ins_and_colours_by_name() {
     let failed = |text: &str| (Status::Failed, String::new(), format!("{text}\n"));
     assert_eq!(
         run(&mut ctx, &["row"]),
-        done("row: load host (colours: classic)")
+        done("row: load host (at: bottom, colours: classic)")
     );
     assert_eq!(
         run(&mut ctx, &["row", "set", "time", "date"]),
-        done("row: time date (colours: classic)")
+        done("row: time date (at: bottom, colours: classic)")
     );
     assert_eq!(ctx.row, ["time", "date"]);
     // A name that no plug-in has is refused whole, with the names there are, and without its control characters.
@@ -638,28 +671,156 @@ fn row_shows_sets_and_refuses_plug_ins_and_colours_by_name() {
     assert_eq!(ctx.row, ["time", "date"]);
     assert_eq!(
         run(&mut ctx, &["row", "colours", "vivid"]),
-        done("row: time date (colours: vivid)")
+        done("row: time date (at: bottom, colours: vivid)")
     );
     assert_eq!(
         run(&mut ctx, &["row", "colours", "neon"]),
         failed("row: no colours called neon (there are: classic, vivid)")
     );
     assert_eq!(ctx.row_colours, 1);
+    assert_eq!(
+        run(&mut ctx, &["row", "at", "top"]),
+        done("row: time date (at: top, colours: vivid)")
+    );
+    assert_eq!(
+        run(&mut ctx, &["row", "at", "left"]),
+        failed("row: no place called left (there are: bottom, top)")
+    );
+    assert!(ctx.row_on_top);
     // An empty right side is asked for by name.
     assert_eq!(
         run(&mut ctx, &["row", "set", "none"]),
-        done("row: none (colours: vivid)")
+        done("row: none (at: top, colours: vivid)")
     );
     assert!(ctx.row.is_empty());
     for wrong in [
         &["row", "set"][..],
         &["row", "colours"],
         &["row", "colours", "vivid", "classic"],
+        &["row", "at"],
+        &["row", "at", "top", "bottom"],
         &["row", "paint"],
         &["row", "load"],
     ] {
-        let usage = usage("row [set NAME...|none] | [colours NAME]");
+        let usage = usage("row [set NAME...|none] | [colours NAME] | [at bottom|top]");
         assert_eq!(run(&mut ctx, wrong), (Status::Usage, String::new(), usage));
     }
     assert!(ctx.row.is_empty() && ctx.row_colours == 1);
+}
+
+#[test]
+fn opacity_shows_sets_and_says_what_the_system_cannot_do() {
+    let registry = builtins();
+    let mut ctx = Fake::new();
+    let run = |ctx: &mut Fake, words: &[&str]| {
+        let (status, out) = run_in(&registry, ctx, words);
+        (status, out.stdout, out.stderr)
+    };
+    let done = |text: &str| (Status::Done, format!("{text}\n"), String::new());
+    // solid at the start, and nothing to say about it even where it could not be otherwise
+    ctx.solid = Some("no compositor runs");
+    ctx.sharp = Some("not offered here");
+    assert_eq!(
+        run(&mut ctx, &["opacity"]),
+        done("opacity: 100 % (cells: off, blur: off)")
+    );
+    // unless a profile asks for it
+    ctx.see_through_profile = true;
+    assert_eq!(
+        run(&mut ctx, &["opacity"]),
+        done("opacity: 100 % (cells: off, blur: off)\nthe window stays solid: no compositor runs")
+    );
+    ctx.see_through_profile = false;
+    assert_eq!(
+        run(&mut ctx, &["opacity", "70"]),
+        done("opacity: 70 % (cells: off, blur: off)\nthe window stays solid: no compositor runs")
+    );
+    ctx.solid = None;
+    assert_eq!(
+        run(&mut ctx, &["opacity", "cells", "on"]),
+        done("opacity: 70 % (cells: on, blur: off)")
+    );
+    assert_eq!(
+        run(&mut ctx, &["opacity", "blur", "on"]),
+        done("opacity: 70 % (cells: on, blur: on)\nnothing is blurred: not offered here")
+    );
+    ctx.sharp = None;
+    assert_eq!(
+        run(&mut ctx, &["opacity", "cells", "off"]),
+        done("opacity: 70 % (cells: off, blur: on)")
+    );
+    let kept = ctx.opacity;
+    for bad in ["0", "29", "101", "256", "99999999999"] {
+        assert_eq!(
+            run(&mut ctx, &["opacity", bad]),
+            (
+                Status::Failed,
+                String::new(),
+                "opacity: from 30 to 100 percent (100 is solid)\n".into()
+            ),
+            "{bad}"
+        );
+    }
+    for wrong in [
+        &["opacity", "half"][..],
+        &["opacity", ""],
+        &["opacity", "-50"],
+        &["opacity", "50", "60"],
+        &["opacity", "cells"],
+        &["opacity", "blur", "maybe"],
+    ] {
+        let usage = usage("opacity [30-100] | [cells on|off] | [blur on|off]");
+        assert_eq!(run(&mut ctx, wrong), (Status::Usage, String::new(), usage));
+    }
+    assert_eq!(ctx.opacity, kept);
+    for edge in ["30", "100"] {
+        assert_eq!(run(&mut ctx, &["opacity", edge]).0, Status::Done);
+    }
+}
+
+#[test]
+fn an_opacity_goes_in_steps_and_is_kept_as_a_few_words() {
+    let at = |percent| Opacity {
+        percent,
+        ..Opacity::SOLID
+    };
+    for (from, less, more) in [
+        (100, 95, 100),
+        (72, 70, 75),
+        (70, 65, 75),
+        (98, 95, 100),
+        (32, 30, 35),
+        (30, 30, 35),
+    ] {
+        assert_eq!(at(from).stepped(false), at(less), "{from}");
+        assert_eq!(at(from).stepped(true), at(more), "{from}");
+    }
+    for percent in [30, 85, 100] {
+        for (cells, blur) in [(false, false), (true, false), (false, true), (true, true)] {
+            let one = Opacity {
+                percent,
+                cells,
+                blur,
+            };
+            assert_eq!(Opacity::from_words(&one.words()), Some(one));
+            assert_eq!(
+                (one.stepped(false).cells, one.stepped(true).blur),
+                (cells, blur)
+            );
+        }
+    }
+    assert_eq!(at(85).words(), "85");
+    for bad in [
+        "",
+        "29",
+        "101",
+        "+50",
+        "50 ",
+        "50 blur cells",
+        "50 cells cells",
+        "50 glow",
+        "cells",
+    ] {
+        assert_eq!(Opacity::from_words(bad), None, "{bad:?}");
+    }
 }

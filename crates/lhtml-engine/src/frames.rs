@@ -17,7 +17,7 @@ use std::sync::Arc;
 use lhtml_css::properties::Overflow;
 use lhtml_display_list::{
     Color, DisplayItem, DisplayList, ImageDescriptor, ImageIndex, MAX_DEPTH, MAX_FONTS, MAX_GLYPHS, MAX_IMAGES,
-    MAX_ITEMS, MAX_LAYERS, Point, Rect,
+    MAX_ITEMS, MAX_LAYERS, MAX_POINTS, Point, Rect,
 };
 use lhtml_dom::{Document, NodeId};
 use lhtml_layout::{BoxFragment, Fragment, FragmentTree, ImageInfo};
@@ -208,7 +208,7 @@ impl<T: TextSystem + Send> Engine<T> {
     }
 
     /// Gives a wheel over a frame to the scroll containers inside its document, innermost
-    /// first. Returns what is left for the frame itself, and whether its document's drawing
+    /// first; `at` counts from the corner of the frame's content. Returns what is left for the frame itself, and whether its document's drawing
     /// changed.
     pub(crate) fn wheel_frame(
         &mut self,
@@ -220,20 +220,9 @@ impl<T: TextSystem + Send> Engine<T> {
         let Some(index) = session.frames.iter().position(|f| f.node == node) else {
             return (delta, false);
         };
-        let mut origin = None;
-        let boxed = session.client_rects(node).first().copied();
-        each_box(&session.document, &mut session.fragments, &[node], &mut |_, b| {
-            origin = boxed.map(|r| {
-                (
-                    r.x + b.border.left + b.padding.left - b.scroll_offset.0,
-                    r.y + b.border.top + b.padding.top - b.scroll_offset.1,
-                )
-            });
-        });
-        let Some(origin) = origin else { return (delta, false) };
+        let offset = session.scroll_offset(node);
         let inner = &mut session.frames[index].session;
-        let at = (at.0 - origin.0, at.1 - origin.1);
-        let chain = scroll::frames_at(&inner.fragments, at.0, at.1);
+        let (chain, at) = inner.frames_at(at.0 + offset.0, at.1 + offset.1);
         let (left, nested) = match chain.last() {
             Some(last) => self.wheel_frame(inner, last.node, at, delta),
             None => return (delta, false),
@@ -251,6 +240,7 @@ impl<T: TextSystem + Send> Engine<T> {
 #[derive(Default)]
 struct Extent {
     open: usize,
+    points: usize,
     layers: Vec<bool>,
     depth: usize,
     max_layers: usize,
@@ -266,9 +256,15 @@ impl Extent {
                 self.max_layers = self.max_layers.max(self.open_layers());
                 self.open += 1;
             }
-            DisplayItem::PopStackingContext => {
+            DisplayItem::PopStackingContext | DisplayItem::PopPolygonClip => {
                 self.layers.pop();
                 self.open = self.open.saturating_sub(1);
+            }
+            DisplayItem::PushPolygonClip { points, .. } => {
+                self.points += points.len();
+                self.layers.push(true);
+                self.max_layers = self.max_layers.max(self.open_layers());
+                self.open += 1;
             }
             DisplayItem::PushClip { .. }
             | DisplayItem::PushTransform { .. }
@@ -340,12 +336,20 @@ fn moved(mut item: DisplayItem, dx: f32, dy: f32, id: u32) -> DisplayItem {
             shift(rect);
             shift(bounds);
         }
+        DisplayItem::PushPolygonClip { points, frame, .. } => {
+            *frame = frame.map(|f| f.wrapping_add(id));
+            for p in points {
+                p.x = lhtml_css::clamp_length(p.x + dx);
+                p.y = lhtml_css::clamp_length(p.y + dy);
+            }
+        }
         DisplayItem::PushStackingContext { .. }
         | DisplayItem::PopClip
         | DisplayItem::PopTransform
         | DisplayItem::PopStackingContext
         | DisplayItem::PopScrollFrame
         | DisplayItem::PopSticky
+        | DisplayItem::PopPolygonClip
         | DisplayItem::PopFixed => {}
     }
     item
@@ -405,11 +409,11 @@ pub(crate) fn compose(session: &DocumentSession, list: &mut DisplayList) -> bool
         .collect();
     let items = std::mem::take(&mut list.items);
     let mut left = items.len();
-    let mut glyphs = Extent::default();
+    let mut drawn = Extent::default();
     for item in &items {
-        glyphs.take(item);
+        drawn.take(item);
     }
-    let mut glyphs = glyphs.glyphs;
+    let (mut glyphs, mut points) = (drawn.glyphs, drawn.points);
     let mut around = Extent::default();
     let mut out = Vec::with_capacity(items.len());
     for mut item in items {
@@ -436,6 +440,7 @@ pub(crate) fn compose(session: &DocumentSession, list: &mut DisplayList) -> bool
         // the clip, the background and the clip's end
         if out.len() + document.items.len() + 3 + left > MAX_ITEMS
             || glyphs + extent.glyphs > MAX_GLYPHS
+            || points + extent.points > MAX_POINTS
             || around.open + 1 + extent.depth > MAX_DEPTH
             || around.open_layers() + extent.max_layers > MAX_LAYERS
             || list.fonts.len() + document.fonts.len() > MAX_FONTS
@@ -445,6 +450,7 @@ pub(crate) fn compose(session: &DocumentSession, list: &mut DisplayList) -> bool
             continue;
         }
         glyphs += extent.glyphs;
+        points += extent.points;
         let fonts: Vec<_> = document.fonts.iter().map(|f| list.add_font(f.clone())).collect();
         let pictures: Vec<_> = document
             .images

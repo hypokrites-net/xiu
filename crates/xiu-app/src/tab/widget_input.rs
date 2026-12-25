@@ -1,7 +1,7 @@
 //! The native chrome receives input before the editor, a capture or a program.
 use super::*;
 use winit::event::{ElementState, MouseButton, TouchPhase};
-use xiu_core::controls::{Symbol, Zone};
+use xiu_core::controls::{Stop, Symbol, Zone};
 use xiu_core::menu::{self, Identity, Menu, MenuKey, MenuOutcome, Reserved, Spot};
 
 /// How long the pointer rests on a row before its submenu opens, and on a row of a parent
@@ -46,36 +46,33 @@ impl Surfaces {
             })
             .collect();
         let cols = renderer.size().0 / renderer.cell().width.max(1);
-        let reserve = labels
-            .iter()
-            .find(|s| s.id == self.active_id())
-            .map_or(2, |s| {
-                3 + s.state.len() + if s.url.starts_with("ssh://") { 7 } else { 0 }
-            });
-        let (prompt, bar, caret) = self.fields(
-            (cols as usize).saturating_sub(reserve),
-            bars.unwrap_or_default(),
-        );
+        let focus = bars.unwrap_or_default();
+        let (prompt, bar, caret) = self.fields((cols as usize).saturating_sub(2), focus);
+        let suggestions = self.address.as_ref().map(address::Address::suggestions);
+        let hint = self.hint(pointer, focus);
         let widgets = xiu_render::Widgets {
             tabs: bars.map(|focus| xiu_render::TabBars {
                 tabs: &labels,
                 active: self.active_id(),
-                message: prompt
-                    .as_deref()
-                    .or(self.message.as_deref())
-                    .or(self.page_notice.as_deref())
-                    .or(self.page_name.as_deref()),
+                address: prompt.as_deref(),
+                suggestions: suggestions.as_deref().unwrap_or_default(),
+                chosen: self.address.as_ref().and_then(address::Address::chosen),
+                message: self.message.as_deref().or(self.page_notice.as_deref()),
+                sign: None,
+                hint: hint.as_ref().map(|(stop, text)| (*stop, text.as_str())),
                 focus: focus.current(),
                 right: &right,
             }),
             menu: menu.zip(layout.as_ref()),
             find: bar.as_deref(),
+            title: self.page_name.as_deref(),
             caret,
             status: self
                 .page_notice
                 .as_deref()
                 .or_else(|| tab.and_then(Tab::status))
                 .or(hover),
+            sign: self.sign.as_ref().map(|(sign, _)| sign.as_str()),
             flash: flash_at.is_some_and(|now| tab.is_some_and(|t| t.flashing(now))),
         };
         let outcome = draw(renderer, widgets);
@@ -84,6 +81,28 @@ impl Surfaces {
             pointer.bars = renderer.tab_hits().clone();
         }
         outcome
+    }
+
+    /// What a block of the row has no room for, while the keys stand on it or the pointer rests there.
+    pub(super) fn hint(
+        &self,
+        pointer: &WidgetPointer,
+        focus: controls::Focus,
+    ) -> Option<(Stop, String)> {
+        if self.owner().is_some() || self.address.is_some() {
+            return None;
+        }
+        let stop = match focus.current() {
+            Some(Stop::CloseTab(id)) => Stop::Tab(id),
+            Some(stop @ (Stop::Tab(_) | Stop::NewTab)) => stop,
+            _ => pointer.rested()?,
+        };
+        let text = match stop {
+            Stop::Tab(0) => "Root, the window's own command line".into(),
+            Stop::Tab(id) => self.tab_lines(id)?.join("  ·  "),
+            _ => "New tab  ·  Ctrl+Shift+T".into(),
+        };
+        Some((stop, text))
     }
 
     /// The address prompt and the search field as drawn, and the caret of the one that is edited:
@@ -195,8 +214,12 @@ impl Surfaces {
 pub(super) struct WidgetPointer {
     pub(super) layout: Option<menu::Layout>,
     pub(super) point: Option<(f64, f64)>,
-    /// Where the last presented frame has the tabs and the address bar.
+    /// Where the last presented frame has the row of tabs, or the line of an address in its place.
     pub(super) bars: xiu_render::TabHits,
+    /// The profiles that its suggestions stand for, in their order.
+    pub(super) offered: Vec<usize>,
+    /// The block of the row that the pointer is on, when its hint is due, and whether that has been told.
+    dwell: Option<(Stop, u64, bool)>,
     drawn: Option<(Owner, u64)>,
     /// The rows of each drawn pop-up, the topmost first.
     rows: Vec<Vec<&'static str>>,
@@ -220,6 +243,7 @@ impl WidgetPointer {
         *self = Self {
             point: self.point,
             bars: std::mem::take(&mut self.bars),
+            offered: std::mem::take(&mut self.offered),
             ..Self::default()
         };
     }
@@ -238,6 +262,8 @@ impl WidgetPointer {
 
     pub(super) fn presented(&mut self, surfaces: &Surfaces, layout: Option<menu::Layout>) {
         self.layout = layout;
+        let address = surfaces.address.as_ref();
+        self.offered = address.map(|a| a.offered()).unwrap_or_default();
         self.drawn = surfaces.widget_ticket();
         self.rows = std::iter::successors(surfaces.widget(), |m| m.parent())
             .map(|m| m.items.iter().map(|i| i.id).collect())
@@ -310,12 +336,43 @@ impl WidgetPointer {
         moves
     }
 
-    pub(super) fn rest_deadline(&self) -> Option<u64> {
-        self.rest.map(|(_, _, _, due)| due)
+    /// The pointer is on this block of the row now, or on none. Whether a hint goes with that.
+    pub(super) fn over_block(&mut self, stop: Option<Stop>, now: u64) -> bool {
+        if self.dwell.map(|(on, _, _)| on) == stop {
+            return false;
+        }
+        let shown = self.rested().is_some();
+        self.dwell = stop.map(|stop| (stop, now + REST_MS, false));
+        shown
     }
 
-    /// The pointer has rested: back to the pop-up it is on, to that row, and into its submenu.
+    /// The block whose hint is shown because the pointer rests on it.
+    fn rested(&self) -> Option<Stop> {
+        self.dwell
+            .filter(|(_, _, told)| *told)
+            .map(|(stop, _, _)| stop)
+    }
+
+    pub(super) fn rest_deadline(&self) -> Option<u64> {
+        let hint = self.dwell.filter(|(_, _, told)| !told);
+        let row = self.rest.map(|(_, _, _, due)| due);
+        row.into_iter().chain(hint.map(|(_, due, _)| due)).min()
+    }
+
+    /// The pointer has rested: the hint of a block, or back to the pop-up it is on, to that row, and into its
+    /// submenu.
     pub(super) fn tick(&mut self, surfaces: &mut Surfaces, now: u64) -> bool {
+        let mut hint = false;
+        if let Some((_, due, told)) = &mut self.dwell
+            && !*told
+            && now >= *due
+        {
+            (*told, hint) = (true, true);
+        }
+        self.rest_in_menu(surfaces, now) || hint
+    }
+
+    fn rest_in_menu(&mut self, surfaces: &mut Surfaces, now: u64) -> bool {
         let Some((back, id, focus, _)) = self.rest.filter(|(_, _, _, due)| now >= *due) else {
             return false;
         };

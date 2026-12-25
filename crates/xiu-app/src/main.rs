@@ -360,14 +360,20 @@ let b = \"//\"; "
             "TabKey::Font(key)=>{self.surfaces.zoom(key);self.after(event_loop,Effect::Redraw);"
         ));
         assert!(w.contains("self.sync_console();self.transfer_owner();"));
-        assert!(w.contains("self.shell=Some(shell);self.restore_profiles();"));
+        assert!(
+            w.contains("self.shell=Some(shell);self.restore_opacity();self.restore_profiles();")
+        );
         assert!(w.contains("xiu.profiles=ProfileStore::of_account(|k|std::env::var_os(k));"));
         assert!(w.contains("ifoutcome==FrameOutcome::Presented{self.place_ime(cursor);}"));
         assert!(w.contains(
             "scene_input::ime_area(self.html_caret().or(renderer.field_caret()),renderer.last_presented(),cursor,)"
         ));
         assert!(w.contains("leteffect=self.ime_input(now,event);"));
-        assert!(w.contains("ifrenderer.set_console(self.surfaces.console().unwrap_or(&default)){self.reflow(self.size());"));
+        assert!(w.contains("ifrenderer.set_console(self.surfaces.console().unwrap_or(&default))||moved{self.reflow(self.size());"));
+        assert!(w.contains(".is_some_and(|shell|renderer.set_row_at(shell.row_at()));"));
+        // A window that opens, and one whose graphics device was lost, have the row where it was kept.
+        assert!(w.contains("shell.set_row_at(self.store.load_tabs().map_or_else("));
+        assert_eq!(w.matches("renderer.set_row_at(shell.row_at());").count(), 2);
         assert!(w.contains("is_synthetic:false,..}ifself.focused=>"));
         assert!(w.contains("matchself.pointer_event(&event,now,self.renderer.as_ref().and_then(Renderer::last_presented),){"));
         assert!(w.contains(

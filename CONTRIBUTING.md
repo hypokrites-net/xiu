@@ -34,8 +34,9 @@ The terminal itself, without window or shell, is in `crates/xiu-term`. The windo
 the start of shells in `crates/xiu-pty`, the drawing in `crates/xiu-render`, and the program `xiu` in `crates/xiu-cli`.
 
 `crates/lhtml-*`, which draw HTML pages, and `crates/xiu-demos`, the moving backgrounds, are copies that
-`tools/copy_renderer.py` makes from two repositories that are not public. A change in them is lost with the next copy, so
-please open an issue instead.
+`tools/sync_renderer.py` and `tools/copy_backgrounds.py` make from two repositories that are not public.
+[RENDERER.txt](crates/RENDERER.txt) says which state of the page renderer is here. A change in these crates is lost with
+the next copy, so please open an issue instead.
 
 ## Licences of libraries
 

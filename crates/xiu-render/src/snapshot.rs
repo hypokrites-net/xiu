@@ -359,7 +359,7 @@ pub fn snapshot(
     })
 }
 
-fn snapshot_texture(
+pub(crate) fn snapshot_texture(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     width: u32,
@@ -381,7 +381,7 @@ fn snapshot_texture(
     })
 }
 
-fn read_pixels(
+pub(crate) fn read_pixels(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
@@ -400,7 +400,9 @@ pub(crate) fn read_level(
     mip_level: u32,
     backend: RenderBackend,
 ) -> Result<Vec<u8>, StartError> {
-    let padded = padded_row(width);
+    // a row's bytes, counted in pixels of four of them
+    let fours = width * texture.format().block_copy_size(None).unwrap_or(4) / 4;
+    let padded = padded_row(fours);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("liminal-xiu snapshot pixels"),
         size: u64::from(padded) * u64::from(height),
@@ -455,7 +457,7 @@ pub(crate) fn read_level(
         let view = buffer
             .get_mapped_range(..)
             .map_err(|e| fail(format!("the snapshot's pixels could not be read: {e:?}")))?;
-        unpad(&view, width, height)
+        unpad(&view, fours, height)
     };
     buffer.unmap();
     Ok(rgba)

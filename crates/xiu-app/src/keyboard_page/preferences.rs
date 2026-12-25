@@ -261,7 +261,14 @@ impl KeyboardPage {
                     self.invalidate();
                     return;
                 }
-                Action::Preference(Field::Profile | Field::Layout | Field::Scheme) => {
+                Action::Preference(
+                    Field::Profile
+                    | Field::Layout
+                    | Field::Scheme
+                    | Field::Tabs
+                    | Field::Opacity
+                    | Field::ProfileOpacity,
+                ) => {
                     nav = MenuKey::Enter;
                 }
                 _ => {}

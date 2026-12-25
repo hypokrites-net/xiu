@@ -15,6 +15,39 @@ pub(crate) fn clear_table_wrapper_overflow(style: &mut Arc<ComputedValues>) {
     }
 }
 
+/// CSS 2.2 §17.5.3: the baseline of a table's first row, from the top of the table's content.
+/// Captions and later rows are outside the first baseline set.
+pub(crate) fn first_table_row_baseline(children: &[Fragment]) -> Option<f32> {
+    // The baseline that the row's cells share, else the bottom of the content edge of the lowest
+    // cell. The space that `vertical-align` leaves around the lines belongs to the content.
+    let row = |cells: &[Fragment], width: f32| {
+        let mut fallback = None;
+        let baseline = cells.iter().find_map(|child| {
+            let Fragment::Box(cell) = child else { return None };
+            if cell.style.display != Display::TableCell {
+                return None;
+            }
+            let bottom = cell.padding_box().bottom() - padding(&cell.style, width).bottom;
+            fallback = Some(fallback.map_or(bottom, |old: f32| old.max(bottom)));
+            if !aligns_baseline(cell.style.vertical_align) {
+                return None;
+            }
+            crate::inline::natural_flex_baseline(cell, false)
+        });
+        baseline.or(fallback)
+    };
+    children.iter().find_map(|child| {
+        let Fragment::Box(b) = child else { return None };
+        match b.style.display {
+            Display::TableRow => Some(b.content.y + row(&b.children, b.content.width).unwrap_or(b.content.height)),
+            // An anonymous row has no box of its own.
+            Display::TableCell => row(children, b.content.width),
+            Display::TableCaption | Display::TableColumn | Display::TableColumnGroup => None,
+            _ => first_table_row_baseline(&b.children).map(|baseline| b.content.y + baseline),
+        }
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Group {
     id: BoxId,
@@ -63,6 +96,8 @@ struct Cell {
     columns: std::ops::Range<usize>,
     end_row: usize,
     wrapped: bool,
+    clipped_x: bool,
+    clipped_y: bool,
     id: BoxId,
     style: Arc<ComputedValues>,
     // Top, right, bottom, left. An adjoining pair gets the same winner.
@@ -443,6 +478,8 @@ impl Grid {
                         columns: x..end,
                         end_row,
                         wrapped,
+                        clipped_x: false,
+                        clipped_y: false,
                         id,
                         sides: Side::from_box(&style, 5),
                         style,
@@ -489,33 +526,48 @@ impl Grid {
             collapsed,
             spacing: if collapsed { [0.; 2] } else { table.style.border_spacing },
         };
-        // Resolve shared edges only after the surviving columns are adjacent.
-        if grid.columns.iter().any(|t| t.collapsed(tree)) {
-            let mut offsets = Vec::with_capacity(grid.columns.len() + 1);
-            offsets.push(0);
-            for track in &grid.columns {
-                offsets.push(offsets.last()? + usize::from(!track.collapsed(tree)));
-            }
-            for line in &mut grid.cells {
-                line.retain_mut(|c| {
-                    c.columns = offsets[c.columns.start]..offsets[c.columns.end];
-                    !c.columns.is_empty()
-                });
-            }
-            grid.columns.retain(|t| !t.collapsed(tree));
-            for track in &mut grid.columns {
-                track.remap(&offsets);
-            }
-        }
-        if collapsed && !grid.columns.is_empty() {
+        if collapsed && grid.columns.iter().any(|t| !t.collapsed(tree)) {
             grid.collapse(tree, id);
         }
         Some(grid)
     }
 
-    // Collapsed rows still determine column widths. Remove them only after
-    // measuring columns, mapping group boundaries to the surviving rows.
-    fn remove_collapsed_rows(&mut self, tree: &BoxTree) {
+    // Collapsed columns still determine the widths of spanning cells.
+    // Remove them only after measuring, marking spanning cells
+    // so their content is clipped at the surviving track edge.
+    fn remove_collapsed_columns(&mut self, tree: &BoxTree, widths: &mut Vec<Width>) {
+        let collapsed = |col: &Track| col.collapsed(tree);
+        if !self.columns.iter().any(collapsed) {
+            return;
+        }
+        let mut offsets = Vec::with_capacity(self.columns.len() + 1);
+        let mut kept = 0;
+        for col in &self.columns {
+            offsets.push(kept);
+            kept += usize::from(!collapsed(col));
+        }
+        offsets.push(kept);
+        for line in &mut self.cells {
+            line.retain_mut(|c| {
+                if c.columns.clone().any(|i| collapsed(&self.columns[i])) {
+                    c.clipped_x = true;
+                }
+                c.columns = offsets[c.columns.start]..offsets[c.columns.end];
+                !c.columns.is_empty()
+            });
+        }
+        let mut cols = self.columns.iter();
+        widths.retain(|_| !collapsed(cols.next().unwrap()));
+        self.columns.retain(|t| !collapsed(t));
+        for track in &mut self.columns {
+            track.remap(&offsets);
+        }
+    }
+
+    // Collapsed rows still determine column widths and spanning row heights.
+    // Remove them only after calculating row heights, marking spanning cells
+    // so their content is clipped at the surviving row edge.
+    fn remove_collapsed_rows(&mut self, tree: &BoxTree, heights: &mut Vec<f32>) {
         let collapsed = |row: &Track| row.collapsed(tree);
         if !self.rows.iter().any(collapsed) {
             return;
@@ -527,11 +579,21 @@ impl Grid {
             kept += usize::from(!collapsed(row));
         }
         offsets.push(kept);
+        for (i, line) in self.cells.iter_mut().enumerate() {
+            if collapsed(&self.rows[i]) {
+                continue;
+            }
+            for cell in line {
+                if self.rows[i..cell.end_row].iter().any(collapsed) {
+                    cell.clipped_y = true;
+                }
+                cell.end_row = offsets[cell.end_row];
+            }
+        }
         let mut rows = self.rows.iter();
         self.cells.retain(|_| !collapsed(rows.next().unwrap()));
-        for cell in self.cells.iter_mut().flatten() {
-            cell.end_row = offsets[cell.end_row];
-        }
+        let mut rows = self.rows.iter();
+        heights.retain(|_| !collapsed(rows.next().unwrap()));
         self.rows.retain(|row| !collapsed(row));
         for row in &mut self.rows {
             row.remap(&offsets);
@@ -550,7 +612,19 @@ impl Grid {
             }
         }
         offsets.push(visible.len());
+        let mut visible_cols = Vec::new();
+        let mut col_offsets = Vec::new();
+        for (i, col) in self.columns.iter().enumerate() {
+            col_offsets.push(visible_cols.len());
+            if !col.collapsed(tree) {
+                visible_cols.push(i);
+            }
+        }
+        col_offsets.push(visible_cols.len());
         let Some(&first) = visible.first() else { return };
+        if visible_cols.is_empty() {
+            return;
+        }
         self.outer_rows = Some((first, *visible.last().unwrap()));
         let mut cells = Vec::new();
         for (i, line) in self.cells.iter_mut().enumerate() {
@@ -560,10 +634,13 @@ impl Grid {
             }
             for cell in line {
                 let bottom = offsets[cell.end_row];
-                let cols = cell.columns.clone();
+                let cols = col_offsets[cell.columns.start]..col_offsets[cell.columns.end];
+                if cols.is_empty() {
+                    continue;
+                }
                 let outer = [
                     y == 0,
-                    cols.end == self.columns.len(),
+                    cols.end == visible_cols.len(),
                     bottom == visible.len(),
                     cols.start == 0,
                 ];
@@ -582,13 +659,22 @@ impl Grid {
                 apply(id, 0, outer);
                 // Only perimeter track edges compete. A line running
                 // through the interior of a span has no cell border.
-                for x in cols.clone() {
+                for (c, &x) in visible_cols.iter().enumerate().take(cols.end).skip(cols.start) {
                     let col = self.columns[x];
                     if let Some(g) = col.group {
-                        apply(g.id, 1, [outer[0], cols.end == g.end, outer[2], cols.start == g.start]);
+                        apply(
+                            g.id,
+                            1,
+                            [
+                                outer[0],
+                                cols.end == col_offsets[g.end],
+                                outer[2],
+                                cols.start == col_offsets[g.start],
+                            ],
+                        );
                     }
                     if let Some(id) = col.id {
-                        apply(id, 2, [outer[0], x + 1 == cols.end, outer[2], x == cols.start]);
+                        apply(id, 2, [outer[0], c + 1 == cols.end, outer[2], c == cols.start]);
                     }
                 }
                 for (r, &index) in visible.iter().enumerate().take(bottom).skip(y) {
@@ -604,7 +690,7 @@ impl Grid {
                         apply(id, 4, [r == y, outer[1], r + 1 == bottom, outer[3]]);
                     }
                 }
-                cells.push((y..bottom, cell));
+                cells.push((y..bottom, cols, cell));
             }
         }
 
@@ -612,17 +698,17 @@ impl Grid {
         // original candidate per track so one neighbour's win cannot
         // propagate to the next neighbour along a spanning side.
         let (start, end) = if self.rtl { (1, 3) } else { (3, 1) };
-        for (before, after, count) in [(0, 2, self.columns.len()), (start, end, visible.len())] {
-            if before != 0 && cells.iter().any(|(rows, _)| rows.len() > 1) {
-                cells.sort_by_key(|(_, cell)| cell.columns.start);
+        for (before, after, count) in [(0, 2, visible_cols.len()), (start, end, visible.len())] {
+            if before != 0 && cells.iter().any(|(rows, _, _)| rows.len() > 1) {
+                cells.sort_by_key(|(_, cols, _)| cols.start);
             }
             let mut previous: Vec<Option<(usize, usize, Side)>> = vec![None; count];
             for index in 0..cells.len() {
-                let (rows, cell) = &cells[index];
+                let (rows, cols, cell) = &cells[index];
                 let (along, across) = if before == 0 {
-                    (rows.clone(), cell.columns.clone())
+                    (rows.clone(), cols.clone())
                 } else {
-                    (cell.columns.clone(), rows.clone())
+                    (cols.clone(), rows.clone())
                 };
                 let candidate = cell.sides[before];
                 let far = cell.sides[after];
@@ -632,14 +718,14 @@ impl Grid {
                         && edge == along.start
                     {
                         let winner = original.winner(candidate);
-                        let side = &mut cells[other].1.sides[after];
+                        let side = &mut cells[other].2.sides[after];
                         *side = side.winner(winner);
                         shared = Some(shared.map_or(winner, |s| s.winner(winner)));
                     }
                     *slot = Some((along.end, index, far));
                 }
                 if let Some(winner) = shared {
-                    cells[index].1.sides[before] = winner;
+                    cells[index].2.sides[before] = winner;
                 }
             }
         }
@@ -681,10 +767,6 @@ impl Grid {
                 .map(|c| c.sides[2].width / 2.)
                 .fold(0., f32::max),
         }
-    }
-
-    fn horizontal_space(&self) -> f32 {
-        self.outside().horizontal() + gaps(self.columns.len(), self.spacing[0])
     }
 
     fn fraction(&self) -> f32 {
@@ -1145,12 +1227,35 @@ impl Layout<'_> {
         Some(width)
     }
 
+    pub(crate) fn table_min_width(&mut self, id: BoxId) -> Option<f32> {
+        // Under the fixed algorithm the contents of a cell reserve no space
+        // (CSS 2.2 §17.5.2.1).
+        let s = &self.tree.get(id).style;
+        let fixed = s.table_layout == TableLayout::Fixed && !s.width.is_auto();
+        self.table_widths(id, fixed).map(|(min, _)| min)
+    }
+
     pub(super) fn table_intrinsic_widths(&mut self, id: BoxId) -> Option<(f32, f32)> {
+        self.table_widths(id, false)
+    }
+
+    fn table_widths(&mut self, id: BoxId, fixed: bool) -> Option<(f32, f32)> {
         let grid = Grid::new(self.tree, id)?;
-        let edges = grid.horizontal_space();
-        let widths = grid.widths(self, None, false);
-        let min = edges + widths.iter().map(|w| w.min).sum::<f32>();
-        let max = edges + Width::intrinsic_max(&widths);
+        let widths = grid.widths(self, None, fixed);
+        let visible: Vec<Width> = grid
+            .columns
+            .iter()
+            .zip(&widths)
+            .filter(|(c, _)| !c.collapsed(self.tree))
+            .map(|(_, &w)| w)
+            .collect();
+        let edges = if visible.is_empty() {
+            0.
+        } else {
+            grid.outside().horizontal() + gaps(visible.len(), grid.spacing[0])
+        };
+        let min = edges + visible.iter().map(|w| w.min).sum::<f32>();
+        let max = edges + Width::intrinsic_max(&visible);
         let caption_min = grid
             .captions
             .iter()
@@ -1223,23 +1328,25 @@ impl Layout<'_> {
         }
         let outside = grid.outside();
         let [dx, dy] = grid.spacing;
-        let available = (width - grid.horizontal_space()).max(0.);
         let fixed = style.table_layout == TableLayout::Fixed && !style.width.is_auto();
-        let widths = Width::distribute(&grid.widths(self, Some(available), fixed), available, fixed);
+        let visible_cols = grid.columns.iter().filter(|t| !t.collapsed(tree)).count();
+        if visible_cols == 0 {
+            return end(self, target + top, children);
+        }
+        let available = (width - grid.outside().horizontal() - gaps(visible_cols, dx)).max(0.);
+        let mut widths = grid.widths(self, Some(available), fixed);
+        grid.remove_collapsed_columns(tree, &mut widths);
+        let widths = Width::distribute(&widths, available, fixed);
         let padding_basis = widths.iter().sum::<f32>() + gaps(widths.len(), dx);
-        grid.remove_collapsed_rows(tree);
-        if grid.rows.is_empty() {
+        if grid.rows.iter().all(|r| r.collapsed(tree)) {
             return end(self, target + top, children);
         }
         let x = positions(outside.left, &widths, dx);
         // Track indices follow source order. Mirror spans, including
         // column groups, about the physical edges of the grid.
+        let rtl = grid.rtl;
         let column_x = |a: usize, b: usize| {
-            if grid.rtl {
-                x[0] + (x[widths.len()] - x[b])
-            } else {
-                x[a]
-            }
+            if rtl { x[0] + (x[widths.len()] - x[b]) } else { x[a] }
         };
         let mut heights = Vec::with_capacity(grid.rows.len());
         let mut rows = Vec::with_capacity(grid.rows.len());
@@ -1430,6 +1537,28 @@ impl Layout<'_> {
             }
         }
         grow(&mut heights, assignable);
+        let collapsed_rows: Vec<bool> = grid.rows.iter().map(|r| r.collapsed(tree)).collect();
+        if collapsed_rows.iter().any(|&c| c) {
+            let mut offsets = Vec::with_capacity(collapsed_rows.len() + 1);
+            let mut kept = 0;
+            for &c in &collapsed_rows {
+                offsets.push(kept);
+                kept += usize::from(!c);
+            }
+            offsets.push(kept);
+            deferred.retain_mut(|(row, _, _)| {
+                if collapsed_rows[*row] {
+                    return false;
+                }
+                *row = offsets[*row];
+                true
+            });
+            let mut keep_rows = collapsed_rows.iter();
+            rows.retain(|_| !*keep_rows.next().unwrap());
+            let mut keep_shifts = collapsed_rows.iter();
+            shifts.retain(|_| !*keep_shifts.next().unwrap());
+            grid.remove_collapsed_rows(tree, &mut heights);
+        }
         let y = positions(top + outside.top, &heights, dy);
         let span_height = |a: usize, b: usize| {
             if b == a + 1 {
@@ -1441,7 +1570,9 @@ impl Layout<'_> {
         // Row heights are now final. A line's descent or overflowing
         // contents in this pass must not feed back into the row minimum.
         for (row, column, id) in deferred {
-            if let Fragment::Box(cell) = &mut rows[row][column] {
+            if let Some(cell) = rows.get_mut(row).and_then(|r| r.get_mut(column))
+                && let Fragment::Box(cell) = cell
+            {
                 let edges = cell.padding.vertical() + fraction * cell.border.vertical();
                 let height = (span_height(row, grid.cells[row][column].end_row) - edges).max(0.);
                 let cb = ContainingBlock {
@@ -1468,6 +1599,20 @@ impl Layout<'_> {
                     cell.content.y += before;
                     cell.padding.top += before;
                     cell.padding.bottom += extra - before;
+                    if spec.clipped_x {
+                        let s = Arc::make_mut(&mut cell.style);
+                        if !s.overflow_x.clips() {
+                            s.overflow_x = Overflow::Clip;
+                        }
+                    }
+                    if spec.clipped_y {
+                        let max_content = (h - cell.padding.vertical() - fraction * cell.border.vertical()).max(0.);
+                        cell.content.height = cell.content.height.min(max_content);
+                        let s = Arc::make_mut(&mut cell.style);
+                        if !s.overflow_y.clips() {
+                            s.overflow_y = Overflow::Clip;
+                        }
+                    }
                 }
             }
         }

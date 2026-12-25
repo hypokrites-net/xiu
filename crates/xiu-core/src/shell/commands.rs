@@ -220,6 +220,12 @@ impl Shell {
         Some(self.profiles.get(name)?.console())
     }
 
+    /// The opacity of the profile bound to `id`: none where it follows the window's.
+    pub fn profile_opacity(&self, id: ConsoleId) -> Option<u8> {
+        let (_, name) = self.consoles.iter().find(|(bound, _)| *bound == id)?;
+        self.profiles.get(name)?.opacity
+    }
+
     /// Coalesce multiple edits within a single event into one save.
     pub fn take_profile_change(&mut self) -> Option<Profiles> {
         let edits = self.profiles.take_edits();
@@ -578,6 +584,35 @@ impl Context for Shell {
         self.row_changed = true;
         true
     }
+    fn opacity(&self) -> xiu_command::Opacity {
+        self.opacity
+    }
+    fn set_opacity(&mut self, opacity: xiu_command::Opacity) -> bool {
+        let ok = xiu_command::Opacity::in_range(opacity.percent);
+        if ok && self.opacity != opacity {
+            self.opacity = opacity;
+            self.opacity_changed = true;
+        }
+        ok
+    }
+    fn opacity_limits(&self) -> (Option<&str>, Option<&str>) {
+        let (solid, sharp) = &self.opacity_limits;
+        (solid.as_deref(), sharp.as_deref())
+    }
+    fn see_through_profile(&self) -> bool {
+        let mut own = self.profiles.all().iter().filter_map(|p| p.opacity);
+        own.any(|percent| percent < 100)
+    }
+    fn row_at(&self) -> &str {
+        self.row_at.name()
+    }
+    fn set_row_at(&mut self, place: &str) -> bool {
+        let at = crate::controls::RowAt::named(place);
+        if let Some(at) = at {
+            self.choose_row_at(at);
+        }
+        at.is_some()
+    }
     fn mystify(&self) -> bool {
         self.animation()
     }
@@ -726,6 +761,7 @@ mod tests {
         for panel in [
             None,
             Some(Field::Details),
+            Some(Field::Ground),
             Some(Field::Url),
             Some(Field::Program),
             Some(Field::Startup),
@@ -743,6 +779,10 @@ mod tests {
                     "profile.new" => "profile new",
                     "profile.delete" => "profile delete",
                     "profile.keyboard" => "keyboard",
+                    "window.ground" | "window.opacity" | "window.cells" | "window.blur" => {
+                        "opacity"
+                    }
+                    "window.tabs" => "row",
                     "profile.pick" | "profile.cycle" => "profile show",
                     "profile.done" | "profile.back" | "profile.save" | "profile.cancel"
                     | "profile.apply" => continue,
@@ -811,6 +851,7 @@ mod tests {
             ("exit".into(), Act),
             ("help".into(), Query),
             ("mystify".into(), Act),
+            ("opacity".into(), Act),
             ("open".into(), Act),
             ("overlay".into(), Act),
             ("profile".into(), Act),

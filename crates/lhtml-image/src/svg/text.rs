@@ -89,6 +89,7 @@ fn request<'r>(text: &'r str, font: &'r FontQuery, size: f32) -> ShapeRequest<'r
         language: None,
         features: &[],
         letter_spacing: 0.,
+        context: [""; 2],
         size_adjust: None,
     }
 }

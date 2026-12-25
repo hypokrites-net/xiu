@@ -36,6 +36,7 @@ fn defaults_and_every_setting_survive_a_roundtrip() {
         ("line-height", "1.54"),
         ("letter-spacing", "3"),
         ("padding", "18"),
+        ("opacity", "70"),
         ("default", "on"),
         ("startup", "work,default,work"),
         ("name", "dev"),
@@ -66,6 +67,7 @@ fn defaults_and_every_setting_survive_a_roundtrip() {
                 letter_spacing: 3,
                 padding: 18,
             },
+            opacity: Some(70),
         }
     );
     assert_eq!(Profiles::decode(&p.encode()), Some(p.clone()));
@@ -104,6 +106,30 @@ fn defaults_and_every_setting_survive_a_roundtrip() {
     edit(&mut p, Set("default", "default", "on"));
     edit(&mut p, Delete("dev"));
     assert_eq!(p, Profiles::default());
+}
+
+#[test]
+fn a_profile_s_opacity_is_a_named_column_and_a_bad_one_is_left_out() {
+    let mut p = Profiles::default();
+    let plain = p.encode();
+    edit(&mut p, Set("default", "opacity", "70"));
+    let kept = p.encode();
+    assert_eq!(kept, format!("{plain}\topacity=70"));
+    assert!(p.show("default").unwrap().ends_with("\nopacity 70"));
+    assert_eq!(Profiles::decode(&kept), Some(p.clone()));
+    for bad in ["29", "101", "300", "", "half", "7 0"] {
+        assert_eq!(
+            p.apply(Set("default", "opacity", bad), &[]),
+            Err("Opacity must be 30 to 100 percent"),
+            "{bad:?}"
+        );
+        // one in the kept file is left out, and nothing else with it
+        let read = Profiles::decode(&format!("{plain}\topacity={bad}")).unwrap();
+        assert_eq!(read, Profiles::default());
+        assert!(read.load_notice().unwrap().contains("opacity"));
+    }
+    edit(&mut p, Set("default", "opacity", "-"));
+    assert_eq!(p.encode(), plain);
 }
 
 #[test]

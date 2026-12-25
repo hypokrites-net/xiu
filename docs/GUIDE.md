@@ -37,8 +37,9 @@ At the top left are four symbols and a word. Each symbol has a key, if your keyb
 While the text is hidden, nothing you type reaches the shell.
 
 The text comes on and goes off as an old tube television does, in under half a second: a bright dot in the middle, a
-thin line that is brighter where the text is denser, then the picture opening to its full size. Off is the same
-backwards. You can type from the moment you switch it on, and you can switch again half-way.
+thin line that is brighter where the text is denser, then the picture opening to its full size, its letters sharp at
+every height (emoji and ligatures are a little softer until it is open). Off is the same backwards. You can type from
+the moment you switch it on, and you can switch again half-way.
 
 While it comes on, the picture is not quite steady, as in a set whose circuits are still warming up: the dot trembles,
 the line swings a little past its length and back, the picture is a touch too large and too dark at first, and its
@@ -52,16 +53,44 @@ Windows, the desktop's setting on Linux), with `--no-animation`, and when you
 [turn it off](#where-the-settings-are).
 
 Drag the strip at the top to move the window, and double-click it to maximise. Drag an edge or a corner to change the
-size. Below the strip is the row of tabs, at the bottom of the window the address bar.
+size. The last line of the window is [the row of tabs](#the-row-of-tabs).
+
+### A see-through window
+
+The black ground of the window can let through what is behind it: the desktop and other windows. `Ctrl+Shift+PgDn` makes
+it 5 % weaker, `Ctrl+Shift+PgUp` 5 % stronger, and a line beside the row of tabs shows the new value for a moment. 100 %
+is solid, as Xiu comes, and 30 % is the least.
+
+The same is under **Menu**, **Sessions & Preferences**, **See-through**, and in Root:
+
+| Command | What it does |
+| --- | --- |
+| `opacity` | shows what is set, and why the window stays solid if it does |
+| `opacity 80` | the ground at 80 % |
+| `opacity cells on` | lets cells through too to which a program gave a colour of its own. They stay solid otherwise |
+| `opacity blur on` | blurs what is behind the window, on Windows 11 from version 22H2 on |
+| `profile set work opacity 70` | a value of its own for the tabs of a profile; `-` follows the window again |
+
+Only the ground gets weaker. Letters, the cursor, selected text, menus, questions, the row of tabs and HTML pages stay as
+they are. Under letters that would be hard to read on a light or a dark background, and beside the cursor, Xiu lays as
+much more ground as they need, so the weaker the ground, the more you see such plates behind the text.
+
+The window stays solid, whatever is set, under high contrast, and on Windows while **Transparency effects** are off in
+the settings of the system. It also does where the graphics driver cannot do it. Then it may work with the other way of
+drawing: start Xiu with [`LIMINAL_XIU_BACKEND=gl`](#starting-xiu-with-options). On Linux with X11 it needs a compositing
+manager. If neither the window nor any profile was see-through when Xiu started, it begins there with the next start. On
+Wayland nothing more is needed. Windows may show a plain colour in place of the blur while another window has the keys.
+Xiu has no blur on Linux; some desktops can blur windows themselves.
 
 ## Tabs
 
-**Open a tab** with `Ctrl+Shift+T` or a click on the address bar. `Enter` on the empty bar opens your default profile.
-Or type one of these first:
+**Open a tab** with `Ctrl+Shift+T`, a click on `+` in the row of tabs, or **New tab…** in a menu. The address line then
+takes the place of the row, with your profiles beside it. `Enter` on the empty line opens your default profile. `Esc` or
+a click elsewhere brings the row back. Or type one of these first:
 
 | You type | You get |
 | --- | --- |
-| the name of a profile | a tab with that profile; `Up` and `Down` go through the names |
+| the name of a profile | a tab with that profile. The list shows the names that fit; `Up` and `Down` go through them, and a click opens one |
 | `shell://` | your shell |
 | `wsl://` | your default WSL distribution (Windows only) |
 | `ssh://user@host` or `ssh://user@host:2222` | another computer over [SSH](#ssh) |
@@ -75,10 +104,10 @@ of the tab you were in.
 **Change tabs** with a click, with `Ctrl+Tab`, or with `Ctrl+1` to `Ctrl+9`. The tab `λ` at the left is
 [Root](#root-xius-own-command-line).
 
-**Rename a tab**: press `Ctrl+Shift+F6`, move to the tab with `Tab`, then press `F2` and type the name. Or type
-`tab rename 2 build` in Root.
+**Rename a tab** with a right click on it and **Rename…**. Without the mouse press `Ctrl+Shift+F6`, move to the tab with
+`Tab`, then press `F2` and type the name. Or type `tab rename 2 build` in Root.
 
-**Close a tab** with `Ctrl+Shift+W`, a middle click on it, or by leaving the shell. A shell that only waits for you
+**Close a tab** with `Ctrl+Shift+W`, a middle click on it, its menu, or by leaving the shell. A shell that only waits for you
 closes at once. If a program still runs, Xiu asks:
 
 - **Interrupt and close** sends `Ctrl+C` and waits up to ten seconds for the program to end.
@@ -95,7 +124,25 @@ its tabs one by one with the same questions.
 ### The row of tabs
 
 The row shows `λ` at the left, then each tab with its number and its name. The number is the one of `Ctrl+1` to
-`Ctrl+9`. The selected tab stands on a block of its own colour.
+`Ctrl+9`. The selected tab stands on a block of its own colour. `+` behind the last tab opens a new one.
+
+**The row is the last line of the window.** If you want it below the strip at the top, choose `top` for **Row of tabs**
+under **Sessions & Preferences**, or type `row at top` in Root. `row at bottom` brings it back. Xiu keeps the choice.
+
+**The address of a tab and its state** show when the mouse rests on it, or when you go to it with `Ctrl+Shift+F6` and
+`Tab`. They also head the menu of the tab, which a right click opens, or `Shift+F10` on the tab, or a finger on the tab
+that is already selected. A tab that does not simply run has a sign and a word for it behind its name. In a narrow row
+only the sign stays:
+
+| Sign | The tab |
+| --- | --- |
+| `■` | has ended |
+| `…` | is still connecting |
+| `?` | asks you something |
+| `!` | could not start, or something else is wrong |
+
+What the window has to tell you, such as a command that failed or where a link leads, stands on a line of its own beside
+the row, over the text, and goes again.
 
 **A tab is named by the program that runs in it now**, such as `bash`, `powershell`, `vim` or `htop`, and by its shell
 again when that program ends. Xiu looks once a second. A name that you gave the tab stays. Xiu cannot see into WSL or
@@ -144,7 +191,8 @@ Click `λ`. Root is not a shell. It takes commands for Xiu itself; `help` lists 
 | `profile` | shows and changes [profiles](#profiles) |
 | `scheme list`, `scheme set ball`, `scheme set none` | the moving picture behind the text: `ball`, `mystify` or none |
 | `mystify on`, `mystify off` | starts and stops its movement |
-| `row`, `row set time host`, `row set none`, `row colours vivid` | the right side and the colours of [the row of tabs](#the-row-of-tabs) |
+| `row`, `row set time host`, `row set none`, `row colours vivid`, `row at top` | the right side, the colours and the place of [the row of tabs](#the-row-of-tabs) |
+| `opacity 80`, `opacity cells on`, `opacity blur on` | how [see-through](#a-see-through-window) the window is |
 | `times on`, `times off` | shows at each row when it arrived |
 | `overlay on`, `overlay off`, `overlay toggle` | shows and hides the text |
 | `title TEXT` | sets the title until a program changes it |
@@ -156,7 +204,7 @@ These work in Root only:
 
 | Command | What it does |
 | --- | --- |
-| `preferences`, `keyboard`, `new-tab` | open the settings, the keyboard page, the address bar |
+| `preferences`, `keyboard`, `new-tab` | open the settings, the keyboard page, the address line |
 | `keymap list`, `keymap set german`, `keymap test german` | Root's keyboard layout |
 | `keyscan` | shows what each key sends |
 | `copy 2`, `paste 2`, `select-all 2`, `mark 2`, `find 2` | the same as the keys, for tab 2 |
@@ -202,13 +250,14 @@ profile delete work
 | `line-height` | `100` to `200` per cent, or `1.00` to `2.00` | `130` |
 | `letter-spacing` | `0` to `16` | `0` |
 | `padding` | `0` to `64`, the space around the text | `6` |
+| `opacity` | `30` to `100` per cent, how [solid](#a-see-through-window) the window is while such a tab is in front | as the window |
 | `default` | `on` makes this the profile for new tabs | |
 | `startup` | the profiles that open with the window, such as `work,work,default`. There is one such list, whichever profile you name | the default profile, once |
 
-`-` as the value empties `program`, `args`, `folder`, `scheme`, `font`, `size` and `startup`. For the others give the
-value you want.
+`-` as the value empties `program`, `args`, `folder`, `scheme`, `font`, `size`, `opacity` and `startup`. For the others
+give the value you want.
 
-Font, size, line height, letter spacing and padding change open tabs at once. The rest holds for new tabs. There can be
+Font, size, line height, letter spacing, padding and opacity change open tabs at once. The rest holds for new tabs. There can be
 64 profiles. One that is the default or opens at the start cannot be deleted.
 
 ### Another shell or program
@@ -268,7 +317,7 @@ place counts.
 
 | Keys | What they do |
 | --- | --- |
-| `Ctrl+Shift+T` | go to the address bar for a new tab |
+| `Ctrl+Shift+T` | open the address line for a new tab |
 | `Ctrl+Shift+W` | close the tab |
 | `Ctrl+Tab`, `Ctrl+Shift+Tab` | next and previous tab, Root included |
 | `Ctrl+1` to `Ctrl+9` | tab 1 to 9 |
@@ -277,6 +326,7 @@ place counts.
 | `F13`, `F14`, `F15`, `F16` | the four [symbols at the top left](#first-start): hide or show the text, minimise, maximise, close the window |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | text larger, smaller, as in the profile |
 | `Ctrl+Shift+0` | put text that was turned with the mouse flat again |
+| `Ctrl+Shift+PgUp`, `Ctrl+Shift+PgDn` | the window more solid, more [see-through](#a-see-through-window) |
 
 `F13` to `F16` do what a click on their symbol does. They count only when pressed alone, and a key that is held down
 counts once. While a menu, a question or the settings are open, they do nothing.
@@ -310,11 +360,12 @@ program gets every key until it lets go.
 
 | Keys | What they do |
 | --- | --- |
-| `Tab`, `Shift+Tab` | go through the buttons, an open search, the tabs with their crosses, and the address bar |
+| `Tab`, `Shift+Tab` | go through the buttons, an open search, the tabs with their crosses, and `+`; while the address line is open, through the buttons and that line |
 | arrows, `Home`, `End`, `PgUp`, `PgDn` | move among the buttons, or among the tabs |
 | `Enter`, `Space` | press what is marked |
 | `F2` on a tab | rename it |
 | `Delete` on a tab | close it |
+| `Shift+F10`, menu key on a tab | its menu |
 | `Esc` | back to the terminal |
 
 ### Menus, questions and settings
@@ -343,7 +394,7 @@ Where the window is too small for a panel, the panel takes the room there is and
 Where Xiu asks whether to paste several lines, to open a page or a web address, to trust a computer, to allow a program
 something or to let a profile start something else, `Enter` alone means no.
 
-### Writing in the address bar, the search and Root
+### Writing in the address line, the search and Root
 
 | Keys | What they do |
 | --- | --- |
@@ -353,7 +404,7 @@ something or to let a profile start something else, `Enter` alone means no.
 | `Ctrl+A` | select all |
 | `Backspace`, `Delete` | delete a letter, with `Ctrl` a word |
 | the keys for paste | paste |
-| `Tab`, `Shift+Tab` | leave the address bar or the search for the rest of the window; in Root `Tab` completes |
+| `Tab`, `Shift+Tab` | leave the address line or the search for the rest of the window; in Root `Tab` completes |
 
 ### Selecting with the keyboard
 
@@ -378,6 +429,8 @@ something or to let a profile start something else, `Enter` alone means no.
 | `Alt` and drag | select a rectangle |
 | `Shift` and click | extend the selection |
 | right click | menu: copy, paste, select all, find, row times, clear, and what fits the link under the mouse |
+| right click a tab in the row | its menu: address and state, rename, close, new tab |
+| rest on a tab in the row | shows its address and its state |
 | rest on a menu row with `›` | its submenu opens after a moment; a click opens it at once |
 | click a row of a menu further back | back to that menu, and what the row says |
 | click beside the menus and panels | closes them all; the click does not reach the program |
@@ -435,7 +488,7 @@ the oldest rows go, first those of the tabs you are not looking at. The history 
 
 ## HTML pages
 
-Xiu can show an HTML file from your computer. Type its path into the address bar and choose **Open page**, drop it on
+Xiu can show an HTML file from your computer. Type its path into the address line (`Ctrl+Shift+T`) and choose **Open page**, drop it on
 the window, or start `liminal-xiu --page FILE.html`. Pages run no scripts and use no network. They get images and styles only from their own
 folder. Use them for files that you trust.
 
@@ -455,6 +508,10 @@ comes and goes over the page [as it does elsewhere](#first-start).
 
 A link to the web asks before it opens in your browser. Fields can be filled in, but forms are never sent. Images can be
 PNG, JPEG and SVG; of a GIF the first picture is shown.
+
+Xiu draws pages itself, without a browser. Text, tables, columns, flex boxes and grids look much as they do there. Pages
+that need scripts, video or `iframe` do not work: open those in your browser. [HTML pages](PAGES.md) has what a page can
+and cannot do.
 
 ## SSH
 
@@ -503,7 +560,7 @@ xiu help
 | What | Windows | Linux |
 | --- | --- | --- |
 | profiles, and Root's keyboard layout | `%LOCALAPPDATA%\Liminal\Xiu\profiles.txt` | `~/.local/state/liminal-xiu/profiles.txt` |
-| place of the window, moving picture, row of tabs, the text's switch-on effect | registry, `HKEY_CURRENT_USER\Software\Liminal\Xiu` | `window.toml` beside it, on Wayland `window-wayland.toml` |
+| place of the window, moving picture, row of tabs, opacity, the text's switch-on effect | registry, `HKEY_CURRENT_USER\Software\Liminal\Xiu` | `window.toml` beside it, on Wayland `window-wayland.toml` |
 | drawn letters, to start faster | `%LOCALAPPDATA%\xiu\cache\glyphs` | `~/.cache/xiu/glyphs` |
 
 On Linux `XDG_STATE_HOME` and `XDG_CACHE_HOME` are followed if they are set. If you set `LIMINAL_XIU_STATE` to a folder,

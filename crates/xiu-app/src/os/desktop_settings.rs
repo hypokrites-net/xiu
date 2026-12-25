@@ -60,6 +60,8 @@ fn resolve(
     VisualPreferences {
         high_contrast: settings.high_contrast.unwrap_or_default(),
         reduced_motion: settings.reduced_motion.unwrap_or_default() || kde.unwrap_or_default(),
+        // no setting that the desktops share
+        effects_off: false,
     }
 }
 
@@ -111,6 +113,7 @@ mod tests {
         let both = VisualPreferences {
             high_contrast: true,
             reduced_motion: true,
+            ..Default::default()
         };
         assert_eq!(resolve(Settings::default(), env, read), both);
         for high_contrast in [None, Some(false)] {
@@ -123,7 +126,8 @@ mod tests {
                     resolve(manager, env, read),
                     VisualPreferences {
                         high_contrast: high_contrast.is_none(),
-                        reduced_motion: reduced_motion.is_none()
+                        reduced_motion: reduced_motion.is_none(),
+                        ..Default::default()
                     }
                 );
             }
@@ -144,7 +148,7 @@ mod tests {
             resolve(Settings::default(), system_only, read),
             VisualPreferences {
                 high_contrast: true,
-                reduced_motion: false
+                ..Default::default()
             }
         );
         assert_eq!(

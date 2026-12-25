@@ -14,7 +14,7 @@ use xiu_core::line::LineEditor;
 use xiu_core::menu::{Identity, Rect};
 use xiu_core::scene::{Camera, Grid};
 use xiu_core::shell::{LineKind, PROMPT, View};
-use xiu_render::{TabHits, find_band, status_band};
+use xiu_render::{TabHits, find_band, status_band, title_band};
 use xiu_term::access::Text;
 use xiu_term::layout::Layout as KeyLayout;
 
@@ -318,11 +318,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         for slot in &self.surfaces.tabs.order {
             let label = slot.label();
             let mut node = tab(slot.id, label.title);
-            node.describe(&if label.place != xiu_render::Place::Here {
-                format!("remote, {}", label.state)
-            } else {
-                label.state.into()
-            });
+            let remote = label.place != xiu_render::Place::Here;
+            let place = if remote { "remote, " } else { "" };
+            node.describe(&format!("{place}{}, {}", label.state, label.url));
             let closing = slot
                 .pty
                 .as_ref()
@@ -408,16 +406,23 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         d.add(Some(document), Key::Input, node);
     }
 
-    /// The address bar: the field while it is open, else the way to it. A message or a status
-    /// stands in its place, or on a line of its own while the text is hidden.
+    /// The line of an address with its suggestions while it is open, else the way to it. A message or a status
+    /// stands beside the row, or on the window's last line while the text is hidden.
     fn bar_nodes(&self, d: &mut Draft, window: usize, frame: &Frame, keys: Keys, free: bool) {
         let shown = self.shown();
         let s = &self.surfaces;
-        let bar = area(if shown {
-            frame.bars.address_rect()
-        } else {
-            status_band(frame.size, frame.cell, frame.title)
-        });
+        if let Some(name) = s.page_name.as_deref().filter(|_| shown) {
+            let mut node = Node::new(Role::Label, name);
+            node.area = area(title_band(
+                frame.size.0,
+                frame.cell,
+                frame.title,
+                frame.scale,
+                name,
+            ))
+            .filter(|_| s.find.is_none());
+            d.add(Some(window), Key::PageName, node);
+        }
         if let Some(address) = s.address.as_ref().filter(|_| shown) {
             let mut node = Node::new(Role::Field, address.name());
             let (line, words) = address.spoken();
@@ -429,18 +434,30 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 }
             }
             node.describe(&words);
-            node.area = bar;
+            node.area = area(frame.bars.address_rect());
             if node.line.is_some() {
-                frame.address_places(
-                    &mut node,
-                    s.tabs
-                        .current()
-                        .filter(|_| s.front == Front::Tab)
-                        .map(|s| s.label()),
-                );
+                frame.address_places(&mut node);
             }
             node.allows = self.field_allows(Key::Address, keys);
             d.add(Some(window), Key::Address, node);
+            let (names, chosen) = (address.suggestions(), address.chosen());
+            let profiles = address.offered();
+            if frame.bars.suggestions().next().is_none() {
+                return;
+            }
+            let mut list = Node::new(Role::Menu, "Profiles");
+            let places: Vec<_> = frame.bars.suggestions().map(|(_, place)| place).collect();
+            list.area = join(&places);
+            let list = d.add(Some(window), Key::Suggestions, list);
+            for (at, place) in frame.bars.suggestions() {
+                let Some(name) = names.get(at) else { continue };
+                let mut node = Node::new(Role::MenuItem, name);
+                node.area = area(place);
+                node.state.selected = Some(chosen == Some(at));
+                node.state.disabled = !free;
+                node.allows = Allows::PRESS.when(free);
+                d.add(Some(list), Key::Suggestion(profiles[at]), node);
+            }
             return;
         }
         let status = s
@@ -456,18 +473,17 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .or(status);
         if let Some(words) = words {
             let mut node = Node::new(Role::Message, words);
-            node.area = bar;
+            node.area = if shown {
+                frame.bars.message().and_then(area)
+            } else {
+                area(status_band(frame.size, frame.cell, frame.title))
+            };
             d.add(Some(window), Key::Notice, node);
         }
         if shown {
             let mut node = Node::new(Role::Button, "New tab");
-            let url = s.tabs.current().filter(|_| s.front == Front::Tab);
-            node.describe(
-                s.page_name
-                    .as_deref()
-                    .unwrap_or_else(|| url.map_or("", |slot| slot.label().url)),
-            );
-            node.area = bar;
+            node.shortcut = Some("Ctrl+Shift+T");
+            node.area = frame.bars.new_tab().and_then(area);
             node.state.disabled = !free;
             node.allows = Allows::PRESS.when(free);
             d.add(Some(window), Key::NewTab, node);
@@ -529,6 +545,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let role = if is_menu { Role::Menu } else { Role::Dialog };
         let fallback = if is_menu { "Terminal menu" } else { "Question" };
         let mut node = Node::new(role, heading.as_deref().unwrap_or(fallback));
+        // Of the menu of a tab: its address, below its state.
+        if is_menu && !menu.scrolls() && lines.len() > 1 {
+            node.describe(&lines[1..].join(" "));
+        }
         node.area = area(layout.panel);
         node.state.modal = true;
         node.allows = Allows::SCROLL.when(menu.scrolls());

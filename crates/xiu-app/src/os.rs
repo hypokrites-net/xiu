@@ -73,6 +73,30 @@ pub mod linux {
         }
     }
 
+    /// Whether an X window has alpha is read from the window itself: it was made with it, or it
+    /// never gets it. Whether anything composes the windows is known by who owns the selection
+    /// that a compositing manager takes.
+    pub fn glass_host(window: &Window) -> xiu_render::Host {
+        use xiu_render::Host;
+        let id = match window.window_handle().map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::Xlib(handle)) => handle.window as u32,
+            Ok(RawWindowHandle::Xcb(handle)) => handle.window.get(),
+            Ok(RawWindowHandle::Wayland(_)) => return Host::Wayland,
+            _ => return Host::Other,
+        };
+        let asked = || {
+            let (conn, screen) = x11rb::connect(None).ok()?;
+            let depth = conn.get_geometry(id).ok()?.reply().ok()?.depth;
+            let name = format!("_NET_WM_CM_S{screen}");
+            let manager = conn.intern_atom(false, name.as_bytes()).ok()?;
+            let manager = manager.reply().ok()?.atom;
+            let owner = conn.get_selection_owner(manager).ok()?.reply().ok()?.owner;
+            Some((depth == 32, owner != x11rb::NONE))
+        };
+        let (alpha, composited) = asked().unwrap_or_default();
+        Host::X11 { alpha, composited }
+    }
+
     pub fn x11_work_area(window: &Window) -> Option<linux::X11Areas> {
         let RawWindowHandle::Xlib(handle) = window.window_handle().ok()?.as_raw() else {
             return None;
@@ -171,9 +195,11 @@ pub(crate) fn bell_attention(window: &Window) {
 pub(crate) struct VisualPreferences {
     pub high_contrast: bool,
     pub reduced_motion: bool,
+    /// The system's transparency effects are switched off: every window is solid.
+    pub effects_off: bool,
 }
 
-/// Publish both flags together so a frame never mixes two desktop snapshots.
+/// Publish all flags together so a frame never mixes two desktop snapshots.
 #[derive(Clone, Default)]
 pub(crate) struct VisualSettings(std::sync::Arc<std::sync::atomic::AtomicU8>);
 
@@ -183,12 +209,15 @@ impl VisualSettings {
         VisualPreferences {
             high_contrast: bits & 1 != 0,
             reduced_motion: bits & 2 != 0,
+            effects_off: bits & 4 != 0,
         }
     }
 
     #[cfg(any(windows, target_os = "linux", test))]
     fn replace(&self, value: VisualPreferences) -> bool {
-        let bits = u8::from(value.high_contrast) | (u8::from(value.reduced_motion) << 1);
+        let bits = u8::from(value.high_contrast)
+            | (u8::from(value.reduced_motion) << 1)
+            | (u8::from(value.effects_off) << 2);
         self.0.swap(bits, std::sync::atomic::Ordering::Relaxed) != bits
     }
 
@@ -232,6 +261,158 @@ fn windows_preferences() -> VisualPreferences {
     VisualPreferences {
         high_contrast: has_contrast && contrast.dwFlags & HCF_HIGHCONTRASTON != 0,
         reduced_motion: has_animation && animation == 0,
+        effects_off: transparency_effects() == Some(0),
+    }
+}
+
+/// The switch "Transparency effects" of the settings of Windows, none where it was never kept.
+#[cfg(windows)]
+fn transparency_effects() -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::w;
+
+    let mut value = 0_u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: both names end in NUL, and the value is read into four bytes of that size.
+    let failed = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (failed == 0).then_some(value)
+}
+
+/// Where the window is, as far as it decides whether it can be see-through.
+#[cfg(windows)]
+pub fn glass_host(_window: &Window) -> xiu_render::Host {
+    xiu_render::Host::Windows
+}
+
+#[cfg(target_os = "linux")]
+pub fn glass_host(window: &Window) -> xiu_render::Host {
+    linux::glass_host(window)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn glass_host(_window: &Window) -> xiu_render::Host {
+    xiu_render::Host::Other
+}
+
+/// Whether the system can blur what is behind this window. Windows' own backdrop is an attribute
+/// of a window from Windows 11 22H2 on; an older one does not know it.
+#[cfg(windows)]
+pub fn can_blur(window: &Window) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DwmGetWindowAttribute};
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
+    let mut kind = 0_i32;
+    // SAFETY: `hwnd` is this window's; the attribute's value is four bytes, written into `kind`.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            (&mut kind as *mut i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    result >= 0
+}
+
+#[cfg(not(windows))]
+pub fn can_blur(_window: &Window) -> bool {
+    false
+}
+
+/// Tells the system how to compose the window: by its alpha or as a solid one, and with what is
+/// behind it blurred or as it is. A window that was never told is a solid one.
+#[cfg(windows)]
+pub fn set_glass(window: &Window, see_through: bool, blur: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmEnableBlurBehindWindow,
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+    use windows_sys::Win32::UI::Controls::MARGINS;
+
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    let set = |attribute: i32, value: i32| {
+        // SAFETY: `hwnd` is this window's; each attribute's value is four bytes.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as u32,
+                (&value as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        }
+    };
+    // SAFETY: the empty region is made and deleted here, and the structures are only read.
+    let (alpha, frame) = unsafe {
+        // The old call blurs nothing any more. With an empty region it has the window composed
+        // by its alpha.
+        let region = CreateRectRgn(0, 0, -1, -1);
+        let behind = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: see_through.into(),
+            hRgnBlur: region,
+            fTransitionOnMaximized: 0,
+        };
+        let alpha = DwmEnableBlurBehindWindow(hwnd, &behind);
+        DeleteObject(region);
+        // The backdrop is drawn where the frame is: under the whole window, or nowhere.
+        let edge = if see_through && blur { -1 } else { 0 };
+        let margins = MARGINS {
+            cxLeftWidth: edge,
+            cxRightWidth: edge,
+            cyTopHeight: edge,
+            cyBottomHeight: edge,
+        };
+        (alpha, DwmExtendFrameIntoClientArea(hwnd, &margins))
+    };
+    let blurred = if see_through && blur {
+        // Xiu's text is light on dark, so the backdrop is the dark one.
+        set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+        set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW)
+    } else {
+        set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE)
+    };
+    log::info!(
+        "see-through {see_through}, blur {blur}: the window (0x{alpha:08x}), its frame \
+         (0x{frame:08x}), its backdrop (0x{blurred:08x})"
+    );
+}
+
+/// On Wayland the window stops saying that it hides what is behind it. An X window is composed
+/// by its alpha if it was made with one. Neither has a blur here.
+#[cfg(not(windows))]
+pub fn set_glass(window: &Window, see_through: bool, _blur: bool) {
+    log::info!("see-through {see_through}");
+    window.set_transparent(see_through);
+}
+
+#[cfg(test)]
+#[test]
+fn a_desktop_s_flags_are_published_together_and_only_when_they_change() {
+    let settings = VisualSettings::default();
+    for bits in 0..8 {
+        let value = VisualPreferences {
+            high_contrast: bits & 1 != 0,
+            reduced_motion: bits & 2 != 0,
+            effects_off: bits & 4 != 0,
+        };
+        assert_eq!(settings.replace(value), bits != 0, "{value:?}");
+        assert!(!settings.replace(value));
+        assert_eq!(settings.visual_preferences(), value);
     }
 }
 

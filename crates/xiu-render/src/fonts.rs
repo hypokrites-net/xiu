@@ -18,6 +18,7 @@ use std::sync::Arc;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent};
 use cosmic_text::{fontdb, harfrust, skrifa};
 use xiu_core::grid::{CellSize, Console, FONT_PX};
+use xiu_draw::outline::{Outline, Path};
 
 use crate::glyphs::{Face, FontSource};
 use crate::glyphs::{Layered, MissingBoxes};
@@ -174,6 +175,9 @@ pub struct FontGlyphs {
     what: &'static str,
     /// Whether each font a glyph came from has a COLR table, read once per font.
     colr: HashMap<fontdb::ID, bool>,
+    /// Whether each font an outline was asked of fills its outlines and nothing else (no table
+    /// of colours, of colour bitmaps or of drawings), read once per font.
+    plain: HashMap<fontdb::ID, bool>,
     /// Number of `Buffer` shaping passes run (used by tests to verify single-pass shaping and
     /// the ASCII charmap fast path).
     #[cfg(test)]
@@ -218,6 +222,7 @@ impl FontGlyphs {
             baseline: 0,
             what,
             colr: HashMap::new(),
+            plain: HashMap::new(),
             #[cfg(test)]
             buffer_shapes: 0,
         };
@@ -1261,6 +1266,100 @@ impl FontSource for FontGlyphs {
             return Some(out);
         }
         self.draw_shaped(grapheme, w, h, out, face)
+    }
+
+    /// The same glyphs at the same places as [`FontSource::draw_for`] sets their bitmaps, as
+    /// the outlines those bitmaps are filled from (made for this size, as they are). None where
+    /// the bitmap is more than its outline filled: a cluster of several characters (laid out
+    /// mark by mark), a Powerline sign from a font (cut to its ink), a glyph of a font that
+    /// paints in colour, and a glyph of another font than the grid's that does not fit its box
+    /// (its bitmap is fitted into it).
+    fn outline_for(
+        &mut self,
+        grapheme: &str,
+        width: u16,
+        height: u16,
+        face: Face,
+    ) -> Option<Outline> {
+        let face = self.available_face(face);
+        if crate::glyphs::is_powerline(grapheme) || grapheme.chars().nth(1).is_some() {
+            return None;
+        }
+        let (w, h) = (f32::from(width), f32::from(height));
+        let mut placed = Vec::new();
+        if let Some((grid_id, glyph_id, advance)) = self.ascii_grid_glyph(grapheme, face) {
+            let x0 = ((w - advance) / 2.0).round().max(0.0);
+            placed.push(cosmic_text::CacheKey::new(
+                grid_id,
+                glyph_id,
+                self.font_px,
+                (x0, 0.0),
+                self.weight(face),
+                cosmic_text::CacheKeyFlags::empty(),
+            ));
+        } else {
+            self.shape(grapheme, face);
+            for run in self.shape_buffer.layout_runs() {
+                if run.glyphs.is_empty() {
+                    continue;
+                }
+                let x0 = ((w - run.line_w) / 2.0).round().max(0.0);
+                for glyph in run.glyphs {
+                    if glyph.glyph_id == 0 {
+                        return None;
+                    }
+                    let physical = glyph.physical((x0, 0.0), 1.0);
+                    placed.push((physical.cache_key, physical.x, physical.y));
+                }
+            }
+        }
+        let mut path = Path::new();
+        let mut fitted = false;
+        for (key, x, y) in placed {
+            let id = key.font_id;
+            let plain = *self.plain.entry(id).or_insert_with(|| {
+                self.fonts
+                    .db()
+                    .with_face_data(id, |data, index| {
+                        ![*b"COLR", *b"CBDT", *b"sbix", *b"SVG "]
+                            .into_iter()
+                            .any(|table| has_table(data, index, table))
+                    })
+                    .unwrap_or(false)
+            });
+            // A bitmap set between two rows of pixels is drawn there by the font's own code
+            // alone.
+            if !plain || key.y_bin != cosmic_text::SubpixelBin::Zero {
+                return None;
+            }
+            fitted |= !self.grid_faces.contains(&Some(id));
+            let commands = self
+                .swash
+                .get_outline_commands_uncached(&mut self.fonts, key)?;
+            // the font's y is up from the baseline, the box's down from its top
+            let (dx, dy) = (x as f32 + key.x_bin.as_float(), (y + self.baseline) as f32);
+            let at = |x: f32, y: f32| [dx + x, dy - y];
+            for command in commands.iter() {
+                match command {
+                    cosmic_text::Command::MoveTo(to) => path.move_to(at(to.x, to.y)),
+                    cosmic_text::Command::LineTo(to) => path.line_to(at(to.x, to.y)),
+                    cosmic_text::Command::QuadTo(control, to) => {
+                        path.quad_to(at(control.x, control.y), at(to.x, to.y));
+                    }
+                    cosmic_text::Command::CurveTo(first, second, to) => {
+                        path.cubic_to(at(first.x, first.y), at(second.x, second.y), at(to.x, to.y))
+                    }
+                    cosmic_text::Command::Close => path.close(),
+                }
+            }
+        }
+        let outline = path.finish();
+        let [left, top, right, bottom] = outline.bounds()?;
+        // what is not the grid's own is fitted into the box where it does not fit as it is
+        if fitted && (left < 0.0 || top < 0.0 || right > w || bottom > h) {
+            return None;
+        }
+        Some(outline)
     }
 
     fn describe(&self) -> String {
@@ -2797,6 +2896,134 @@ pub(crate) mod tests {
         }
         assert_eq!(face_identity(&ttc, 0), f0);
         assert_eq!(face_identity(&ttc, 1), f1);
+    }
+
+    /// An outline against the bitmap of the same letter in the same box: the most any pixel's
+    /// cover differs (of 255), how much the weight differs (the sums of all cover, as a share),
+    /// and how far the place does (the two centres of the cover, in pixels).
+    fn against_bitmap(outline: &Outline, bitmap: &[u8], w: u16, h: u16) -> (f32, f32, f32) {
+        let (mut most, mut sums, mut centres) = (0.0f32, [0.0f32; 2], [[0.0f32; 2]; 2]);
+        for (i, &drawn) in bitmap.iter().enumerate() {
+            let (x, y) = ((i % usize::from(w)) as f32, (i / usize::from(w)) as f32);
+            let cover = [
+                outline.cover([x, y], [x + 1.0, y + 1.0]) * 255.0,
+                f32::from(drawn),
+            ];
+            most = most.max((cover[0] - cover[1]).abs());
+            for which in 0..2 {
+                sums[which] += cover[which];
+                centres[which][0] += cover[which] * (x + 0.5);
+                centres[which][1] += cover[which] * (y + 0.5);
+            }
+        }
+        assert_eq!(usize::from(h) * usize::from(w), bitmap.len());
+        assert!(sums[1] > 0.0, "the bitmap has ink");
+        let centre = |which: usize| centres[which].map(|c| c / sums[which]);
+        let shift = (centre(0)[0] - centre(1)[0]).hypot(centre(0)[1] - centre(1)[1]);
+        (most, (sums[0] - sums[1]).abs() / sums[1], shift)
+    }
+
+    /// At its own size an outline covers each pixel as the bitmap of the same letter does (the
+    /// bitmap is that outline filled): within two levels of 255 a pixel, so nothing of its
+    /// weight or its place changes when the one is drawn for the other. A font made here: its
+    /// letter is a triangle with sharp corners, also one that reaches out of its box.
+    #[test]
+    fn an_outline_fills_its_box_as_the_bitmap_does_at_every_size() {
+        for bounds in [[100, 0, 400, 500], [-200, 0, 1400, 800]] {
+            let bytes = triangle_font("Grid", "a", false, Some(true), false, bounds);
+            let mut font = FontGlyphs::from_bytes(bytes, 1.).unwrap();
+            at_sizes(&mut font, |font, w, h, scale| {
+                let outline = font
+                    .outline_for("a", w, h, Face::Regular)
+                    .expect("the letter has an outline");
+                let bitmap = font.draw("a", w, h).unwrap();
+                let (most, weight, shift) = against_bitmap(&outline, &bitmap, w, h);
+                assert!(
+                    most <= 2.0 && weight <= 0.002 && shift <= 0.01,
+                    "{w}x{h} at {scale}: a pixel off by {most}, the weight by {weight}, the place by {shift}"
+                );
+            });
+        }
+    }
+
+    /// The same with this computer's own grid font, every letter of ASCII, plain and bold:
+    /// skipped where the system has no font of the list. A real font's curves are cut more
+    /// coarsely by the code that fills its bitmaps than they are here (a small dot loses a
+    /// fiftieth of its area there), so the limits are wider: no pixel off by more than 24 of
+    /// 255, no letter's weight by more than 3 %, none's place by more than a tenth of a pixel.
+    /// With Cascadia Mono at 1, 1.25 and 2 times the most were 18 of 255, 2 % and 0.07 px.
+    #[test]
+    fn the_grid_fonts_outlines_fill_their_boxes_as_its_bitmaps_do() {
+        let Some((_, family)) = grid_font_alone() else {
+            eprintln!("no font of the list on this system: skipped");
+            return;
+        };
+        let mut worst = (0.0f32, 0.0f32, 0.0f32);
+        let mut pieces = (0, 0);
+        for scale in [1.0, 1.25, 2.0] {
+            let mut font = system_glyphs(scale);
+            let cell = crate::glyphs::GlyphSource::cell(&font);
+            let (w, h) = (cell.width as u16, cell.height as u16);
+            let font = font.font_mut().unwrap();
+            for face in [Face::Regular, Face::Bold] {
+                for letter in ('!'..='~').map(String::from) {
+                    let outline = font
+                        .outline_for(&letter, w, h, face)
+                        .unwrap_or_else(|| panic!("{family}: {letter:?} has an outline"));
+                    let bitmap = font.draw_for(&letter, w, h, face).unwrap();
+                    let (most, weight, shift) = against_bitmap(&outline, &bitmap, w, h);
+                    assert!(
+                        most <= 24.0 && weight <= 0.03 && shift <= 0.1,
+                        "{family} {letter:?} {face:?} at {scale}: a pixel off by {most}, the weight by {weight}, the place by {shift}"
+                    );
+                    worst = (worst.0.max(most), worst.1.max(weight), worst.2.max(shift));
+                    pieces = (pieces.0 + outline.pieces().len(), pieces.1 + 1);
+                }
+            }
+        }
+        eprintln!(
+            "{family}: at the most a pixel off by {} of 255, the weight by {:.5}, the place by {:.5} px; {} pieces a letter in the mean",
+            worst.0,
+            worst.1,
+            worst.2,
+            pieces.0 / pieces.1
+        );
+    }
+
+    /// What is more than its outline filled keeps its bitmap: a cluster, a Powerline sign from
+    /// a font, a glyph of a font that paints in colour, and a glyph of another font that is
+    /// fitted into its box.
+    #[test]
+    fn what_is_not_its_outline_filled_has_no_outline() {
+        // the font has the mark and the sign too: it is not for want of them
+        let mut font = cluster_fonts("a\u{301}\u{e0a0}", None);
+        let cell = font.cell();
+        let (w, h) = (cell.width as u16, cell.height as u16);
+        assert!(font.outline_for("a", w, h, Face::Regular).is_some());
+        // bold of a family without a bold face is the plain letter
+        assert_eq!(
+            font.outline_for("a", w, h, Face::Bold),
+            font.outline_for("a", w, h, Face::Regular)
+        );
+        assert_eq!(font.outline_for("a\u{301}", w, h, Face::Regular), None);
+        assert_eq!(font.outline_for("\u{e0a0}", w, h, Face::Regular), None);
+        assert_eq!(
+            font.outline_for("b", w, h, Face::Regular),
+            None,
+            "not in it"
+        );
+        assert_eq!(font.outline_for(" ", w, h, Face::Regular), None, "no ink");
+        let mut colour = FontGlyphs::from_bytes(test_font("Grid", 'a', true, Some(true)), 1.)
+            .expect("the colour font reads");
+        assert_eq!(colour.outline_for("a", w, h, Face::Regular), None);
+        // another font's glyph: as it is where it fits, its bitmap where that is fitted
+        let mut fits = fallback_triangle("→", [100, 0, 400, 500]);
+        let outline = fits.outline_for("→", w, h, Face::Regular).expect("it fits");
+        let bitmap = fits.draw("→", w, h).unwrap();
+        let (most, ..) = against_bitmap(&outline, &bitmap, w, h);
+        assert!(most <= 2.0, "{most}");
+        let mut wide = fallback_triangle("→", [-200, 0, 1400, 800]);
+        assert_eq!(wide.outline_for("→", w, h, Face::Regular), None);
     }
 
     /// Timing check kept as a bench: wall clock on a shared runner is not a correctness signal.

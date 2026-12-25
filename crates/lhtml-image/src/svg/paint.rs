@@ -501,7 +501,7 @@ impl<'a> Context<'a> {
                 font_metrics: &Default::default,
                 font_size,
                 root_font_size: ctx.root_font_size,
-                line_height: font_size * 1.2,
+                line_height: lhtml_css::values::LineUnit::Px(font_size * 1.2),
                 viewport_width: ctx.size[0],
                 viewport_height: ctx.size[1],
             };
@@ -517,12 +517,25 @@ impl<'a> Context<'a> {
                     continue;
                 }
                 let mut shadow = *ctx;
-                shadow.ts = ctx.ts.pre_translate(style.x, style.y);
+                // The outline itself moves, so its stroke has the edges of text that stands there.
+                // A paint server is placed in user space and moves with that.
+                let moves = Transform::from_translate(style.x, style.y);
+                let served = [ctx.fill, ctx.stroke].iter().any(|paint| paint.starts_with("url("));
+                if served {
+                    shadow.ts = ctx.ts.pre_concat(moves);
+                }
                 // A verb retains at most three points. Charge copies before
                 // cloning, even when a later viewport check culls the pass.
                 let bytes = size_of::<(Self, Path, Color)>() + path.len() * (1 + 3 * size_of::<Point>());
                 *budget = budget.checked_sub(bytes).ok_or_else(|| unsupported("instance-limit"))?;
-                layer.push((shadow, path.clone(), rgba(tint, 1.)));
+                let outline = if served {
+                    path.clone()
+                } else {
+                    path.clone()
+                        .transform(moves)
+                        .ok_or_else(|| unsupported("transform-range"))?
+                };
+                layer.push((shadow, outline, rgba(tint, 1.)));
             }
         }
         Ok(layers.into_iter().rev().flatten().collect())

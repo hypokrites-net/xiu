@@ -440,15 +440,30 @@ impl Axis {
             .then(|| self.extent(slot))
     }
 
-    /// The extent of a slot that is known before items are measured: that of fixed tracks, or
-    /// all of a definite size where the only track takes it.
-    pub fn known_extent(&self, slot: Slot, alignment: A) -> Option<f32> {
-        self.fixed_extent(slot).or_else(|| {
-            let [track] = self.tracks[..] else { return None };
-            let fills = track.stretches() && matches!(alignment, A::Normal | A::Stretch);
-            let share = track.factor().map(|factor| factor.min(1.)).or(fills.then_some(1.))?;
-            self.basis.map(|basis| basis * share)
-        })
+    /// The extent of a slot whose tracks are fixed, or have been given their final sizes.
+    pub fn known_extent(&self, slot: Slot) -> Option<f32> {
+        if self.offsets.is_empty() {
+            self.fixed_extent(slot)
+        } else {
+            Some(self.extent(slot))
+        }
+    }
+
+    /// The tracks with the sizes that a definite space alone gives them (§12.1: what an item is
+    /// measured against in the other axis): the fractions of flexible tracks beside fixed ones,
+    /// or all of the space where the only track takes it. Others are left as they are.
+    pub fn settled(mut self, alignment: A) -> Self {
+        let sole = self.tracks.len() == 1 && self.tracks[0].stretches() && matches!(alignment, A::Normal | A::Stretch);
+        let flexible = self.tracks.iter().any(|track| track.factor().is_some())
+            && self
+                .tracks
+                .iter()
+                .all(|track| track.is_fixed() || track.factor().is_some());
+        if self.basis.is_some() && (sole || flexible) {
+            self.size(&mut [], TrackSizing::Layout);
+            self.finish(alignment);
+        }
+        self
     }
 
     // Out-of-flow items cannot create implicit tracks. Missing lines
@@ -462,11 +477,15 @@ impl Axis {
         a: &GridLine,
         b: &GridLine,
     ) -> (f32, f32) {
-        let Some(raw) = slot.start else { return (0., available) };
+        let Some(raw) = slot.start else {
+            return (-pad.0, available + pad.0 + pad.1);
+        };
         let origin = ORIGIN - before;
         // The final line is valid as a start, and the first as an end.
         let start = raw.checked_sub(origin).and_then(|i| {
-            if i == self.sizes.len() {
+            if i == 0 && self.sizes.is_empty() {
+                Some(0.)
+            } else if i == self.sizes.len() {
                 Some(self.offsets.last()? + self.sizes.last()?)
             } else {
                 self.offsets.get(i).copied()
@@ -474,7 +493,7 @@ impl Axis {
         });
         let end = (raw + slot.span).checked_sub(origin).and_then(|i| {
             if i == 0 {
-                self.offsets.first().copied()
+                Some(self.offsets.first().copied().unwrap_or_default())
             } else {
                 Some(self.offsets.get(i - 1)? + self.sizes.get(i - 1)?)
             }

@@ -384,6 +384,21 @@ fn live_console_follows_the_profile_but_zoom_and_launch_belong_to_each_tab() {
 }
 
 #[test]
+fn a_tab_opens_with_its_profile_s_opacity_and_follows_it() {
+    let mut x = with_profiles(&["new glass", "set glass opacity 60"]);
+    let (a, _a) = stand_in(Kind::Linux, std::io::sink());
+    x.open_profile("glass", true, &desktop(&a));
+    let own = |x: &Xiu<()>| x.surfaces.tabs.current().unwrap().opacity;
+    assert_eq!(own(&x), Some(60));
+    for (value, expected) in [("45", Some(45)), ("-", None)] {
+        let args = ["set", "glass", "opacity", value].map(String::from);
+        x.shell.as_mut().unwrap().profile_command(&args).unwrap();
+        x.sync_surfaces();
+        assert_eq!(own(&x), expected);
+    }
+}
+
+#[test]
 fn a_profile_s_program_starts_with_its_words_and_a_retry_starts_the_same() {
     let mut x = with_profiles(&[
         "new tools",
@@ -1090,7 +1105,7 @@ fn strip_release_requires_the_same_id_and_middle_close_asks_its_owner() {
     let left = MouseButton::Left;
     let middle = MouseButton::Middle;
     let button = |x: &mut Xiu<()>, state, b, id| {
-        assert!(x.bar_button(state, b, Bar::hit(b, Some(id), false)));
+        assert!(x.bar_button(state, b, Bar::hit(b, Some(id), false), &desktop(&host)));
     };
     button(&mut x, Pressed, left, 1);
     button(&mut x, Released, left, 0);
@@ -1113,8 +1128,8 @@ fn strip_release_requires_the_same_id_and_middle_close_asks_its_owner() {
     assert!(h.closed.try_recv().is_err());
     x.answer_widget(2, MenuOutcome::Activate(menu::Action::Cancel));
     let hit = Bar::hit(left, None, true);
-    x.bar_button(Pressed, left, hit);
-    x.bar_button(Released, left, hit);
+    x.bar_button(Pressed, left, hit, &desktop(&host));
+    x.bar_button(Released, left, hit, &desktop(&host));
     assert!(x.surfaces.address.is_some());
 }
 
@@ -1642,11 +1657,11 @@ fn the_looks_are_told_the_tabs_of_the_row_and_their_programs_are_taken() {
         let bars = xiu_render::TabBars {
             tabs: &labels,
             active: 2,
-            message: None,
-            focus: None,
-            right: &[],
+            address: x.surfaces.address.as_ref().map(|_| "URL"),
+            ..Default::default()
         };
-        xiu_render::TabHits::new((width, 100), cell, 1., bars)
+        let at = controls::RowAt::Bottom;
+        xiu_render::TabHits::new((width, 100), cell, 1., at, bars)
     };
     // Both tabs stand in the row: both are looked at, and what was found is their name.
     let both = programs(&[(1, Some("vim")), (2, Some("htop"))]);
@@ -1657,9 +1672,17 @@ fn the_looks_are_told_the_tabs_of_the_row_and_their_programs_are_taken() {
     let told = x.surfaces.row.told();
     assert_eq!(told.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2]);
     assert!(told.seen);
-    // The looks are told the cells that the tabs leave: 120, less the four of λ and thirteen for each tab.
-    assert_eq!((wide.spare(), told.room), (Some(90), Some(90)));
+    // The looks are told the cells that the tabs leave: 120, less the four of λ, thirteen for each tab and three
+    // for the button.
+    assert_eq!((wide.spare(), told.room), (Some(87), Some(87)));
     assert_eq!(told.remote, None);
+    // The line of an address stands over the row and is gone in a moment: the looks go on.
+    x.ask_address();
+    let covered = hits(&x, 1200);
+    assert!(covered.button(1).is_none());
+    x.surfaces.sync_row(&covered, true);
+    assert_eq!(x.surfaces.row.told().tabs.len(), 2);
+    x.surfaces.address = None;
     // A row with room for the selected tab alone: only that one is looked at. The other keeps what was found,
     // and the right side has no room.
     let narrow = hits(&x, 90);
@@ -1721,7 +1744,10 @@ fn the_rows_setting_is_changed_by_a_command_and_kept_with_the_windows_settings()
     assert_eq!(is(&x), ("load date time host".into(), Classic));
     assert_eq!(x.store.load_row().unwrap(), None);
     enter(&mut x, "row");
-    assert_eq!(said(&x), "row: load date time host (colours: classic)");
+    assert_eq!(
+        said(&x),
+        "row: load date time host (at: bottom, colours: classic)"
+    );
     assert_eq!(x.store.load_row().unwrap(), None);
     enter(&mut x, "row set time host");
     assert_eq!(is(&x), ("time host".into(), Classic));
@@ -1757,7 +1783,7 @@ fn the_rows_setting_is_changed_by_a_command_and_kept_with_the_windows_settings()
     assert_eq!(is(&x), ("time host".into(), Vivid));
     // Nothing at the right is a setting too.
     enter(&mut x, "row set none");
-    assert_eq!(said(&x), "row: none (colours: vivid)");
+    assert_eq!(said(&x), "row: none (at: bottom, colours: vivid)");
     assert_eq!(is(&x), (String::new(), Vivid));
     assert_eq!(x.store.load_row().unwrap().as_deref(), Some("vivid"));
     x.surfaces.row = row::Row::default();
@@ -1767,4 +1793,13 @@ fn the_rows_setting_is_changed_by_a_command_and_kept_with_the_windows_settings()
     x.store.save_row("vivid time weather").unwrap();
     start(&mut x);
     assert_eq!(is(&x), ("load date time host".into(), Classic));
+    // Its place is kept beside that, by itself.
+    use controls::RowAt::Top;
+    let before = x.store.load_row().unwrap();
+    assert_eq!(x.store.load_tabs().unwrap(), None);
+    enter(&mut x, "row at top");
+    assert_eq!(x.store.load_tabs().unwrap(), Some(Top));
+    enter(&mut x, "row at middle");
+    assert_eq!(x.store.load_tabs().unwrap(), Some(Top));
+    assert_eq!(x.store.load_row().unwrap(), before);
 }

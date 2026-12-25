@@ -82,7 +82,7 @@ pub(crate) fn defer_in_word(
     let mut pending = Vec::new();
     let mut previous = None;
     for child in children {
-        if boxes[child.index()].is_float() && previous.is_some() {
+        if boxes[child.index()].is_float() && boxes[child.index()].block_level && previous.is_some() {
             pending.push(child);
             continue;
         }
@@ -279,6 +279,39 @@ impl Floats {
         let (x, y, _) = self.find_band(top, size.height, 0.0..width, size.width, side);
         b.content = b.content.translate(x, y);
         self.record(b);
+    }
+
+    /// CSS 2.2 §9.5.1. Places a float met inside a line, not above the line's top (rule 6). If
+    /// `content` of this width stands on the `line`, both must fit side by side there. Gives the
+    /// band that is left to the line, or nothing if the float has to go below it.
+    pub(crate) fn place_beside(
+        &mut self,
+        b: &mut BoxFragment,
+        line: Rect,
+        content: Option<f32>,
+    ) -> Option<(f32, f32, f32)> {
+        let side = b.style.float;
+        let size = b.margin_box();
+        let earlier = self.boxes.last().map_or(line.y, |(_, r)| r.y - self.origin.y);
+        let top = line.y.max(earlier).max(self.clear(b.style.clear));
+        let (x, y, _) = self.find_band(top, size.height, 0.0..line.width, size.width, side);
+        let placed = b.content;
+        b.content = b.content.translate(x, y);
+        self.record(b);
+        let needed = content.unwrap_or(0.);
+        let band = self.band(line.y, line.height, line.width, needed);
+        // A margin box without a height leaves no exclusion, but it too must fit beside the line.
+        let room = band.2 - if size.height <= 0. { size.width } else { 0. };
+        if content.is_some() && (y > line.y + 0.01 || band.1 > line.y + 0.01 || needed > room + 0.01) {
+            self.boxes.pop();
+            b.content = placed;
+            return None;
+        }
+        Some(band)
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.boxes.truncate(len);
     }
 
     pub(crate) fn record(&mut self, b: &BoxFragment) {

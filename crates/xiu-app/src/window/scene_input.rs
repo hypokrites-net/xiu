@@ -246,6 +246,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         matches!(self.motion.drag, Some(Drag::Select(_) | Drag::Program))
     }
 
+    /// Whether a button is held for the terminal: a selection, a program, or the view that is turned.
+    pub(super) fn dragging(&self) -> bool {
+        self.motion.drag.is_some()
+    }
+
     pub(super) fn cancel_pointer(&mut self) {
         self.scene.input(Input::Cancel, Chord::Other, false);
         if let Some((row, col)) = self.motion.program_at {
@@ -340,8 +345,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 && (0.0..f64::from(layout.size.0)).contains(&x)
                 && (0.0..f64::from(layout.size.1)).contains(&y)
                 && layout.zone(x, y) == Zone::Content
-                && self.widget_pointer.bars.tab_hit(x, y).is_none()
-                && !self.widget_pointer.bars.address_hit(x, y)
+                && !self.widget_pointer.bars.row_hit(x, y)
         })
     }
 

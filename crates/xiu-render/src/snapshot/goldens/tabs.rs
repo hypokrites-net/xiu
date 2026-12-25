@@ -5,12 +5,13 @@ use crate::{
 use xiu_core::controls::menu_target;
 
 #[test]
-fn tab_strip_and_address_share_presented_ids_and_leave_find_and_cells_clear() {
+fn the_row_and_the_address_in_its_place_share_presented_ids_and_leave_find_and_cells_clear() {
+    use xiu_core::controls::{RowAt, Stop};
     let Some(gpu) = headless_device() else { return };
     let mut scene = TestConsole::new(&gpu, &term(84, 6), 1., 5 * 512 * 512);
     let size @ (width, height) = scene.size;
-    let mut grid = term(84, 4);
-    grid.advance(b"\x1b[?25l\x1b[48;2;14;60;63m \x1b[4;84H ");
+    let mut grid = term(84, 5);
+    grid.advance(b"\x1b[?25l\x1b[48;2;14;60;63m \x1b[5;84H ");
     let tabs = [
         TabLabel {
             id: 17,
@@ -36,7 +37,7 @@ fn tab_strip_and_address_share_presented_ids_and_leave_find_and_cells_clear() {
     ];
     // The row has room for the plug-in that is ranked highest, and for no other.
     let host = [RowItem {
-        shown: Shown::Text("example"),
+        shown: Shown::Text("box"),
         ink: Ink::Bright,
         bold: true,
         rank: 5,
@@ -60,12 +61,18 @@ fn tab_strip_and_address_share_presented_ids_and_leave_find_and_cells_clear() {
     let mut bars = TabBars {
         tabs: &tabs,
         active: 17,
-        message: None,
-        focus: None,
         right: &right,
+        ..Default::default()
     };
     scene.painter.set_tab_bars(true);
-    assert_eq!(scene.painter.grid(size), (84, 4));
+    // One line of the window is the row's, at either end of the text.
+    assert_eq!(scene.painter.grid(size), (84, 5));
+    let margins = scene.painter.margins();
+    assert_eq!((margins.top, margins.bottom), (35, 14));
+    assert!(scene.painter.set_row_at(RowAt::Top));
+    let margins = scene.painter.margins();
+    assert!(margins.top == 49 && margins.bottom < 14, "{margins:?}");
+    assert!(scene.painter.set_row_at(RowAt::Bottom) && !scene.painter.set_row_at(RowAt::Bottom));
     scene.full_frame(
         &gpu,
         &grid,
@@ -78,8 +85,7 @@ fn tab_strip_and_address_share_presented_ids_and_leave_find_and_cells_clear() {
     let at = |x, y| pixel(&pixels, width, x, y);
     let panel = [28, 33, 42, 255];
     let ink = [240, 241, 244, 255];
-    let mark = [255, 95, 87, 255];
-    let running = [117, 222, 175, 255];
+    let dim = [164, 169, 177, 255];
     // The row's own colours, in its first set.
     let bar = [28, 28, 28, 255];
     let edge = [238, 238, 238, 255];
@@ -88,66 +94,71 @@ fn tab_strip_and_address_share_presented_ids_and_leave_find_and_cells_clear() {
     let name = [175, 175, 0, 255];
     let warn = [255, 110, 100, 255];
     let (camera, presented) = scene.painter.submitted.unwrap();
-    assert_eq!((presented.margins.top, presented.margins.bottom), (49, 14));
-    assert_eq!(camera.cell_at((10., 48.), presented), None);
-    assert_eq!(camera.cell_at((10., 49.), presented), Some((0, 0)));
+    assert_eq!((presented.margins.top, presented.margins.bottom), (35, 14));
+    assert_eq!(camera.cell_at((10., 34.), presented), None);
+    assert_eq!(camera.cell_at((10., 35.), presented), Some((0, 0)));
     assert_eq!(camera.cell_at((10., (height - 14) as f64), presented), None);
-    assert_eq!(at(6, 49), [14, 60, 63, 255]);
+    assert_eq!(height, 125);
+    assert_eq!(at(6, 35), [14, 60, 63, 255]);
     assert_eq!(at(width - 7, 104), [14, 60, 63, 255]);
     // The stand-in puts an opaque pixel at each glyph's centre and
     // encodes the bold number in the first bit of scanline two.
     let hits = &scene.painter.tab_hits;
     // λ on its block, whose arrow points onto the bar.
-    assert_eq!(hits.tab_hit(15., 42.), Some(0));
-    assert_eq!(at(15, 42), bar);
-    assert_eq!(at(29, 42), edge);
-    assert_eq!(at(31, 42), edge);
-    assert_eq!(at(39, 36), bar);
-    assert_eq!(hits.tab_hit(39., 42.), Some(0));
+    assert_eq!(hits.tab_hit(15., 110.), None);
+    assert_eq!(hits.tab_hit(15., 118.), Some(0));
+    assert_eq!(at(15, 118), bar);
+    assert_eq!(at(29, 118), edge);
+    assert_eq!(at(31, 118), edge);
+    assert_eq!(at(39, 112), bar);
+    assert_eq!(hits.tab_hit(39., 124.), Some(0));
     // The selected tab: the bar's arrow into its block, a light number, a white name of twenty cells at most,
     // and its own arrow out onto the bar.
-    assert_eq!(hits.tab_hit(40., 42.), Some(17));
-    assert_eq!(at(41, 42), bar);
-    assert_eq!(at(49, 36), select);
-    assert_eq!(at(65, 42), [225, 243, 255, 255]);
-    assert_eq!(at(105, 42), [255; 4]);
-    assert_eq!(at(295, 42), [255; 4]);
-    assert_eq!(at(305, 42), select);
-    assert_eq!(at(311, 42), select);
-    assert_eq!(at(319, 36), bar);
-    assert_eq!(hits.tab_hit(319., 42.), Some(17));
-    // The others stand on the bar: a grey number, the name in its colour, and a state that is not running.
-    assert_eq!(hits.tab_hit(320., 42.), Some(45));
-    assert_eq!(at(321, 42), bar);
-    assert_eq!(at(345, 42), number);
-    assert_eq!(at(390, 42), name);
-    assert_eq!(at(415, 42), number);
-    assert_eq!(hits.tab_hit(479., 42.), Some(45));
-    assert_eq!(hits.tab_hit(480., 42.), Some(88));
-    assert_eq!(at(505, 42), number);
-    assert_eq!(at(545, 42), name);
-    assert_eq!(at(585, 42), warn);
-    assert_eq!(at(695, 42), warn);
-    assert_eq!(hits.tab_hit(719., 42.), Some(88));
-    assert_eq!(hits.tab_hit(720., 42.), None);
+    assert_eq!(hits.tab_hit(40., 118.), Some(17));
+    assert_eq!(at(41, 118), bar);
+    assert_eq!(at(49, 112), select);
+    assert_eq!(at(65, 118), [225, 243, 255, 255]);
+    assert_eq!(at(105, 118), [255; 4]);
+    assert_eq!(at(295, 118), [255; 4]);
+    assert_eq!(at(305, 118), select);
+    assert_eq!(at(311, 118), select);
+    assert_eq!(at(319, 112), bar);
+    assert_eq!(hits.tab_hit(319., 118.), Some(17));
+    // The others stand on the bar: a grey number, the name in its colour, and a state that is not running with
+    // its sign.
+    assert_eq!(hits.tab_hit(320., 118.), Some(45));
+    assert_eq!(at(321, 118), bar);
+    assert_eq!(at(345, 118), number);
+    assert_eq!(at(390, 118), name);
+    assert_eq!((at(415, 118), at(425, 118)), (number, bar));
+    assert_eq!(at(435, 118), number);
+    assert_eq!(hits.tab_hit(499., 118.), Some(45));
+    assert_eq!(hits.tab_hit(500., 118.), Some(88));
+    assert_eq!(at(525, 118), number);
+    assert_eq!(at(565, 118), name);
+    assert_eq!((at(605, 118), at(615, 118)), (warn, bar));
+    assert_eq!((at(625, 118), at(735, 118)), (warn, warn));
+    assert_eq!(hits.tab_hit(759., 118.), Some(88));
+    assert_eq!(hits.tab_hit(760., 118.), None);
+    // The button for a new tab behind the last one.
+    assert!(hits.new_tab_hit(760., 118.) && !hits.new_tab_hit(790., 118.));
+    assert_eq!((at(765, 118), at(775, 118)), (bar, number));
     // At the right the host's block alone, against the end of the row: the time gave way to the tabs.
-    assert_eq!(hits.right().map(|r| (r.x, r.width)), Some((752, 100)));
+    assert_eq!(hits.right().map(|r| (r.x, r.width)), Some((792, 60)));
     assert!(hits.keeps(5) && !hits.keeps(4));
-    assert_eq!(at(747, 42), bar);
-    assert_eq!(at(753, 36), bar);
-    assert_eq!(at(761, 42), edge);
-    assert_eq!(at(777, 42), bar);
-    assert_eq!(at(847, 42), edge);
-    assert_eq!(hits.tab_hit(777., 42.), None);
-    assert!(hits.address_hit(10., 118.));
-    assert_eq!(at(15, 118), ink);
-    assert_eq!(at(85, 118), ink);
-    assert_eq!(at(95, 118), panel);
-    assert_eq!(at(777, 118), running);
+    assert_eq!(at(787, 118), bar);
+    assert_eq!(at(793, 112), bar);
+    assert_eq!(at(801, 118), edge);
+    assert_eq!(at(817, 118), bar);
+    assert_eq!(at(847, 118), edge);
+    assert_eq!(hits.tab_hit(817., 118.), None);
+    assert!(!hits.address_hit(10., 118.));
     pending_reference(&gpu, "tab-strip", size, &pixels);
 
     bars.active = 88;
-    bars.message = Some("New tab  wsl://|");
+    bars.address = Some("New tab  wsl://|");
+    bars.suggestions = &["default", "wsl"];
+    bars.chosen = Some(1);
     let mut widgets = Widgets {
         tabs: Some(bars),
         find: Some("Find  label|"),
@@ -158,28 +169,48 @@ fn tab_strip_and_address_share_presented_ids_and_leave_find_and_cells_clear() {
     let pixels = scene.pixels(&gpu, false);
     let at = |x, y| pixel(&pixels, width, x, y);
     assert_eq!(scene.painter.recorded.row_uploads, 0);
-    assert_eq!(at(49, 36), bar);
-    assert_eq!(at(489, 36), select);
     assert_eq!(at(menu_target(1.).2.ceil() as u32 + 15, 17), ink);
+    // The line covers the whole row, and the text stands where it stood.
+    let (_, presented) = scene.painter.submitted.unwrap();
+    assert_eq!((presented.margins.top, presented.margins.bottom), (35, 14));
+    assert_eq!(at(15, 118), ink);
     assert_eq!(at(45, 118), panel); // prompt's space, not preview or address
     assert_eq!(at(165, 118), ink); // prompt caret
-    assert_eq!(at(175, 118), panel);
-    assert_eq!(at(727, 118), mark);
+    for x in [175, 489, 625, 775, 801, 851] {
+        assert_eq!(at(x, 118), panel, "{x}");
+    }
+    // The suggestions above it, the chosen one on its own ground, and the text beside them as it was.
+    assert_eq!((at(15, 90), at(115, 90)), (dim, panel));
+    assert_eq!((at(15, 104), at(115, 104)), (ink, [30, 44, 66, 255]));
+    assert_eq!(at(width - 7, 104), [14, 60, 63, 255]);
+    let hits = &scene.painter.tab_hits;
+    assert_eq!(hits.suggestion_hit(115., 104.), Some(1));
+    assert_eq!(hits.suggestion_hit(115., 90.), Some(0));
     pending_reference(&gpu, "tab-address", size, &pixels);
 
-    bars.message = None;
+    bars.address = None;
     bars.active = 0;
+    bars.hint = Some((Stop::Tab(17), "shell://  ·  running"));
     widgets.tabs = Some(bars);
+    widgets.find = None;
+    widgets.title = Some("page.html");
     scene.full_frame(&gpu, &grid, widgets);
     let pixels = scene.pixels(&gpu, false);
+    let at = |x, y| pixel(&pixels, width, x, y);
     // Root in front: the mark at λ, and no tab has a block.
-    assert_eq!(pixel(&pixels, width, 0, 42), select);
-    assert_eq!(pixel(&pixels, width, 489, 36), bar);
-    assert_eq!(pixel(&pixels, width, 175, 118), ink);
-    assert_eq!(pixel(&pixels, width, 727, 118), panel);
+    assert_eq!(at(0, 118), select);
+    assert_eq!(at(501, 112), bar);
+    // The preview against the right end and the hint at its block, each on a line above the row.
+    assert_eq!((at(523, 104), at(537, 104)), (panel, ink));
+    assert_eq!((at(41, 104), at(55, 104)), (panel, ink));
+    // What is shown in place of a tab stands in the title, no wider than it is.
+    let title = menu_target(1.).2.ceil() as u32 + 10;
+    assert_eq!((at(title + 15, 17), at(title + 1, 17)), (ink, panel));
+    assert_eq!(at(title + 11 * 10 + 1, 17), super::BLACK);
+    pending_reference(&gpu, "tab-messages", size, &pixels);
     scene.full_frame(&gpu, &grid, Widgets::default());
-    assert_eq!(scene.painter.tab_hits.tab_hit(15., 42.), None);
-    assert!(!scene.painter.tab_hits.address_hit(10., 118.));
+    assert_eq!(scene.painter.tab_hits.tab_hit(15., 118.), None);
+    assert!(!scene.painter.tab_hits.row_hit(10., 118.));
     scene.painter.set_tab_bars(false);
     assert_eq!(scene.painter.grid(size), (84, 6));
 }
@@ -193,7 +224,7 @@ fn each_place_that_has_the_keys_has_a_frame_of_its_own() {
         let mut scene = TestConsole::new(&gpu, &term(84, 6), scale, 5 * 512 * 512);
         scene.painter.set_tab_bars(true);
         let cell = scene.painter.cell();
-        let grid = term(84, 4);
+        let grid = term(84, 5);
         let tabs = [17, 45].map(|id| TabLabel {
             id,
             title: "Shell",
@@ -215,9 +246,8 @@ fn each_place_that_has_the_keys_has_a_frame_of_its_own() {
             let bars = TabBars {
                 tabs: &tabs,
                 active: 17,
-                message: None,
                 focus,
-                right: &[],
+                ..Default::default()
             };
             let widgets = Widgets {
                 tabs: Some(bars),
@@ -231,7 +261,7 @@ fn each_place_that_has_the_keys_has_a_frame_of_its_own() {
             let place = match stop {
                 Stop::Tab(id) => hits.button(id).unwrap(),
                 Stop::CloseTab(id) => hits.cross(id, cell).unwrap(),
-                _ => hits.address_rect(),
+                _ => hits.new_tab().unwrap(),
             };
             frames.push((place, pixels));
         }
@@ -265,7 +295,7 @@ fn the_find_and_address_carets_are_the_cells_drawn_at_every_scale() {
         let (width, height) = scene.size;
         scene.painter.set_tab_bars(true);
         let cell = scene.painter.cell();
-        let grid = term(84, 4);
+        let grid = term(84, 5);
         let tabs = [TabLabel {
             id: 17,
             title: "Shell",
@@ -290,9 +320,8 @@ fn the_find_and_address_carets_are_the_cells_drawn_at_every_scale() {
                     tabs: Some(TabBars {
                         tabs: &tabs,
                         active: 17,
-                        message: address.then_some(text),
-                        focus: None,
-                        right: &[],
+                        address: address.then_some(text),
+                        ..Default::default()
                     }),
                     find: Some(if address { "Find" } else { text }),
                     caret: Some(if address {
@@ -333,9 +362,8 @@ fn the_find_and_address_carets_are_the_cells_drawn_at_every_scale() {
                 tabs: Some(TabBars {
                     tabs: &tabs,
                     active: 17,
-                    message: Some(&long),
-                    focus: None,
-                    right: &[],
+                    address: Some(&long),
+                    ..Default::default()
                 }),
                 find: Some(&long),
                 caret: Some(caret),
@@ -452,7 +480,7 @@ fn the_row_shows_tabs_at_the_left_and_the_plug_ins_at_the_right_in_each_set() {
         scene.painter.high_contrast = high_contrast;
         let cell = scene.painter.cell();
         let size @ (width, _) = scene.size;
-        let grid = term(120, 4);
+        let grid = term(120, 5);
         let local = |id, title| TabLabel {
             id,
             title,
@@ -501,9 +529,8 @@ fn the_row_shows_tabs_at_the_left_and_the_plug_ins_at_the_right_in_each_set() {
             let bars = TabBars {
                 tabs: &tabs,
                 active,
-                message: None,
-                focus: None,
                 right: &right,
+                ..Default::default()
             };
             scene.full_frame(
                 &gpu,

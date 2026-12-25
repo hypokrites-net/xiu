@@ -1,5 +1,6 @@
 //! Each picture goes through the production terminal, console and panel pipeline.
 mod compare;
+mod glass;
 mod layout;
 mod popups;
 mod questions;

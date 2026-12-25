@@ -471,12 +471,14 @@ fn at_both_ends_nothing_of_the_shaking_is_drawn_and_no_pass_is_added_for_it() {
     };
     let shaken = |level: f64| Moment { level, beam: wild };
     // in between it is drawn: in the pass of the switch itself, and none beside it
+    // (the first frame of a switch gives the rows once more, as shapes too)
+    frame(&mut ends.scene, &gpu, &ends.text, Some(0.6));
     let steady = frame(&mut ends.scene, &gpu, &ends.text, Some(0.6));
     let passes = ends.scene.painter.recorded.passes.clone();
     let moving = drawn(&mut ends.scene, &gpu, &ends.text, Some(shaken(0.6)));
     assert!(moving != steady && moving != ends.shown && moving != ends.hidden);
     assert_eq!(ends.scene.painter.recorded.passes, passes);
-    assert_eq!(passes, ["background", "columns", "tube"]);
+    assert_eq!(passes, ["background", "letters", "columns", "tube"]);
     // the first moment of on: nothing is lit, wherever the beam is
     let first = drawn(&mut ends.scene, &gpu, &ends.text, Some(shaken(0.0)));
     assert!(first == ends.hidden, "something is lit at level 0");

@@ -82,6 +82,7 @@ mod tests {
         let reduced = VisualPreferences {
             high_contrast: true,
             reduced_motion: true,
+            ..Default::default()
         };
         source.publish(reduced, &events);
         source.publish(reduced, &events);
@@ -192,6 +193,7 @@ mod tests {
                     let reduced = VisualPreferences {
                         high_contrast: false,
                         reduced_motion: true,
+                        effects_off: false,
                     };
                     x.visuals.clone().publish(reduced, &events);
                 }
@@ -279,8 +281,8 @@ mod tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let events = WakeSender::new(tx, |tx, event| tx.send(event).is_ok());
         let reduced = VisualPreferences {
-            high_contrast: false,
             reduced_motion: true,
+            ..Default::default()
         };
         x.visuals.clone().publish(reduced, &events);
         assert_eq!(level(&mut x, 20), None, "straight to the end");

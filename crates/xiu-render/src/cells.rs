@@ -5,9 +5,11 @@ use std::ops::Range;
 use xiu_core::grid::{CellSize, Margins, cell_origin};
 use xiu_scheme::Theme;
 use xiu_term::cell::{Cell, Color, Underline, flags};
+use xiu_term::select::Match;
 use xiu_term::{CursorShape, LineSize, Term};
 
-use crate::contrast::{legible, luminance, mix, readable};
+use crate::contrast::{legible, luminance, mix, readable, strength};
+use crate::glass::Glass;
 use crate::glyphs::Face;
 use crate::viewport::{Row, TermExtras, Viewport, composition_start, matches_in, preedit_cells};
 
@@ -110,6 +112,10 @@ const SHADE: Rgb = [0, 30, 60];
 /// The selection's strength, of 255: the least that shows the accent on black. Without a scheme
 /// the window is black where nothing is painted, whatever the palette's own ground is.
 const SELECTION: u8 = 118;
+/// The window's own ground, where no cell paints one.
+const GROUND: Rgb = [0; 3];
+/// The most light a scheme leaves under the text, in levels ([`crate::paint`] dims it so).
+const SCHEME_LIGHT: f32 = 56.;
 
 type Rgb = [u8; 3];
 
@@ -173,6 +179,11 @@ fn underline(flags: u16) -> Underline {
     }
 }
 
+/// Whether a line is drawn under, through or over the cell.
+fn lined(cell: &Cell) -> bool {
+    underline(cell.flags) != Underline::None || cell.flags & (flags::STRIKE | flags::OVERLINE) != 0
+}
+
 fn face(flags: u16) -> Face {
     match (flags & flags::BOLD != 0, flags & flags::ITALIC != 0) {
         (false, false) => Face::Regular,
@@ -220,6 +231,28 @@ pub struct Grid {
     pub margins: Margins,
     pub scale: f64,
     pub srgb: bool,
+    /// The window's ground lets through what is behind it ([`crate::glass`]); none in a solid
+    /// window, whose cells are prepared as ever.
+    pub glass: Option<Glass>,
+    /// A scheme's light can be under the letters.
+    pub lit: bool,
+}
+
+/// The last answer of [`strength`]: the cells of a row mostly share their colours.
+#[derive(Default)]
+struct Asked(std::cell::Cell<Option<((Rgb, Rgb), u8)>>);
+
+impl Asked {
+    fn strength(&self, ink: Rgb, ground: Rgb, least: u8, behind: f32) -> u8 {
+        if let Some((pair, known)) = self.0.get()
+            && pair == (ink, ground)
+        {
+            return known;
+        }
+        let found = strength(ink, ground, least, behind);
+        self.0.set(Some(((ink, ground), found)));
+        found
+    }
 }
 
 impl Grid {
@@ -230,7 +263,100 @@ impl Grid {
             margins: Margins::even(0),
             scale,
             srgb: false,
+            glass: None,
+            lit: false,
         }
+    }
+
+    /// More of the window's ground under the letters of a row that stand on it, where they
+    /// could not be read on what a see-through ground lets through: each run of such cells gets
+    /// a box of the ground, as strong as its ink needs. A single empty cell between two of them
+    /// is bridged, so a line of words has one ground.
+    fn plates(
+        self,
+        glass: Glass,
+        term: &Term,
+        source: Row,
+        row: usize,
+        cluster: &mut String,
+        back: &mut Vec<CellInstance>,
+    ) {
+        let base = glass.strength();
+        let cells = &source.cells[..shown_cols(source.cells.len(), source.size)];
+        let asked = Asked::default();
+        // For each cell on the window's ground how much of it the cell needs (0: no letter).
+        let mut needs: Vec<Option<u8>> = Vec::with_capacity(cells.len());
+        for (col, cell) in cells.iter().enumerate() {
+            if cell.is_spacer() {
+                needs.push(needs.last().copied().flatten());
+                continue;
+            }
+            let ink = Ink::of(term, cell);
+            needs.push((!ink.solid_bg).then(|| {
+                let lettered = cell.flags & flags::INVISIBLE == 0
+                    && (lined(cell) || glyph(term, source, row, col, cell, cluster).is_some());
+                if lettered {
+                    asked.strength(ink.fg, GROUND, base, self.behind(glass))
+                } else {
+                    0
+                }
+            }));
+        }
+        for col in 1..needs.len().saturating_sub(1) {
+            if let (Some(left), Some(0), Some(right)) = (needs[col - 1], needs[col], needs[col + 1])
+                && left > 0
+                && right > 0
+            {
+                needs[col] = Some(left.min(right));
+            }
+        }
+        let mut plate = Run::new();
+        for col in 0..=needs.len() {
+            let more = needs.get(col).copied().flatten().filter(|n| *n > base);
+            plate.change(col, more, |cols, needed| {
+                let rect = self.sized_rect(row, cols, source.size);
+                back.push(self.plate(base, needed, rect));
+            });
+        }
+    }
+
+    /// The lightest there can be behind the window's ground, in levels: a white desktop, and a
+    /// scheme's light on the ground, counted as light behind it.
+    fn behind(self, glass: Glass) -> f32 {
+        let share = f32::from(glass.strength()) / 255.;
+        if self.lit && share < 1. {
+            255. + SCHEME_LIGHT * share / (1. - share)
+        } else {
+            255.
+        }
+    }
+
+    /// A box of the window's ground that brings it from `base` to `needed`, of 255.
+    fn plate(self, base: u8, needed: u8, rect: [u32; 4]) -> CellInstance {
+        let over = u32::from(needed - base) * 255;
+        let alpha = over.div_ceil(u32::from(255 - base)).min(255);
+        let mut quad = self.instance(rect, GROUND, None);
+        quad.tint[3] = alpha as f32 / 255.;
+        quad
+    }
+
+    /// How strong a cell's own ground is drawn, of 255: all of it, unless the window lets
+    /// such cells through too. Then it is as strong as the window's ground, and stronger under a
+    /// letter that needs it.
+    fn own_ground(self, ink: Ink, cell: &Cell, asked: &Asked) -> u8 {
+        let Some(glass) = self.glass.filter(|glass| glass.cells) else {
+            return 255;
+        };
+        let base = glass.strength();
+        let lettered = cell.flags & (flags::SPACER | flags::LEADING | flags::INVISIBLE) == 0
+            && cell.char().is_none_or(has_ink);
+        if !(glass.readable && lettered) {
+            return base;
+        }
+        // Behind it is the window's ground, and what that lets through of a white desktop and
+        // of a scheme's light.
+        let through = self.behind(glass) * (1. - f32::from(base) / 255.);
+        asked.strength(ink.fg, ink.bg, base, through)
     }
 
     fn rect(self, row: usize, cols: Range<usize>) -> [u32; 4] {
@@ -343,10 +469,16 @@ fn prepare_row(
     out: &mut CellLayers,
 ) {
     let cols = 0..shown_cols(source.cells.len(), source.size);
+    if let Some(glass) = grid.glass.filter(|glass| glass.readable) {
+        grid.plates(glass, term, source, row, cluster, &mut out.back);
+    }
+    let asked = Asked::default();
     let drawn = |cell: &Cell| {
         let ink = Ink::of(term, cell);
         Drawn {
-            back: ink.solid_bg.then_some((ink.bg, 255)),
+            back: ink
+                .solid_bg
+                .then(|| (ink.bg, grid.own_ground(ink, cell, &asked))),
             ink: Some(ink.fg),
             ground: None,
         }
@@ -473,6 +605,34 @@ fn prepare_cursor(
     };
     let width = (1 + usize::from(cell.is_wide())).min(shown.max(col + 1) - col);
     let [x, y, w, h] = grid.sized_rect(row, col..col + width, size);
+    if let Some(glass) = grid.glass.filter(|glass| glass.readable)
+        && !selected
+    {
+        // The empty cells beside the cursor, and its own, get the ground it needs to be found
+        // on what is let through. Cells with ink have theirs already.
+        let base = glass.strength();
+        let needed = strength(colour, GROUND, base, grid.behind(glass));
+        let line = view.first_line + row as u64;
+        let source = Row::screen(term, cursor.row);
+        let marked = |at: usize| {
+            let found = matches_in(view.extras.matches, line, line).iter();
+            let mut found = found.map(|m| found_cols(m, line, source));
+            found.any(|cols| cols.contains(&at))
+                || term.selected_ranges(line).any(|cols| cols.contains(&at))
+        };
+        let end = (col + width + 1).min(shown);
+        let near = cells.iter().enumerate().take(end);
+        for (at, cell) in near.skip(col.saturating_sub(1)) {
+            let empty = !cell.is_spacer()
+                && !lined(cell)
+                && !Ink::of(term, cell).solid_bg
+                && glyph(term, source, row, at, cell, cluster).is_none();
+            if needed > base && empty && !marked(at) {
+                let rect = grid.sized_rect(row, at..at + 1, size);
+                front.push(grid.plate(base, needed, rect));
+            }
+        }
+    }
     if !view.extras.focused {
         let t = grid.thickness().min(w).max(1);
         for edge in [
@@ -501,6 +661,19 @@ fn prepare_cursor(
     }
 }
 
+/// The columns of the row `line` that a match of the search covers. Its end column denotes a
+/// lead cell, whose continuation belongs to the same match, even on expanded history.
+fn found_cols(m: &Match, line: u64, source: Row) -> Range<usize> {
+    let cells = &source.cells[..shown_cols(source.cells.len(), source.size)];
+    let start = if m.start.line == line { m.start.col } else { 0 };
+    let end = if m.end.line == line && m.end.col < cells.len() {
+        (m.end.col + 1 + usize::from(cells[m.end.col].is_wide())).min(cells.len())
+    } else {
+        cells.len()
+    };
+    start..end
+}
+
 /// The columns a row of `cols` cells shows at line size `size`: the first half on a double row. The rest are kept,
 /// unshown (xterm).
 fn shown_cols(cols: usize, size: LineSize) -> usize {
@@ -512,7 +685,8 @@ fn shown_cols(cols: usize, size: LineSize) -> usize {
 }
 
 impl Grid {
-    fn gutter(self, row: usize, epoch: u64, arrival: u64, text: &mut Vec<CellInstance>) {
+    fn gutter(self, row: usize, epoch: u64, arrival: u64, out: &mut CellLayers) {
+        const INK: Rgb = [164, 169, 177];
         if arrival == 0 {
             return;
         }
@@ -526,10 +700,18 @@ impl Grid {
             ms / 1_000 % 60,
             ms % 1_000,
         );
+        if let Some(glass) = self.glass.filter(|glass| glass.readable) {
+            let base = glass.strength();
+            let needed = strength(INK, GROUND, base, self.behind(glass));
+            if needed > base {
+                let rect = gutter.rect(row, 0..stamp.len());
+                out.back.push(self.plate(base, needed, rect));
+            }
+        }
         for (col, c) in stamp.chars().enumerate() {
-            text.push(self.instance(
+            out.text.push(self.instance(
                 gutter.rect(row, col..col + 1),
-                [164, 169, 177],
+                INK,
                 Some(GlyphRef {
                     row,
                     col,
@@ -548,7 +730,6 @@ impl Grid {
     fn find(self, view: Viewport, row: usize, source: Row, front: &mut Vec<CellInstance>) {
         let line = view.first_line + row as u64;
         let size = source.size;
-        let cells = &source.cells[..shown_cols(source.cells.len(), size)];
         let mut painted = 0;
         let mut shade = |cols: Range<usize>, alpha| {
             if !cols.is_empty() {
@@ -559,12 +740,7 @@ impl Grid {
             }
         };
         for m in matches_in(view.extras.matches, line, line) {
-            let start = if m.start.line == line { m.start.col } else { 0 };
-            let end = if m.end.line == line && m.end.col < cells.len() {
-                (m.end.col + 1 + usize::from(cells[m.end.col].is_wide())).min(cells.len())
-            } else {
-                cells.len()
-            };
+            let Range { start, end } = found_cols(m, line, source);
             shade(start.max(painted)..end, 0.2);
             painted = painted.max(end);
             if view.extras.current_match == Some(*m) {
@@ -630,6 +806,53 @@ impl Grid {
             draw_cells(term, source, (row, cols), self, cluster, &mut over, drawn);
         }
         front.extend(over.back.into_iter().chain(over.text).chain(over.front));
+    }
+
+    /// The selected cells of a row and the matches of the search in it once more as a solid
+    /// window has them, above what is drawn of them on a see-through ground: all of their
+    /// ground, then their ink. What is laid on them after this then looks as it does in a solid
+    /// window, also where a match is selected.
+    fn whole_under(
+        self,
+        term: &Term,
+        row: usize,
+        view: Viewport,
+        source: Row,
+        cluster: &mut String,
+        front: &mut Vec<CellInstance>,
+    ) {
+        let line = view.first_line + row as u64;
+        let shown = shown_cols(term.cols(), source.size);
+        let found = matches_in(view.extras.matches, line, line)
+            .iter()
+            .map(|m| found_cols(m, line, source));
+        let selected = term.selected_ranges(line);
+        let drawn = |cell: &Cell| {
+            let ink = Ink::of(term, cell);
+            Drawn {
+                back: Some((if ink.solid_bg { ink.bg } else { GROUND }, 255)),
+                ink: Some(ink.fg),
+                ground: None,
+            }
+        };
+        // Each cell once, also where a match is selected or two matches overlap: ink drawn
+        // twice would be heavier at its edges.
+        let mut spans: Vec<Range<usize>> = found
+            .chain(selected)
+            .map(|cols| cols.start.min(shown)..cols.end.min(shown))
+            .filter(|cols| !cols.is_empty())
+            .collect();
+        spans.sort_by_key(|cols| cols.start);
+        let mut whole = CellLayers::default();
+        let mut drawn_to = 0;
+        for cols in spans {
+            let cols = cols.start.max(drawn_to)..cols.end;
+            if !cols.is_empty() {
+                drawn_to = cols.end;
+                draw_cells(term, source, (row, cols), self, cluster, &mut whole, drawn);
+            }
+        }
+        front.extend(whole.back.into_iter().chain(whole.text).chain(whole.front));
     }
 
     fn preedit(
@@ -699,7 +922,7 @@ impl Grid {
         }
         prepare_row(term, source, position, self, cluster, out);
         if let Some(epoch) = view.extras.times {
-            self.gutter(position, epoch, view.arrival(term, row), &mut out.text);
+            self.gutter(position, epoch, view.arrival(term, row), out);
         }
         if source.size.is_double() {
             source.cells.len() / 2
@@ -721,6 +944,9 @@ impl Grid {
     ) {
         if self.cell.width == 0 || self.cell.height == 0 {
             return;
+        }
+        if self.glass.is_some() {
+            self.whole_under(term, row, view, source, cluster, front);
         }
         self.find(view, row, source, front);
         self.highlight(term, row, view, source, cluster, front);
@@ -768,6 +994,8 @@ pub fn prepare_cells(
         margins,
         scale,
         srgb,
+        glass: None,
+        lit: false,
     };
     let mut cluster = String::new();
     let view = Viewport::new(term, Default::default());
@@ -846,19 +1074,22 @@ mod tests {
         assert_eq!(margins(96, false), MARGINS);
         assert_eq!(margins(95, true), MARGINS);
         let grid = Grid {
-            cell: CELL,
             margins: margins(96, true),
-            scale: 1.,
-            srgb: false,
+            ..Grid::flat(CELL, 1.)
         };
         assert_eq!(grid.rect(0, 0..1), [81, 3, 6, 10]);
-        let mut text = Vec::new();
-        grid.gutter(0, 86_399_500, 0, &mut text);
-        assert!(text.is_empty(), "unset times must stay blank");
+        let mut out = CellLayers::default();
+        grid.gutter(0, 86_399_500, 0, &mut out);
+        assert!(out.text.is_empty(), "unset times must stay blank");
         let t = screen(2, 2, "");
         for (arrival, expected) in [(123, "23:59:59.623"), (501, "00:00:00.001")] {
-            text.clear();
-            grid.gutter(1, 86_399_500, arrival, &mut text);
+            out.text.clear();
+            grid.gutter(1, 86_399_500, arrival, &mut out);
+            assert!(
+                out.back.is_empty(),
+                "a solid window lays nothing under them"
+            );
+            let text = &out.text;
             let stamp: String = text
                 .iter()
                 .map(|q| {
@@ -873,6 +1104,30 @@ mod tests {
             assert_eq!(stamp, expected);
             assert_eq!(text[0].rect, [3., 13., 6., 10.]);
             assert_eq!(text[11].rect, [69., 13., 6., 10.]);
+        }
+        // on a see-through ground the times get as much of it as their colour needs, in one box
+        let through = Grid {
+            glass: Glass::new(50, false, true),
+            ..grid
+        };
+        through.gutter(1, 86_399_500, 123, &mut out);
+        let [plate] = out.back[..] else {
+            panic!("{:?}", out.back)
+        };
+        assert_eq!(plate.rect, [3., 13., 72., 10.]);
+        assert_eq!(plate.tint[..3], [0.; 3]);
+        // half a ground and this much of what is left: what the times' grey needs on white
+        let whole = 128. + plate.tint[3] * 127.;
+        let needed = strength([164, 169, 177], GROUND, 128, 255.);
+        assert!(
+            needed > 128 && (whole - f32::from(needed)).abs() <= 1.,
+            "{whole} {needed}"
+        );
+        // and nothing where the ground is not asked to be readable, or is strong enough
+        for glass in [Glass::new(50, false, false), Glass::new(90, false, true)] {
+            out.back.clear();
+            Grid { glass, ..grid }.gutter(1, 86_399_500, 123, &mut out);
+            assert!(out.back.is_empty(), "{glass:?}");
         }
     }
 
@@ -891,10 +1146,8 @@ mod tests {
         );
         let mut front = Vec::new();
         Grid {
-            cell: CELL,
             margins: MARGINS,
-            scale: 1.,
-            srgb: false,
+            ..Grid::flat(CELL, 1.)
         }
         .find(view, 0, Row::screen(&t, 0), &mut front);
         assert_eq!(
@@ -1492,10 +1745,8 @@ mod tests {
             },
         );
         let grid = Grid {
-            cell: CELL,
             margins: MARGINS,
-            scale: 1.,
-            srgb: false,
+            ..Grid::flat(CELL, 1.)
         };
         let mut front = Vec::new();
         for row in 0..3 {

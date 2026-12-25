@@ -3,7 +3,7 @@
 //! standard asks for the used one it comes from the element's box, in CSS px without `zoom`.
 
 use lhtml_css::computed::{Links, Named, custom, matrix, px, shorthand};
-use lhtml_css::properties::{ComputedValues, Content, Direction, Display, Float, Position};
+use lhtml_css::properties::{ComputedValues, Content, Display, Float, Position};
 use lhtml_css::serialize::write_ident;
 use lhtml_css::transform::TransformFunction;
 use lhtml_css::values::{ComputedLength, ComputedLengthOrAuto};
@@ -26,6 +26,7 @@ pub enum PseudoElement {
     ScrollMarkerGroup,
     DetailsContent,
     PickerIcon,
+    InterestButton,
     /// One the engine makes no styles for: it has what it inherits.
     Plain,
 }
@@ -48,6 +49,7 @@ impl PseudoElement {
             "scroll-marker-group" => PseudoElement::ScrollMarkerGroup,
             "details-content" => PseudoElement::DetailsContent,
             "picker-icon" => PseudoElement::PickerIcon,
+            "interest-button" => PseudoElement::InterestButton,
             "marker"
             | "selection"
             | "placeholder"
@@ -106,18 +108,6 @@ fn is_grid(display: Display) -> bool {
     )
 }
 
-/// A logical side is one of the physical ones, which hold the values.
-fn physical(id: L, direction: Direction) -> L {
-    let ltr = direction == Direction::Ltr;
-    match id {
-        L::MarginInlineStart | L::MarginInlineEnd if (id == L::MarginInlineStart) == ltr => L::MarginLeft,
-        L::MarginInlineStart | L::MarginInlineEnd => L::MarginRight,
-        L::PaddingInlineStart | L::PaddingInlineEnd if (id == L::PaddingInlineStart) == ltr => L::PaddingLeft,
-        L::PaddingInlineStart | L::PaddingInlineEnd => L::PaddingRight,
-        id => id,
-    }
-}
-
 fn margin(s: &ComputedValues, id: L) -> Option<ComputedLengthOrAuto> {
     Some(match id {
         L::MarginTop => s.margin_top,
@@ -158,7 +148,7 @@ fn needs_box(s: &ComputedValues, id: L) -> bool {
     if s.display == Display::None {
         return false;
     }
-    let id = physical(id, s.direction);
+    let id = s.physical_longhand(id);
     match id {
         L::Width | L::Height | L::TransformOrigin => true,
         L::Transform => {
@@ -243,7 +233,7 @@ impl DocumentSession {
 
     /// The used value, for the properties that have one when the element has a box.
     fn used_value(&self, node: NodeId, s: &ComputedValues, id: L) -> Option<String> {
-        let id = physical(id, s.direction);
+        let id = s.physical_longhand(id);
         if !needs_box(s, id) {
             return None;
         }
@@ -347,6 +337,7 @@ impl DocumentSession {
 
     /// A longhand's resolved value, from the element's own values or its pseudo-element's.
     fn longhand_text(&self, node: NodeId, pseudo: Option<PseudoElement>, s: &ComputedValues, id: L) -> String {
+        let id = s.physical_longhand(id);
         // The box around: the element itself is around its pseudo-elements.
         let around = match pseudo {
             None => self.box_parent(node),
@@ -470,13 +461,17 @@ impl<T: TextSystem + Send> Engine<T> {
             PseudoElement::ScrollMarkerGroup => styles.scroll_marker_group(node).cloned(),
             PseudoElement::DetailsContent => styles.details_content(node).map(|slot| slot.style.clone()),
             PseudoElement::PickerIcon => styles.picker_icon(node).cloned(),
+            PseudoElement::InterestButton => styles.interest_button(node).cloned(),
             PseudoElement::FirstLetter | PseudoElement::Plain => None,
         };
         let mut found = pick(&session.styles);
         if found.is_none()
             && matches!(
                 pseudo,
-                PseudoElement::Before | PseudoElement::After | PseudoElement::ScrollMarker
+                PseudoElement::Before
+                    | PseudoElement::After
+                    | PseudoElement::ScrollMarker
+                    | PseudoElement::InterestButton
             )
         {
             found = on_engine_stack(|| pick(self.absent_styles(session)));

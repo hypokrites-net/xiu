@@ -187,6 +187,32 @@ impl Look {
         look
     }
 
+    /// Half the lit area's width and height as the pass is given them, as shares of the
+    /// panel's: the line's ends and its height past their mark where the circuits have them,
+    /// but never under half of what the lit area starts with (something of it is always there).
+    pub fn lit_half(&self, beam: &Beam, size: (u32, u32), scale: f64) -> (f64, f64) {
+        let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
+        let least = |px: f64, side: f64| 0.5 * (px * scale / side).min(0.5);
+        (
+            (self.half.0 + beam.past.0).max(least(DOT_PX, w)),
+            (self.half.1 + beam.past.1).max(least(LINE_PX, h)),
+        )
+    }
+
+    /// Whether the picture is drawn from the letters' shapes at this moment ([`crate::letters`]):
+    /// while the picture itself is lit and is pressed, in its width or in its height. Open,
+    /// it is the still picture, pixel for pixel.
+    pub fn pressed(&self, beam: &Beam, size: (u32, u32), scale: f64) -> bool {
+        let half = self.lit_half(beam, size, scale);
+        self.picture > 0.0 && (half.0 < 0.5 || half.1 < 0.5)
+    }
+
+    /// How far the pressed picture is blended as light for a lit area of `half`: not at all
+    /// open, all of it once a pixel stands for four (`tube.wgsl` reckons the same).
+    pub fn even(half: (f64, f64)) -> f64 {
+        ((0.25 / (half.0 * half.1) - 1.0) / 3.0).clamp(0.0, 1.0)
+    }
+
     /// The pass's uniform, with the beam where the circuits have it: `dim` is how much of what
     /// is behind the lit area is covered, `linear` whether the target takes linear light.
     pub fn uniform(
@@ -198,13 +224,7 @@ impl Look {
         linear: bool,
     ) -> [f32; 32] {
         let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
-        // The line's ends and its height past their mark, but never under half of what the
-        // lit area starts with: something of it is always there.
-        let least = |px: f64, side: f64| 0.5 * (px * scale / side).min(0.5);
-        let half = (
-            (self.half.0 + beam.past.0).max(least(DOT_PX, w)),
-            (self.half.1 + beam.past.1).max(least(LINE_PX, h)),
-        );
+        let half = self.lit_half(beam, size, scale);
         // the beam off its place by shares of the smaller side
         let side = w.min(h);
         // The rows by shares of the sweep's width, and the sweep is as far open as the line is
@@ -241,6 +261,7 @@ impl Look {
             self.low as f32,
             DARKER as f32,
             HUNT_ROWS as f32,
+            // whether the picture was drawn pressed from the letters' shapes: the pass says so
             0.,
             (beam.off.0 * side) as f32,
             (beam.off.1 * side) as f32,
@@ -268,7 +289,13 @@ struct Bound {
     row: wgpu::TextureView,
     columns: wgpu::BindGroup,
     lit: wgpu::BindGroup,
+    /// The picture pressed from the letters' shapes that is bound; none: the stand-in is.
+    pressed: Option<wgpu::TextureView>,
 }
+
+/// Where in the uniform the pass says that the pressed picture was drawn (`shapes` in
+/// `tube.wgsl`).
+const SHAPES: usize = 23;
 
 /// The two passes: the picture's columns added up into one row, and the lit area drawn from it
 /// (with the panel's own vertex stage and depth test, so a turned panel is switched as a flat
@@ -279,6 +306,8 @@ pub(crate) struct TubePass {
     buffer: wgpu::Buffer,
     bound: Option<Bound>,
     linear: bool,
+    /// One pixel that stands in for the pressed picture while there is none.
+    no_shapes: wgpu::TextureView,
 }
 
 /// The row the columns are added up into: 8 bits on the bent scale of the shader.
@@ -337,6 +366,22 @@ impl TubePass {
             }),
             bound: None,
             linear: format.is_srgb(),
+            no_shapes: device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("no letters pressed"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default()),
         }
     }
 
@@ -347,6 +392,8 @@ impl TubePass {
 
     /// Gives the passes this frame's look and the picture they are drawn from: `panel` is the
     /// panel's own transform, `picture` the console's pixels and how many columns they have,
+    /// `pressed` the same picture drawn for this frame from the letters' shapes, where the
+    /// lit area lies ([`crate::letters`]; none: the console's pixels are pressed together),
     /// `moment` the level and where the circuits have the beam.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
@@ -355,18 +402,21 @@ impl TubePass {
         queue: &wgpu::Queue,
         panel: &wgpu::Buffer,
         picture: (&wgpu::TextureView, u32),
+        pressed: Option<&wgpu::TextureView>,
         moment: Moment,
         size: (u32, u32),
         scale: f64,
         dim: f32,
     ) {
         let look = Look::at(moment.level, size, scale);
-        queue.write_buffer(
-            &self.buffer,
-            0,
-            &bytes(look.uniform(&moment.beam, size, scale, dim, self.linear)),
-        );
-        if self.bound.is_some() {
+        let mut uniform = look.uniform(&moment.beam, size, scale, dim, self.linear);
+        uniform[SHAPES] = f32::from(u8::from(pressed.is_some()));
+        queue.write_buffer(&self.buffer, 0, &bytes(uniform));
+        if self
+            .bound
+            .as_ref()
+            .is_some_and(|bound| bound.pressed.as_ref() == pressed)
+        {
             return;
         }
         let row = device
@@ -404,9 +454,18 @@ impl TubePass {
                 entry(1, wgpu::BindingResource::TextureView(picture.0)),
                 entry(2, look()),
                 entry(3, wgpu::BindingResource::TextureView(&row)),
+                entry(
+                    4,
+                    wgpu::BindingResource::TextureView(pressed.unwrap_or(&self.no_shapes)),
+                ),
             ],
         });
-        self.bound = Some(Bound { row, columns, lit });
+        self.bound = Some(Bound {
+            row,
+            columns,
+            lit,
+            pressed: pressed.cloned(),
+        });
     }
 
     /// Adds the picture's columns up into the row: its own pass, before the panel's.

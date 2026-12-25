@@ -256,6 +256,44 @@ mod tests {
         }
     }
 
+    /// Where an edge covers exactly half of a pixel, the place of the tile rounds it up or down.
+    #[test]
+    fn a_polygon_over_several_tiles_is_the_one_of_a_single_attachment() {
+        let Some(gpu) = crate::headless_device() else {
+            return;
+        };
+        let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+        let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+        let mut list = DisplayList::new(Size {
+            width: 29.,
+            height: 23.,
+        });
+        let points = [[14., 0.], [29., 12.], [12., 23.], [0., 9.]];
+        list.items = vec![
+            DisplayItem::PushPolygonClip {
+                points: points.map(|[x, y]| Point { x, y }).to_vec(),
+                rule: lhtml_display_list::FillRule::NonZero,
+                frame: None,
+            },
+            fill(0., 11., Color::BLACK),
+            fill(11., 12., Color::rgba(255, 0, 0, 255)),
+            DisplayItem::PopPolygonClip,
+        ];
+        let mut render = |side| {
+            drawer
+                .render_tiles(&list, 1.25, &mut cache, &mut (), &mut (), side)
+                .unwrap()
+        };
+        let ((single, one), (tiled, many)) = (render(64), render(16));
+        assert_eq!(one.layers, 1);
+        assert!(many.layers > 4);
+        assert!(single.pixels.contains(&0));
+        for (i, (a, b)) in tiled.pixels.iter().zip(&single.pixels).enumerate() {
+            let at = i / 4;
+            assert!(a.abs_diff(*b) <= 1, "pixel ({}, {})", at % 37, at / 37);
+        }
+    }
+
     /// Draw a page over an existing opaque blue scene and read the attachment.
     fn draw_viewport(
         drawer: &mut Drawer,
@@ -662,7 +700,7 @@ mod tests {
             width: 4.,
             height: 4.,
         });
-        for (major, minor, known) in [(0, 2, true), (0, 4, true), (0, 5, false), (1, 0, false)] {
+        for (major, minor, known) in [(0, 2, true), (0, 5, true), (0, 6, false), (1, 0, false)] {
             list.version = FormatVersion { major, minor };
             let drawn = drawer.render_offscreen(&list, 1., &mut cache, &mut (), &mut ());
             match drawn {

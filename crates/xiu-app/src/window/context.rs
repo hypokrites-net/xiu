@@ -81,6 +81,50 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.terminal_menu(now, (48. * scale, 72. * scale), self.marked_link());
     }
 
+    /// The menu of a block in the row, at the row's edge: it opens away from the row.
+    pub(super) fn open_tab_menu(&mut self, id: u64) {
+        let lines = match id {
+            0 => vec!["Root".into()],
+            _ => match self.surfaces.tab_lines(id) {
+                Some(lines) => lines,
+                None => return,
+            },
+        };
+        let Some(block) = self.widget_pointer.bars.button(id) else {
+            return;
+        };
+        let mut menu = menu::tab_menu(id, lines);
+        menu.above = self
+            .shell
+            .as_ref()
+            .is_none_or(|shell| shell.row_at() == controls::RowAt::Bottom);
+        let edge = if menu.above { 0 } else { block.height };
+        menu.at = Some((block.x, block.y + edge));
+        self.cancel_pointer();
+        self.cancel_composition();
+        self.surfaces.menu = Some(menu);
+        self.widget_pointer.layout = None;
+        self.follow_overlay();
+    }
+
+    /// The row has moved from under the menu of one of its blocks.
+    pub(super) fn close_tab_menu(&mut self) {
+        let of_tab = |menu: &mut Menu| menu.of_tab.is_some();
+        if self.surfaces.menu.take_if(of_tab).is_some() {
+            self.widget_pointer.layout = None;
+        }
+    }
+
+    pub(super) fn tab_choice(&mut self, id: u64, choice: Action) {
+        self.pointer.focus = controls::Focus::default();
+        match choice {
+            Action::NewTab => self.ask_address(),
+            Action::RenameTab => self.ask_name(id),
+            Action::CloseTab => self.close_child(id),
+            _ => {}
+        }
+    }
+
     pub(super) fn terminal_menu(&mut self, now: u64, at: (f64, f64), link: Option<viewer::Target>) {
         let Some(tab) = self.surfaces.tabs.as_ref() else {
             return;

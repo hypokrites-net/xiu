@@ -64,7 +64,7 @@ fn frozen_page_set() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "html"))
         .collect();
     paths.sort();
-    assert_eq!(paths.len(), 40, "the frozen page inventory changed");
+    assert_eq!(paths.len(), 50, "the frozen page inventory changed");
     let names: Vec<_> = paths
         .iter()
         .map(|path| path.file_stem().unwrap().to_str().unwrap())

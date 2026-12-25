@@ -902,12 +902,12 @@ impl Forms {
                     c.options
                         .iter()
                         .filter(|o| Some(o.0) != selected)
-                        .map(|o| (o.0, format!("{} \u{25be}", option_label(doc, o.0))))
+                        .map(|o| (o.0, option_label(doc, o.0)))
                         .collect()
                 };
                 ControlContent {
-                    text: format!("{label} \u{25be}"),
-                    base_select_label: Some(label),
+                    text: label,
+                    closed_select: true,
                     sizers,
                     ..Default::default()
                 }
@@ -1103,7 +1103,7 @@ impl Elements {
         if c.value.is_empty() {
             left = 0;
         }
-        let box_rect = self.hits.iter().find(|(h, ..)| *h == n).map(|(_, r, _)| *r)?;
+        let box_rect = self.hits.first_box(n, (0., 0.))?;
         let Some(first) = self.runs.first() else {
             return Some(lhtml_layout::Rect::new(
                 box_rect.x + 3.,
@@ -1283,10 +1283,7 @@ impl Elements {
         let mut last_y = None;
         let row = self
             .hits
-            .iter()
-            .filter(|(h, ..)| *h == n)
-            .skip(1)
-            .map(|(_, r, _)| r)
+            .texts(n, self.scroll)
             .filter(|r| last_y.replace(r.y) != Some(r.y))
             .position(|r| y >= r.y && y < r.bottom());
         let Some(row) = row else {

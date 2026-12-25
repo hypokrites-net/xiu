@@ -4,7 +4,9 @@ use crate::{
     page_text::{self, GlyphStats, PinnedRun},
     text::PageQuad,
 };
-use lhtml_display_list::{DisplayItem, FontDescriptor, Rect, TextRun, sticky_offset};
+use lhtml_display_list::{
+    DisplayItem, FillRule, FontDescriptor, Point, Rect, TextRun, polygon_coverage, sticky_offset,
+};
 use std::collections::VecDeque;
 
 /// A box that is fixed in the window, or one that sticks to the page and that scrolling moved.
@@ -279,11 +281,62 @@ impl Primitive {
         (Self::Shape(Box::new(shape), image), bounds)
     }
 }
+/// The polygon that cuts a finished layer, in device pixels.
+pub(super) struct Cut {
+    points: Vec<[f64; 2]>,
+    rule: FillRule,
+}
+
+impl Cut {
+    fn new(space: Affine, points: &[Point], rule: FillRule) -> Self {
+        let points = points
+            .iter()
+            .map(|p| space.point(p.x, p.y).map(f64::from))
+            .collect();
+        Self { points, rule }
+    }
+
+    /// The pixels it can cover. The conversion of a number that is too large or none stops at the
+    /// ends of the range.
+    fn bounds(&self) -> Bounds {
+        let edge = |axis: usize, pick: fn(f64, f64) -> f64, none| {
+            self.points.iter().map(|p| p[axis]).fold(none, pick)
+        };
+        let low = |axis| edge(axis, f64::min, f64::INFINITY).floor() as u32;
+        let high = |axis| edge(axis, f64::max, f64::NEG_INFINITY).ceil() as u32;
+        let (x, y) = (low(0), low(1));
+        Bounds {
+            x,
+            y,
+            w: high(0).saturating_sub(x),
+            h: high(1).saturating_sub(y),
+        }
+    }
+
+    /// How much of each pixel in `bounds` it covers, row after row.
+    pub fn coverage(&self, bounds: Bounds) -> Vec<u8> {
+        let corner = [f64::from(bounds.x), f64::from(bounds.y)];
+        let points: Vec<_> = self
+            .points
+            .iter()
+            .map(|p| [p[0] - corner[0], p[1] - corner[1]])
+            .collect();
+        polygon_coverage(&points, self.rule, bounds.w, bounds.h)
+    }
+
+    /// What finding the coverage costs: each pixel once, and in each row 16 lines that can meet
+    /// every side.
+    fn work(&self, bounds: Bounds) -> u64 {
+        u64::from(bounds.h) * (u64::from(bounds.w) + 16 * self.points.len() as u64)
+    }
+}
+
 pub(super) enum Op {
     Paint(Clip, Primitive),
     Begin {
         bounds: Bounds,
         opacity: f32,
+        cut: Option<Cut>,
         end: usize,
         slot: usize,
     },
@@ -434,24 +487,30 @@ impl Frame {
                 DisplayItem::PushStackingContext { opacity, .. } => {
                     contexts.push(*opacity < 1.);
                     if *opacity < 1. {
-                        layers.push(frame.ops.len());
-                        frame.ops.push(Op::Begin {
-                            bounds: Bounds::default(),
-                            opacity: *opacity,
-                            end: 0,
-                            slot: 0,
-                        });
+                        layers.push(frame.begin_layer(*opacity, None));
                     }
                     continue;
                 }
-                DisplayItem::PopStackingContext => {
-                    if contexts.pop().unwrap() {
+                // The polygon cuts the finished group, so an edge that several items share is
+                // blended once. The clips around the group are in the clips of its items.
+                DisplayItem::PushPolygonClip { points, rule, .. } => {
+                    layers.push(frame.begin_layer(1., Some(Cut::new(t, points, *rule))));
+                    continue;
+                }
+                DisplayItem::PopStackingContext | DisplayItem::PopPolygonClip => {
+                    if matches!(item, DisplayItem::PopPolygonClip) || contexts.pop().unwrap() {
                         let begin = layers.pop().unwrap();
                         let end_index = frame.ops.len();
-                        let Op::Begin { end, bounds, .. } = &mut frame.ops[begin] else {
+                        let Op::Begin {
+                            end, bounds, cut, ..
+                        } = &mut frame.ops[begin]
+                        else {
                             unreachable!()
                         };
                         *end = end_index;
+                        if let Some(cut) = cut {
+                            *bounds = bounds.intersection(cut.bounds());
+                        }
                         let bounds = *bounds;
                         frame.extend_layer(layers.last(), bounds);
                         frame.ops.push(Op::End(begin));
@@ -480,6 +539,18 @@ impl Frame {
         Ok(frame)
     }
 
+    /// Where the layer starts in the commands. Its bounds and its end are known when it is popped.
+    fn begin_layer(&mut self, opacity: f32, cut: Option<Cut>) -> usize {
+        self.ops.push(Op::Begin {
+            bounds: Bounds::default(),
+            opacity,
+            cut,
+            end: 0,
+            slot: 0,
+        });
+        self.ops.len() - 1
+    }
+
     fn extend_layer(&mut self, layer: Option<&usize>, child: Bounds) {
         if let Some(&i) = layer {
             let Op::Begin { bounds, .. } = &mut self.ops[i] else {
@@ -495,6 +566,7 @@ impl Frame {
         self.layer_sizes.clear();
         let mut free: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
         let mut layer_bytes = 0u64;
+        let mut cut_work = 0u64;
         let mut command_bytes = 0usize;
         let mut glyph_bytes = 0usize;
         let mut cached = MaskCache::default();
@@ -511,12 +583,20 @@ impl Frame {
                     }
                 }
                 Op::Begin {
-                    bounds, slot, end, ..
+                    bounds,
+                    slot,
+                    end,
+                    cut,
+                    ..
                 } => {
                     let bounds = bounds.intersection(viewport);
                     if bounds.is_empty() {
                         i = *end + 1;
                         continue;
+                    }
+                    cut_work += cut.as_ref().map_or(0, |cut| cut.work(bounds));
+                    if cut_work > CUT_WORK {
+                        return Err(DrawError::Budget("polygon clips"));
                     }
                     let size = [bounds.w, bounds.h];
                     *slot = if let Some(index) = free.get_mut(&size).and_then(Vec::pop) {
@@ -772,6 +852,7 @@ mod tests {
         let begin = || Op::Begin {
             bounds: Bounds::full([8192, 4096]),
             opacity: 0.5,
+            cut: None,
             end: 0,
             slot: 0,
         };

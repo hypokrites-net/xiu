@@ -1,6 +1,6 @@
 //! Device-local glyph storage shared by terminal and page painters. Rasterization,
-//! shaping and font selection belong to the caller. SDF/MSDF for zoomed or 3D
-//! text would need a separate image kind, key and sampling pipeline.
+//! shaping and font selection belong to the caller. It holds bitmaps for one size;
+//! text that is scaled or turned is drawn from outlines instead (`xiu_draw::outline`).
 mod atlas;
 pub use atlas::*;
 pub mod disk;

@@ -108,6 +108,7 @@ const KINDS: &[(LonghandId, Kind)] = {
         (L::OverflowX, Word(|s| word(s.overflow_x))),
         (L::OverflowY, Word(|s| word(s.overflow_y))),
         (L::OverflowClipMargin, Own(overflow_clip_margin)),
+        (L::ScrollbarWidth, Word(|s| word(s.scrollbar_width))),
         (L::ScrollMarkerGroup, Word(|s| word(s.scroll_marker_group))),
         (L::BreakBefore, Word(|s| word(s.break_before))),
         (L::BreakAfter, Word(|s| word(s.break_after))),
@@ -141,6 +142,8 @@ const KINDS: &[(LonghandId, Kind)] = {
         (L::MarginLeft, LengthOr(|s| s.margin_left, "auto")),
         (L::MarginInlineStart, LengthOr(|s| s.margin_inline_start, "auto")),
         (L::MarginInlineEnd, LengthOr(|s| s.margin_inline_end, "auto")),
+        (L::MarginBlockStart, LengthOr(|s| s.margin_block_start, "auto")),
+        (L::MarginBlockEnd, LengthOr(|s| s.margin_block_end, "auto")),
         // Track lists are kept as they were written, so these are the initial values.
         (L::GridTemplateColumns, Word(|_| "none")),
         (L::GridTemplateRows, Word(|_| "none")),
@@ -152,6 +155,10 @@ const KINDS: &[(LonghandId, Kind)] = {
         (L::JustifySelf, Word(|s| word(s.justify_self))),
         (L::GridTemplateAreas, Own(grid_areas)),
         (L::GridLanesDirection, Words(grid_lanes_direction, "normal")),
+        (
+            L::GridLanesPack,
+            Word(|s| if s.grid_lanes_dense { "dense" } else { "normal" }),
+        ),
         (L::FitTolerance, Own(fit_tolerance)),
         (
             L::GridAutoFlow,
@@ -181,15 +188,27 @@ const KINDS: &[(LonghandId, Kind)] = {
         (L::ColumnGap, LengthOr(|s| s.column_gap, "normal")),
         (L::ColumnCount, IntegerOr(|s| s.column_count, "auto")),
         (L::ColumnWidth, LengthOr(|s| s.column_width, "auto")),
+        (L::ColumnRuleWidth, Px(|s| s.column_rule_width)),
+        (L::ColumnRuleStyle, Word(|s| word(s.column_rule_style))),
+        (L::ColumnRuleColor, Color(|s| s.column_rule_color)),
+        (L::RowRuleWidth, Px(|s| s.row_rule_width)),
+        (L::RowRuleStyle, Word(|s| word(s.row_rule_style))),
+        (L::RowRuleColor, Color(|s| s.row_rule_color)),
+        (L::ColumnHeight, LengthOr(|s| s.column_height, "auto")),
+        (L::ColumnWrap, Word(|s| word(s.column_wrap))),
         (L::ColumnFill, Word(|s| word(s.column_fill))),
         (L::ColumnSpan, Word(|s| word(s.column_span))),
         (L::BreakInside, Word(|s| word(s.break_inside))),
+        (L::Orphans, IntegerOr(|s| Some(s.orphans), "")),
+        (L::Widows, IntegerOr(|s| Some(s.widows), "")),
         (L::PaddingTop, Length(|s| s.padding_top)),
         (L::PaddingRight, Length(|s| s.padding_right)),
         (L::PaddingBottom, Length(|s| s.padding_bottom)),
         (L::PaddingLeft, Length(|s| s.padding_left)),
         (L::PaddingInlineStart, Length(|s| s.padding_inline_start)),
         (L::PaddingInlineEnd, Length(|s| s.padding_inline_end)),
+        (L::PaddingBlockStart, Length(|s| s.padding_block_start)),
+        (L::PaddingBlockEnd, Length(|s| s.padding_block_end)),
         (L::OutlineWidth, Px(|s| s.outline_width)),
         (
             L::OutlineStyle,
@@ -217,6 +236,18 @@ const KINDS: &[(LonghandId, Kind)] = {
         (L::BorderRightColor, Color(|s| s.border_right_color)),
         (L::BorderBottomColor, Color(|s| s.border_bottom_color)),
         (L::BorderLeftColor, Color(|s| s.border_left_color)),
+        (L::BorderInlineStartWidth, Px(|s| s.border_inline_start_width)),
+        (L::BorderInlineEndWidth, Px(|s| s.border_inline_end_width)),
+        (L::BorderBlockStartWidth, Px(|s| s.border_block_start_width)),
+        (L::BorderBlockEndWidth, Px(|s| s.border_block_end_width)),
+        (L::BorderInlineStartStyle, Word(|s| word(s.border_inline_start_style))),
+        (L::BorderInlineEndStyle, Word(|s| word(s.border_inline_end_style))),
+        (L::BorderBlockStartStyle, Word(|s| word(s.border_block_start_style))),
+        (L::BorderBlockEndStyle, Word(|s| word(s.border_block_end_style))),
+        (L::BorderInlineStartColor, Color(|s| s.border_inline_start_color)),
+        (L::BorderInlineEndColor, Color(|s| s.border_inline_end_color)),
+        (L::BorderBlockStartColor, Color(|s| s.border_block_start_color)),
+        (L::BorderBlockEndColor, Color(|s| s.border_block_end_color)),
         (L::BorderTopLeftRadius, Radius(|s| s.border_top_left_radius)),
         (L::BorderTopRightRadius, Radius(|s| s.border_top_right_radius)),
         (L::BorderBottomRightRadius, Radius(|s| s.border_bottom_right_radius)),
@@ -227,6 +258,12 @@ const KINDS: &[(LonghandId, Kind)] = {
         (L::MinHeight, LengthOr(|s| s.min_height, "auto")),
         (L::MaxWidth, MaxLength(|s| s.max_width)),
         (L::MaxHeight, MaxLength(|s| s.max_height)),
+        (L::InlineSize, LengthOr(|s| s.inline_size, "auto")),
+        (L::BlockSize, LengthOr(|s| s.block_size, "auto")),
+        (L::MinInlineSize, LengthOr(|s| s.min_inline_size, "auto")),
+        (L::MinBlockSize, LengthOr(|s| s.min_block_size, "auto")),
+        (L::MaxInlineSize, MaxLength(|s| s.max_inline_size)),
+        (L::MaxBlockSize, MaxLength(|s| s.max_block_size)),
         (L::BoxSizing, Word(|s| word(s.box_sizing))),
         (
             L::Contain,
@@ -243,6 +280,14 @@ const KINDS: &[(LonghandId, Kind)] = {
         ),
         (L::ContainIntrinsicWidth, PxOr(|s| s.contain_intrinsic_width, "none")),
         (L::ContainIntrinsicHeight, PxOr(|s| s.contain_intrinsic_height, "none")),
+        (
+            L::ContainIntrinsicInlineSize,
+            PxOr(|s| s.contain_intrinsic_inline_size, "none"),
+        ),
+        (
+            L::ContainIntrinsicBlockSize,
+            PxOr(|s| s.contain_intrinsic_block_size, "none"),
+        ),
         (L::ContentVisibility, Word(|s| word(s.content_visibility))),
         (L::TableLayout, Word(|s| word(s.table_layout))),
         (L::BorderCollapse, Word(|s| word(s.border_collapse))),
@@ -264,13 +309,21 @@ const KINDS: &[(LonghandId, Kind)] = {
                 None => out.push_str("none"),
             }),
         ),
-        (L::BackgroundImage, Images(background_image)),
+        (
+            L::BackgroundImage,
+            Images(|s, links, out| image_layers(&s.background_image, links, out)),
+        ),
+        (
+            L::MaskImage,
+            Images(|s, links, out| image_layers(&s.mask_image, links, out)),
+        ),
         (
             L::BackgroundPosition,
             Own(|s, out| layers(&s.background_position, out, |p, out| pair(*p, out))),
         ),
         (L::ObjectFit, Word(|s| word(s.object_fit))),
         (L::ObjectPosition, Pair(|s| s.object_position)),
+        (L::ObjectViewBox, Own(object_view_box)),
         (
             L::BackgroundSize,
             Own(|s, out| layers(&s.background_size, out, background_size)),
@@ -331,6 +384,7 @@ const KINDS: &[(LonghandId, Kind)] = {
         ),
         (L::FontFamily, Own(|s, out| listed(&s.font_family, out, font_family))),
         (L::FontSize, Px(|s| s.font_size)),
+        (L::FontPalette, Own(|s, out| font_palette(&s.font_palette, out))),
         (L::FontSizeAdjust, Own(font_size_adjust)),
         (L::FontWeight, Number(|s| s.font_weight.into())),
         (
@@ -348,6 +402,74 @@ const KINDS: &[(LonghandId, Kind)] = {
         ),
         (L::FontOpticalSizing, Word(|s| word(s.font_optical_sizing))),
         (L::FontVariationSettings, Own(font_variation_settings)),
+        (L::FontVariantPosition, Word(|s| s.font_variant_position)),
+        (L::FontVariantEmoji, Word(|s| s.font_variant_emoji)),
+        (
+            L::FontLanguageOverride,
+            Own(|s, out| match &s.font_language_override {
+                Some(tag) => write_string(out, tag),
+                None => out.push_str("normal"),
+            }),
+        ),
+        (L::FontKerning, Word(|s| s.font_kerning)),
+        (
+            L::FontVariantEastAsian,
+            Words(|s| s.font_variant_east_asian.to_vec(), "normal"),
+        ),
+        (
+            L::FontVariantLigatures,
+            Words(|s| s.font_variant_ligatures.to_vec(), "normal"),
+        ),
+        (
+            L::FontVariantAlternates,
+            Own(|s, out| {
+                if s.font_variant_alternates.is_empty() {
+                    out.push_str("normal");
+                }
+                for (i, (kind, names)) in s.font_variant_alternates.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(kind);
+                    if !names.is_empty() {
+                        out.push('(');
+                        listed(names, out, |name, out| write_ident(out, name));
+                        out.push(')');
+                    }
+                }
+            }),
+        ),
+        (
+            L::FontFeatureSettings,
+            Own(|s, out| {
+                if s.font_feature_settings.is_empty() {
+                    out.push_str("normal");
+                }
+                listed(
+                    &s.font_feature_settings.iter().collect::<Vec<_>>(),
+                    out,
+                    |(tag, v), out| {
+                        write_string(out, &String::from_utf8_lossy(&tag[..]));
+                        if **v != 1 {
+                            write!(out, " {v}").unwrap();
+                        }
+                    },
+                );
+            }),
+        ),
+        (
+            L::FontSynthesisWeight,
+            Word(|s| if s.font_synthesis_weight { "auto" } else { "none" }),
+        ),
+        (L::FontSynthesisStyle, Word(|s| s.font_synthesis_style)),
+        (
+            L::FontSynthesisSmallCaps,
+            Word(|s| if s.font_synthesis_small_caps { "auto" } else { "none" }),
+        ),
+        (
+            L::FontSynthesisPosition,
+            Word(|s| if s.font_synthesis_position { "auto" } else { "none" }),
+        ),
         (L::FontVariantCaps, Word(|s| word(s.font_variant_caps))),
         (L::FontVariantNumeric, Words(font_variant_numeric, "normal")),
         (
@@ -427,7 +549,7 @@ const KINDS: &[(LonghandId, Kind)] = {
         ),
         (L::TextUnderlinePosition, Word(underline_position)),
         (L::TextAlign, Word(|s| word(s.text_align))),
-        (L::TextJustify, Word(|_| "auto")),
+        (L::TextJustify, Word(|s| s.text_justify)),
         (L::TextAlignLast, Word(|s| s.text_align_last.map_or("auto", word))),
         (
             L::TextIndent,
@@ -481,7 +603,15 @@ const KINDS: &[(LonghandId, Kind)] = {
         ),
         (L::LineBreak, Word(|s| word(s.line_break))),
         (L::TextTransform, Words(text_transform, "none")),
-        (L::TextAutospace, Word(|_| "no-autospace")),
+        (
+            L::TextAutospace,
+            Word(|s| match (s.text_autospace.alpha, s.text_autospace.numeric) {
+                (false, false) => "no-autospace",
+                (true, false) => "ideograph-alpha",
+                (false, true) => "ideograph-numeric",
+                (true, true) => "normal",
+            }),
+        ),
         (L::WordBreak, Word(|s| word(s.word_break))),
         (L::OverflowWrap, Word(|s| word(s.overflow_wrap))),
         (L::Hyphens, Word(|s| word(s.hyphens))),
@@ -497,7 +627,14 @@ const KINDS: &[(LonghandId, Kind)] = {
             Own(|s, out| filters(&s.backdrop_filter.functions, out)),
         ),
         (L::WillChange, Word(|_| "auto")),
-        (L::ClipPath, Word(|_| "none")),
+        (L::ClipPath, Own(clip_path)),
+        (
+            L::BorderShape,
+            Own(|s, out| match &s.border_shape {
+                None => out.push_str("none"),
+                Some(border) => shape_in_box(&border.shape, border.geometry, GeometryBox::HalfBorderBox, out),
+            }),
+        ),
         (L::Clip, Own(clip)),
         (L::MixBlendMode, Word(|_| "normal")),
         (L::Filter, Own(|s, out| filters(&s.filter, out))),
@@ -681,6 +818,7 @@ impl ComputedValues {
     /// `rgb()` and lengths to px; percentages, `auto` and the like stay, as do the addresses
     /// in values other than images.
     pub fn text(&self, id: LonghandId, links: &Links<'_>) -> String {
+        let id = self.physical_longhand(id);
         if let Some(value) = self.written.as_ref().and_then(|written| written.get(&id)) {
             return self.written_text(id, value);
         }
@@ -688,6 +826,11 @@ impl ComputedValues {
         // The table is in the registry's order, which a test holds it to.
         KINDS[id.index()].1.write(self, links, &mut out);
         out
+    }
+
+    /// The property whose value supplies this longhand in the element's writing mode.
+    pub fn physical_longhand(&self, id: LonghandId) -> LonghandId {
+        crate::cascade::physical_id(id, self)
     }
 
     fn written_text(&self, id: LonghandId, value: &[ComponentValue]) -> String {
@@ -859,7 +1002,7 @@ fn settled(values: &[ComponentValue], case: bool, colors: bool) -> Vec<Component
                         font_metrics: &metrics,
                         font_size: 0.,
                         root_font_size: 0.,
-                        line_height: 0.,
+                        line_height: crate::values::LineUnit::Px(0.),
                         viewport_width: 0.,
                         viewport_height: 0.,
                     });
@@ -1111,8 +1254,8 @@ fn image(index: usize, links: &Links<'_>, out: &mut String) {
     }
 }
 
-fn background_image(s: &Style, links: &Links<'_>, out: &mut String) {
-    layers(&s.background_image, out, |layer, out| {
+fn image_layers(images: &BackgroundLayers, links: &Links<'_>, out: &mut String) {
+    layers(images, out, |layer, out| {
         let gradient = match layer {
             Some(BackgroundSource::Image(index, _)) => return image(*index, links, out),
             Some(BackgroundSource::Gradient(gradient)) => &gradient.written,
@@ -1324,6 +1467,24 @@ fn font_family(family: &FontFamily, out: &mut String) {
     }
 }
 
+fn font_palette(p: &FontPalette, out: &mut String) {
+    match p {
+        FontPalette::Name(n) => write_ident(out, n),
+        FontPalette::Mix(m) => {
+            out.push_str("palette-mix(in srgb, ");
+            font_palette(&m.left, out);
+            out.push(' ');
+            number(f64::from(m.weights[0]), out);
+            out.push_str("%, ");
+            font_palette(&m.right, out);
+            out.push(' ');
+            number(f64::from(m.weights[1]), out);
+            out.push('%');
+            out.push(')');
+        }
+    }
+}
+
 fn font_size_adjust(s: &Style, out: &mut String) {
     use FontSizeAdjust as F;
     use FontSizeAdjustMetric as M;
@@ -1497,6 +1658,38 @@ fn text_transform(s: &Style) -> Vec<&'static str> {
     ])
 }
 
+fn object_view_box(s: &Style, out: &mut String) {
+    let write = |name: &str, edges: &[ComputedLength], out: &mut String| {
+        out.push_str(name);
+        out.push('(');
+        for (i, value) in edges.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            length(*value, out);
+        }
+        out.push(')');
+    };
+    match s.object_view_box {
+        ObjectViewBox::None => out.push_str("none"),
+        ObjectViewBox::Inset(edges) => write("inset", &edges, out),
+        ObjectViewBox::Xywh(edges) => write("xywh", &edges, out),
+        ObjectViewBox::Rect(edges) => {
+            out.push_str("rect(");
+            for (i, edge) in edges.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                match edge {
+                    Some(value) => length(*value, out),
+                    None => out.push_str("auto"),
+                }
+            }
+            out.push(')');
+        }
+    }
+}
+
 fn clip(s: &Style, out: &mut String) {
     let Some(edges) = &s.clip else {
         return out.push_str("auto");
@@ -1507,6 +1700,112 @@ fn clip(s: &Style, out: &mut String) {
         None => out.push_str("auto"),
     });
     out.push(')');
+}
+
+fn clip_path(s: &Style, out: &mut String) {
+    match &s.clip_path {
+        ClipPath::None => out.push_str("none"),
+        ClipPath::Clip { geometry, shape } => {
+            if let Some(shape) = shape {
+                shape_in_box(shape, *geometry, GeometryBox::BorderBox, out);
+            } else {
+                out.push_str(geometry.word());
+            }
+        }
+    }
+}
+
+/// A shape and its reference box, unless that is the one meant without a word.
+fn shape_in_box(shape: &BasicShape, geometry: GeometryBox, usual: GeometryBox, out: &mut String) {
+    write_clip_shape(shape, out);
+    if geometry != usual {
+        out.push(' ');
+        out.push_str(geometry.word());
+    }
+}
+
+fn write_clip_shape(shape: &BasicShape, out: &mut String) {
+    let lengths = |values: &[ComputedLength], out: &mut String| {
+        for (i, value) in values.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            length(*value, out);
+        }
+    };
+    // four sides or corners, without those that the ones before them give
+    let four = |v: &[ComputedLength; 4], out: &mut String| {
+        let n = if v[3] != v[1] {
+            4
+        } else if v[2] != v[0] {
+            3
+        } else if v[1] != v[0] {
+            2
+        } else {
+            1
+        };
+        lengths(&v[..n], out);
+    };
+    let radius = |r: ShapeRadius, out: &mut String| match r {
+        ShapeRadius::ClosestSide => out.push_str("closest-side"),
+        ShapeRadius::FarthestSide => out.push_str("farthest-side"),
+        ShapeRadius::Length(v) => length(v, out),
+    };
+    match shape {
+        BasicShape::Inset { edges, round } => {
+            out.push_str("inset(");
+            four(edges, out);
+            if let Some(corners) = round {
+                let horiz = [corners[0][0], corners[1][0], corners[2][0], corners[3][0]];
+                let vert = [corners[0][1], corners[1][1], corners[2][1], corners[3][1]];
+                out.push_str(" round ");
+                four(&horiz, out);
+                if horiz != vert {
+                    out.push_str(" / ");
+                    four(&vert, out);
+                }
+            }
+            out.push(')');
+        }
+        BasicShape::Circle { radius: r, position } => {
+            out.push_str("circle(");
+            // css-shapes-1 §3.3: what is left out by default is left out here too
+            if *r != ShapeRadius::ClosestSide {
+                radius(*r, out);
+                out.push(' ');
+            }
+            out.push_str("at ");
+            lengths(position, out);
+            out.push(')');
+        }
+        BasicShape::Ellipse { rx, ry, position } => {
+            out.push_str("ellipse(");
+            if (*rx, *ry) != (ShapeRadius::ClosestSide, ShapeRadius::ClosestSide) {
+                radius(*rx, out);
+                out.push(' ');
+                radius(*ry, out);
+                out.push(' ');
+            }
+            out.push_str("at ");
+            lengths(position, out);
+            out.push(')');
+        }
+        BasicShape::Polygon { fill, points } => {
+            out.push_str("polygon(");
+            if *fill == FillRule::EvenOdd {
+                out.push_str("evenodd, ");
+            }
+            for (i, [x, y]) in points.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                length(*x, out);
+                out.push(' ');
+                length(*y, out);
+            }
+            out.push(')');
+        }
+    }
 }
 
 /// Filters other than `blur()` and `drop-shadow()`: a list with one of those is written from its
@@ -1650,6 +1949,13 @@ fn joined(id: ShorthandId, get: &dyn Fn(LonghandId) -> String, said: bool) -> St
         S::Gap
         | S::PlaceContent
         | S::PlaceItems
+        | S::PlaceSelf
+        | S::BorderInlineWidth
+        | S::BorderInlineStyle
+        | S::BorderInlineColor
+        | S::BorderBlockWidth
+        | S::BorderBlockStyle
+        | S::BorderBlockColor
         | S::MarginInline
         | S::MarginBlock
         | S::Overflow
@@ -1661,10 +1967,26 @@ fn joined(id: ShorthandId, get: &dyn Fn(LonghandId) -> String, said: bool) -> St
                 values.join(" ")
             }
         }
-        S::BorderTop | S::BorderRight | S::BorderBottom | S::BorderLeft if said => {
+        S::BorderInlineStart
+        | S::BorderInlineEnd
+        | S::BorderBlockStart
+        | S::BorderBlockEnd
+        | S::BorderTop
+        | S::BorderRight
+        | S::BorderBottom
+        | S::BorderLeft
+            if said =>
+        {
             differing(&["medium", "none", "currentcolor"], "medium")
         }
-        S::BorderTop | S::BorderRight | S::BorderBottom | S::BorderLeft => values.join(" "),
+        S::BorderInlineStart
+        | S::BorderInlineEnd
+        | S::BorderBlockStart
+        | S::BorderBlockEnd
+        | S::BorderTop
+        | S::BorderRight
+        | S::BorderBottom
+        | S::BorderLeft => values.join(" "),
         S::Outline if said => {
             let parts = [(v[2], "auto"), (v[1], "none"), (v[0], "medium")];
             let mut parts: Vec<_> = parts
@@ -1679,9 +2001,10 @@ fn joined(id: ShorthandId, get: &dyn Fn(LonghandId) -> String, said: bool) -> St
             parts.join(" ")
         }
         S::Outline => format!("{} {} {}", v[2], v[1], v[0]),
-        S::Border => {
+        S::Border | S::BorderInline | S::BorderBlock => {
+            let n = v.len() / 3;
             let same = |side: &[&str]| side.iter().all(|value| *value == side[0]);
-            if !(same(&v[..4]) && same(&v[4..8]) && same(&v[8..])) {
+            if !v.chunks_exact(n).all(same) {
                 return String::new();
             }
             if said {
@@ -1692,11 +2015,11 @@ fn joined(id: ShorthandId, get: &dyn Fn(LonghandId) -> String, said: bool) -> St
                 ];
                 return joined(
                     S::BorderTop,
-                    &|id| v[4 * side.iter().position(|&s| s == id).unwrap_or(0)].into(),
+                    &|id| v[n * side.iter().position(|&s| s == id).unwrap_or(0)].into(),
                     true,
                 );
             }
-            format!("{} {} {}", v[0], v[4], v[8])
+            format!("{} {} {}", v[0], v[n], v[2 * n])
         }
         S::BorderRadius => {
             let corners: Vec<_> = v.iter().map(|value| split(value)).collect();
@@ -1709,7 +2032,11 @@ fn joined(id: ShorthandId, get: &dyn Fn(LonghandId) -> String, said: bool) -> St
             }
         }
         S::FlexFlow => differing(&["row", "nowrap"], "row"),
+        S::Columns if v[2] != "auto" => format!("{} / {}", differing(&["auto", "auto"], "auto"), v[2]),
         S::Columns => differing(&["auto", "auto"], "auto"),
+        S::ColumnRule | S::RowRule => differing(&["medium", "none", "currentcolor"], "medium"),
+        S::Rule if v[..3] == v[3..] => differing(&["medium", "none", "currentcolor"], "medium"),
+        S::Rule => String::new(),
         S::GridRow | S::GridColumn | S::GridArea => grid_lines(&v),
         S::GridTemplate => grid_template(&v[..3]),
         S::Grid => {
@@ -1786,7 +2113,23 @@ fn joined(id: ShorthandId, get: &dyn Fn(LonghandId) -> String, said: bool) -> St
             }
             out
         }
-        S::FontVariant => differing(&["normal", "normal"], "normal"),
+        S::FontVariant if v[2] == "none" && v.iter().any(|s| !matches!(*s, "normal" | "none")) => String::new(),
+        S::FontVariant => differing(&["normal"; 7], "normal"),
+        S::FontSynthesis => {
+            if v.contains(&"oblique-only") {
+                return String::new();
+            }
+            let words: Vec<_> = ["weight", "style", "small-caps", "position"]
+                .into_iter()
+                .zip(v.iter())
+                .filter_map(|(k, &x)| (x == "auto").then_some(k))
+                .collect();
+            if words.is_empty() {
+                "none".into()
+            } else {
+                words.join(" ")
+            }
+        }
         S::Font => {
             let [
                 style,
@@ -1799,11 +2142,21 @@ fn joined(id: ShorthandId, get: &dyn Fn(LonghandId) -> String, said: bool) -> St
                 family,
                 optical,
                 variation,
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "auto",
+                "normal",
             ] = v[..]
             else {
                 return String::new();
             };
-            if (numeric, adjust, optical, variation) != ("normal", "none", "auto", "normal") {
+            if !matches!(caps, "normal" | "small-caps")
+                || (numeric, adjust, optical, variation) != ("normal", "none", "auto", "normal")
+            {
                 return String::new();
             }
             let mut out = String::new();

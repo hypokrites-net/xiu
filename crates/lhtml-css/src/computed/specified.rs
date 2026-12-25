@@ -9,7 +9,7 @@ use crate::values::{is_math, number_function};
 use lhtml_dom::QuirksMode;
 
 /// Longhands that the table has as words although their values have lengths.
-const WITH_LENGTHS: [L; 8] = [
+const WITH_LENGTHS: [L; 9] = [
     L::GridTemplateColumns,
     L::GridTemplateRows,
     L::GridAutoColumns,
@@ -18,6 +18,7 @@ const WITH_LENGTHS: [L; 8] = [
     L::Rotate,
     L::Scale,
     L::ClipPath,
+    L::BorderShape,
 ];
 
 /// Longhands with a form of their own whose specified value has nothing the computed one loses.
@@ -44,7 +45,7 @@ const AS_COMPUTED: [L; 19] = [
 ];
 
 /// Functions whose arguments may be a length without its unit when it is zero.
-const TAKES_LENGTHS: [&str; 17] = [
+const TAKES_LENGTHS: [&str; 18] = [
     "translate",
     "translatex",
     "translatey",
@@ -55,6 +56,7 @@ const TAKES_LENGTHS: [&str; 17] = [
     "drop-shadow",
     "inset",
     "rect",
+    "xywh",
     "circle",
     "ellipse",
     "polygon",
@@ -351,7 +353,9 @@ fn spaced(parts: impl IntoIterator<Item = ComponentValue>) -> Vec<ComponentValue
 /// Whether a number at the top of the value can only be a length without its unit.
 fn takes_length(id: L) -> bool {
     match id {
-        L::LineHeight | L::StrokeWidth | L::Rotate | L::Scale | L::ClipPath => false,
+        L::LineHeight | L::StrokeWidth | L::Rotate | L::Scale | L::ClipPath | L::BorderShape | L::ObjectViewBox => {
+            false
+        }
         L::BorderSpacing
         | L::BackgroundPosition
         | L::BackgroundPositionX
@@ -413,7 +417,7 @@ pub(crate) fn declared(declaration: &PropertyDeclaration) -> String {
             font_metrics: &metrics,
             font_size: MEDIUM_FONT_SIZE,
             root_font_size: MEDIUM_FONT_SIZE,
-            line_height: 0.,
+            line_height: crate::values::LineUnit::Px(0.),
             viewport_width: 0.,
             viewport_height: 0.,
         },
@@ -435,6 +439,8 @@ pub fn initial(id: L) -> String {
         L::BackgroundColor => "transparent",
         L::FontSize
         | L::OutlineWidth
+        | L::ColumnRuleWidth
+        | L::RowRuleWidth
         | L::BorderTopWidth
         | L::BorderRightWidth
         | L::BorderBottomWidth

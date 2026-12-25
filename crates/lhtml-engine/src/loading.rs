@@ -24,6 +24,7 @@ use crate::frames::{FrameDocument, MAX_FRAME_DEPTH, MAX_FRAMES, Nest};
 use crate::sheets::SheetOwner;
 use crate::svg_transform::SvgTransforms;
 use resource::{Decision, ResourceError, ResourcePolicy};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 impl DocumentSession {
@@ -39,6 +40,62 @@ impl DocumentSession {
 fn inline_svg(doc: &Document, root: NodeId, default_family: &str) -> Option<Vec<u8>> {
     let sheet = svg_style_rules(doc, root, None);
     project_svg(doc, root, default_family, &StyleMap::default(), None, &sheet, None)
+}
+
+/// The parts of a `font` shorthand that the image decoder reads, in the units it reads
+/// (css-fonts-4 §6.1: the shorthand sets every one of them).
+fn font_longhands(value: &str) -> Vec<(String, String)> {
+    let block = lhtml_css::cssom::Block::parse(&format!("font: {value}"), lhtml_dom::QuirksMode::NoQuirks);
+    ["font-size", "font-family", "font-weight"]
+        .into_iter()
+        .map(|name| (name, block.value(name)))
+        .filter(|(name, value)| match *name {
+            "font-size" => ["px", "em"]
+                .iter()
+                .any(|unit| value.strip_suffix(unit).is_some_and(|n| n.parse::<f32>().is_ok())),
+            "font-weight" => matches!(value.as_str(), "normal" | "bold") || value.parse::<u16>().is_ok(),
+            _ => !value.is_empty(),
+        })
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect()
+}
+
+/// Whether a `text-shadow` is one the image decoder draws: up to 16 layers, none blurred. A picture
+/// with another one would be refused whole.
+fn sharp_shadows(value: &str) -> bool {
+    use lhtml_css::values::{LengthContext, ValueParser, parse_text_shadow_list};
+    if value == "inherit" {
+        return true;
+    }
+    let values = lhtml_css::syntax::parse_component_values(value);
+    let mut parser = ValueParser::new(&values);
+    let lengths = LengthContext {
+        font_metrics: &Default::default,
+        font_size: 16.,
+        root_font_size: 16.,
+        line_height: lhtml_css::values::LineUnit::Px(16.),
+        viewport_width: 16.,
+        viewport_height: 16.,
+    };
+    parse_text_shadow_list(&mut parser).is_some_and(|layers| {
+        parser.is_exhausted()
+            && value.len() <= 4096
+            && layers.len() <= 16
+            && layers.iter().all(|layer| layer.compute(&lengths).blur == 0.)
+    })
+}
+
+/// Whether a `stroke-dasharray` is `none` or a list of numbers, pixels and percentages.
+fn dashes(value: &str) -> bool {
+    let length = |token: &str| {
+        let number = token.trim_end_matches("px").trim_end_matches('%');
+        number.parse::<f32>().is_ok_and(|n| n.is_finite() && n >= 0.)
+    };
+    matches!(value, "none" | "inherit")
+        || value.split(',').all(|group| {
+            let mut tokens = group.split_ascii_whitespace().peekable();
+            tokens.peek().is_some() && tokens.all(length)
+        })
 }
 
 /// Whether a `preserveAspectRatio` value is an alignment and an optional `meet` or `slice`.
@@ -73,7 +130,7 @@ fn viewport_size(natural: lhtml_image::svg::NaturalSize, style: Option<&Arc<lhtm
 pub(super) fn project_images(session: &mut DocumentSession) {
     // The unfiltered projection was charged to the load budget at discovery.
     // Drop the prior snapshots before rebuilding, including shared images.
-    session.svg_regions.clear();
+    session.elements.svg_regions.clear();
     for &(node, _, _) in &session.svg_nodes {
         if let Some(info) = session.images.0.remove(&node) {
             session.image_resources.remove(&info.url);
@@ -89,7 +146,7 @@ pub(super) fn project_images(session: &mut DocumentSession) {
         };
         let (width, height) = size.resolve((300., 150.));
         let regions = svg_regions(doc, node, styles, states, [width, height], &sheet, &transforms);
-        session.svg_regions.insert(node, regions);
+        session.elements.svg_regions.insert(node, regions);
         let hash = lhtml_display_list::Fingerprint::of(&bytes);
         let resource = Resource {
             url: Url::parse(&format!("urn:sha256:{}", hash.to_hex())).unwrap(),
@@ -104,7 +161,7 @@ pub(super) fn project_images(session: &mut DocumentSession) {
                 width,
                 height,
                 svg: Some(size),
-                embedded_svg: true,
+                embedded_svg: false,
                 inline_svg: true,
                 orientation: 1,
                 media_type: resource.media_type.clone(),
@@ -160,21 +217,32 @@ fn project_svg(
                 }
                 // An element's own `style` beats every sheet; the root takes only its
                 // paint and font from it (its box is laid out by the page).
-                if *key == "clip-path" || node != root || PAINT.contains(key) || FONT.contains(key) {
-                    value = doc
-                        .attr(node, "style")
-                        .and_then(|style| {
-                            style
-                                .split(';')
-                                .rev()
-                                .filter_map(|d| d.split_once(':'))
-                                .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
-                                .map(|(_, v)| v.trim())
-                        })
-                        .or(value);
+                let own;
+                if (*key == "clip-path" || node != root || PAINT.contains(key) || FONT.contains(key))
+                    && let Some(style) = doc.attr(node, "style")
+                {
+                    own = style
+                        .split(';')
+                        .rev()
+                        .filter_map(|d| d.split_once(':'))
+                        .find_map(|(k, v)| {
+                            let (k, v) = (k.trim(), v.trim());
+                            if k.eq_ignore_ascii_case(key) {
+                                Some(Cow::Borrowed(v))
+                            } else if k.eq_ignore_ascii_case("font") && FONT.contains(key) {
+                                let mut parts = font_longhands(v).into_iter();
+                                parts.find(|(part, _)| part == key).map(|(_, v)| Cow::Owned(v))
+                            } else {
+                                None
+                            }
+                        });
+                    value = own.as_deref().or(value);
                 }
                 // One the decoder cannot read would refuse the image: the default stands.
-                if *key == "preserveAspectRatio" && !value.is_some_and(aspect_ratio) {
+                if *key == "preserveAspectRatio" && !value.is_some_and(aspect_ratio)
+                    || *key == "text-shadow" && !value.is_some_and(sharp_shadows)
+                    || *key == "stroke-dasharray" && !value.is_some_and(dashes)
+                {
                     continue;
                 }
                 if let Some(value) = value {
@@ -278,7 +346,7 @@ fn project_svg(
         &["width", "height", "viewBox", "preserveAspectRatio"],
         &servers,
     )?;
-    const FONT: [&str; 4] = ["font-size", "font-family", "font-weight", "text-anchor"];
+    const FONT: [&str; 5] = ["font-size", "font-family", "font-weight", "text-anchor", "text-shadow"];
     // Collect definitions before projecting paint, including forward references.
     const MAX_DEPTH: usize = 32;
     let children = |parent| {
@@ -405,7 +473,7 @@ fn project_svg(
         }
     }
     let attributes = |xml: &mut String, node, keys: &[&str]| attributes(xml, node, keys, &servers);
-    const PAINT: [&str; 8] = [
+    const PAINT: [&str; 9] = [
         "clip-path",
         "filter",
         "fill",
@@ -413,6 +481,7 @@ fn project_svg(
         "stroke",
         "stroke-width",
         "stroke-opacity",
+        "stroke-dasharray",
         "opacity",
     ];
     const SHAPES: [(&str, &[&str]); 9] = [
@@ -420,8 +489,8 @@ fn project_svg(
         ("rect", &["x", "y", "width", "height", "rx"]),
         ("circle", &["cx", "cy", "r"]),
         ("ellipse", &["cx", "cy", "rx", "ry"]),
-        ("line", &["x1", "y1", "x2", "y2", "stroke-dasharray"]),
-        ("path", &["d", "fill-rule", "stroke-linecap", "stroke-dasharray"]),
+        ("line", &["x1", "y1", "x2", "y2"]),
+        ("path", &["d", "fill-rule", "stroke-linecap"]),
         ("polyline", &["points"]),
         ("polygon", &["points"]),
         ("text", &["x", "y", "dx", "dy"]),
@@ -550,32 +619,44 @@ pub(crate) struct SvgRegion {
     /// The clip of the nested `svg` viewports around it, in box pixels
     /// (left, top, right, bottom).
     clip: Option<[f32; 4]>,
+    /// The `clip-path`s around it, each the shapes that show, in box pixels.
+    clip_paths: Vec<ClipShapes>,
+}
+
+type ClipShapes = std::sync::Arc<Vec<Vec<lhtml_image::svg::Subpath>>>;
+
+/// Whether a filled outline has a point inside.
+fn fills(subpaths: &[lhtml_image::svg::Subpath], evenodd: bool, x: f32, y: f32) -> bool {
+    let mut winding = 0i32;
+    let mut crossings = 0u32;
+    for (points, _) in subpaths {
+        // filling closes every subpath
+        for (i, a) in points.iter().enumerate() {
+            let b = points[(i + 1) % points.len()];
+            if (a[1] <= y) != (b[1] <= y) {
+                let t = (y - a[1]) / (b[1] - a[1]);
+                if x < a[0] + t * (b[0] - a[0]) {
+                    crossings += 1;
+                    winding += if b[1] > a[1] { 1 } else { -1 };
+                }
+            }
+        }
+    }
+    if evenodd { crossings % 2 == 1 } else { winding != 0 }
 }
 
 impl SvgRegion {
     fn contains(&self, x: f32, y: f32) -> bool {
-        if self.clip.is_some_and(|[l, t, r, b]| x < l || x >= r || y < t || y >= b) {
+        if self.clip.is_some_and(|[l, t, r, b]| x < l || x >= r || y < t || y >= b)
+            || !self
+                .clip_paths
+                .iter()
+                .all(|shapes| shapes.iter().any(|s| fills(s, false, x, y)))
+        {
             return false;
         }
-        if self.fill {
-            let mut winding = 0i32;
-            let mut crossings = 0u32;
-            for (points, _) in &self.subpaths {
-                // filling closes every subpath
-                for (i, a) in points.iter().enumerate() {
-                    let b = points[(i + 1) % points.len()];
-                    if (a[1] <= y) != (b[1] <= y) {
-                        let t = (y - a[1]) / (b[1] - a[1]);
-                        if x < a[0] + t * (b[0] - a[0]) {
-                            crossings += 1;
-                            winding += if b[1] > a[1] { 1 } else { -1 };
-                        }
-                    }
-                }
-            }
-            if if self.evenodd { crossings % 2 == 1 } else { winding != 0 } {
-                return true;
-            }
+        if self.fill && fills(&self.subpaths, self.evenodd, x, y) {
+            return true;
         }
         self.stroke > 0.
             && self.subpaths.iter().any(|(points, closed)| {
@@ -642,7 +723,7 @@ fn svg_regions(
 ) -> Vec<SvgRegion> {
     use lhtml_css::properties::{PointerEvents, Visibility};
     // an element's own value: its `style` beats the sheets, which beat the attribute
-    let own = |node: NodeId, key: &str| -> Option<String> {
+    let written = |node: NodeId, key: &str| -> Option<String> {
         doc.attr(node, "style")
             .and_then(|style| {
                 style
@@ -654,8 +735,9 @@ fn svg_regions(
             })
             .or_else(|| svg_style_value(sheet, doc, node, key, Some(states)))
             .or_else(|| doc.attr(node, key))
-            .map(|v| v.trim().trim_end_matches("!important").trim().to_ascii_lowercase())
+            .map(|v| v.trim().trim_end_matches("!important").trim().to_owned())
     };
+    let own = |node: NodeId, key: &str| written(node, key).map(|v| v.to_ascii_lowercase());
     let merge = |node: NodeId, p: HitPaint| -> HitPaint {
         let mut p = p;
         if let Some(v) = own(node, "fill") {
@@ -725,11 +807,48 @@ fn svg_regions(
         styles: &'a StyleMap,
         size: [f32; 2],
         clip: Option<[f32; 4]>,
+        clip_paths: Vec<ClipShapes>,
         out: Vec<SvgRegion>,
         points: usize,
         /// Elements walked: groups of `use`s that name each other would multiply.
         visits: usize,
         target: &'a Target<'a>,
+        /// The `clipPath` element that an element names.
+        clipper: &'a Target<'a>,
+    }
+    /// Goes inside an element's `clip-path`, with the shapes the SVG renderer knows in one: how
+    /// many were around it.
+    fn enter_clip(w: &mut Walk<'_>, node: NodeId, ts: Matrix) -> usize {
+        let around = w.clip_paths.len();
+        if let Some(clipper) = (w.clipper)(node) {
+            let ts = concat(ts, (w.transform)(clipper));
+            let mut shapes = Vec::new();
+            for child in w.doc.children(clipper) {
+                w.visits += 1;
+                let Some(e) = w.doc.element(child).filter(|e| {
+                    e.name.ns == lhtml_dom::Namespace::Svg && matches!(e.name.local.as_str(), "rect" | "path")
+                }) else {
+                    continue;
+                };
+                if w.visits > MAX_REGION_VISITS || w.points > MAX_REGION_POINTS {
+                    break;
+                }
+                if let Some(outline) = lhtml_image::svg::outline(e, w.size) {
+                    w.points += outline.iter().map(|(p, _)| p.len()).sum::<usize>();
+                    shapes.push(mapped(outline, concat(ts, (w.transform)(child))));
+                }
+            }
+            w.clip_paths.push(shapes.into());
+        }
+        around
+    }
+    fn mapped(subpaths: Vec<lhtml_image::svg::Subpath>, ts: Matrix) -> Vec<lhtml_image::svg::Subpath> {
+        let map = |[x, y]: [f32; 2]| [ts[0] * x + ts[2] * y + ts[4], ts[1] * x + ts[3] * y + ts[5]];
+        subpaths
+            .into_iter()
+            .filter(|(p, _)| !p.is_empty())
+            .map(|(p, closed)| (p.into_iter().map(map).collect(), closed))
+            .collect()
     }
     /// What of an element takes the pointer: its fill area, its stroke.
     fn takes(p: HitPaint) -> (bool, bool) {
@@ -787,12 +906,7 @@ fn svg_regions(
         if w.points > MAX_REGION_POINTS {
             return;
         }
-        let map = |[x, y]: [f32; 2]| [ts[0] * x + ts[2] * y + ts[4], ts[1] * x + ts[3] * y + ts[5]];
-        let subpaths: Vec<_> = subpaths
-            .into_iter()
-            .filter(|(p, _)| !p.is_empty())
-            .map(|(p, closed)| (p.into_iter().map(map).collect(), closed))
-            .collect();
+        let subpaths = mapped(subpaths, ts);
         let scale = (ts[0] * ts[3] - ts[1] * ts[2]).abs().sqrt();
         w.out.push(SvgRegion {
             node,
@@ -801,6 +915,7 @@ fn svg_regions(
             evenodd: p.evenodd,
             stroke: if stroke { (p.width * scale / 2.).max(0.5) } else { 0. },
             clip: w.clip,
+            clip_paths: w.clip_paths.clone(),
         });
     }
     fn walk(w: &mut Walk<'_>, parent: NodeId, ts: Matrix, p: HitPaint, owner: Option<NodeId>, depth: usize) {
@@ -825,8 +940,16 @@ fn svg_regions(
             let q = (w.merge)(node, p);
             let t = concat(ts, (w.transform)(node));
             match tag {
-                "g" => walk(w, node, t, q, owner, depth + 1),
-                "text" => add_text(w, owner, node, t, q),
+                "g" => {
+                    let around = enter_clip(w, node, t);
+                    walk(w, node, t, q, owner, depth + 1);
+                    w.clip_paths.truncate(around);
+                }
+                "text" => {
+                    let around = enter_clip(w, node, t);
+                    add_text(w, owner, node, t, q);
+                    w.clip_paths.truncate(around);
+                }
                 "svg" => {
                     // a nested svg: its own viewport at x/y, clipped unless overflow shows
                     let [x, y, width, height] = nested_viewport(w.doc, node, w.size);
@@ -849,9 +972,12 @@ fn svg_regions(
                             None => [l, tp, r, b],
                         });
                     }
+                    w.size = [width, height];
+                    let around = enter_clip(w, node, at);
                     w.size = size;
                     walk(w, node, concat(at, map), q, owner, depth + 1);
                     (w.size, w.clip) = saved;
+                    w.clip_paths.truncate(around);
                 }
                 "use" => {
                     let Some(target) = (w.target)(node) else {
@@ -867,6 +993,8 @@ fn svg_regions(
                     let instance = owner.unwrap_or(node);
                     let r = (w.merge)(target, q);
                     let rt = concat(t, (w.transform)(target));
+                    let around = enter_clip(w, node, t);
+                    enter_clip(w, target, rt);
                     match w.doc.element(target).map(|e| e.name.local.as_str()) {
                         Some("g") => walk(w, target, rt, r, Some(instance), depth + 1),
                         Some("rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path") => {
@@ -874,9 +1002,12 @@ fn svg_regions(
                         }
                         _ => {}
                     }
+                    w.clip_paths.truncate(around);
                 }
                 "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path" => {
-                    add(w, owner.unwrap_or(node), node, t, q)
+                    let around = enter_clip(w, node, t);
+                    add(w, owner.unwrap_or(node), node, t, q);
+                    w.clip_paths.truncate(around);
                 }
                 _ => {}
             }
@@ -891,10 +1022,21 @@ fn svg_regions(
         styles,
         size,
         clip: None,
+        clip_paths: Vec::new(),
         out: Vec::new(),
         points: 0,
         visits: 0,
         target: &|node| transforms.use_target(node),
+        clipper: &|node| {
+            let value = written(node, "clip-path")?;
+            let clipper = transforms.by_id(value.strip_prefix("url(#")?.strip_suffix(')')?)?;
+            // the picture knows only those in `defs`
+            let is = |node, tag| {
+                doc.element(node)
+                    .is_some_and(|e| e.name.ns == lhtml_dom::Namespace::Svg && e.name.local == tag)
+            };
+            (is(clipper, "clipPath") && is(doc.parent(clipper)?, "defs")).then_some(clipper)
+        },
     };
     let p = merge(root, start);
     walk(&mut w, root, base, p, None, 0);
@@ -1061,10 +1203,15 @@ fn svg_style_rules(doc: &Document, root: NodeId, states: Option<&lhtml_css::Elem
         let declarations = body
             .split(';')
             .filter_map(|d| d.split_once(':'))
-            .map(|(k, v)| {
+            .flat_map(|(k, v)| {
                 let v = v.trim();
                 let v = v.strip_suffix("!important").map_or(v, str::trim_end);
-                (k.trim().to_ascii_lowercase(), v.to_string())
+                let k = k.trim().to_ascii_lowercase();
+                if k == "font" {
+                    font_longhands(v)
+                } else {
+                    vec![(k, v.to_string())]
+                }
             })
             .filter(|(k, v)| !k.is_empty() && !v.is_empty())
             .collect();
@@ -1964,6 +2111,7 @@ impl<'p> Loading<'p> {
                 self.discover(base, reference, Target::StyleImage(slot.clone()), initiator);
             }
         }
+        let path = slot.path.clone();
         slot.path.push(usize::MAX);
         self.sheets.insert(
             slot.path,
@@ -1971,6 +2119,7 @@ impl<'p> Loading<'p> {
                 shadow_host: slot.shadow_host,
                 initiator: initiator.clone(),
                 sheet,
+                path,
                 media: slot.media,
             },
         );
@@ -2176,6 +2325,12 @@ impl<'p> Loading<'p> {
                     Some(data) => {
                         let rule = &load.rule;
                         let font = lhtml_text::WebFont {
+                            overrides: lhtml_text::MetricOverrides {
+                                ascent: rule.ascent_override,
+                                descent: rule.descent_override,
+                                line_gap: rule.line_gap_override,
+                                scale: rule.size_adjust,
+                            },
                             family: rule.family.clone(),
                             data: Arc::new(data),
                             weight: rule.weight,
@@ -2339,7 +2494,15 @@ impl<'p> Loading<'p> {
         let mut sources = BTreeMap::new();
         for entry in session.sheets.iter().filter(|entry| applies(entry, &media)) {
             for (name, url) in &entry.sheet.font_sources {
-                if needed.contains(name) {
+                // A raw OS/2 x-height would bypass size-adjust. Let the
+                // matched instance provide its scaled aspect in that case.
+                if needed.contains(name)
+                    && !entry
+                        .sheet
+                        .font_faces
+                        .iter()
+                        .any(|f| f.family == *name && f.size_adjust != 1.)
+                {
                     sources
                         .entry(name.clone())
                         .and_modify(|value| *value = None)

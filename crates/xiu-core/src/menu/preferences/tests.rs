@@ -67,10 +67,10 @@ fn a_setting_is_read_as_its_name_and_value_without_the_padding() {
         }
         assert_eq!(n, count);
     };
-    check(&ui, 12);
+    check(&ui, 14);
     let rows = &ui.prefs.menu.items;
     assert_eq!(rows[5].spoken.value.as_deref(), Some("System"));
-    assert_eq!(rows[8].spoken.checked, Some(true));
+    assert_eq!(rows[9].spoken.checked, Some(true));
     let main = ui.prefs.stage();
     ui.choose(Details, false);
     check(&ui, 6);
@@ -96,8 +96,8 @@ fn keyboard_traverses_the_sections_and_escapes_one_level_at_a_time() {
     assert_eq!(ui.prefs.menu.title_lines[0], "Sessions & Preferences");
     assert_eq!(ui.prefs.menu.focus, 0);
     for field in [
-        Details, Name, Url, Program, Folder, Layout, Scheme, Scrollback, Bell, Default, Startup,
-        Keyboard, New, Delete, Done,
+        Details, Name, Url, Program, Folder, Layout, Scheme, Ground, Scrollback, Bell, Default,
+        Startup, Tabs, Keyboard, New, Delete, Done,
     ] {
         let menu = &ui.prefs.menu;
         assert_eq!(menu.items[menu.focus].action, Action::Preference(field));
@@ -120,6 +120,45 @@ fn keyboard_traverses_the_sections_and_escapes_one_level_at_a_time() {
     ui.press(MenuKey::End);
     assert_eq!(ui.press(MenuKey::Enter), Flow::Close);
     assert_eq!(ui.press(MenuKey::Escape), Flow::Close);
+}
+
+#[test]
+fn the_place_of_the_row_is_a_setting_of_the_window_and_follows_the_command() {
+    let mut ui = Screen::new();
+    let shown = |ui: &Screen| {
+        let rows = &ui.prefs.menu.items;
+        let row = rows.iter().find(|r| r.id == "window.tabs").unwrap();
+        assert_eq!(row.name(), "Row of tabs");
+        row.spoken.value.clone().unwrap()
+    };
+    assert_eq!(shown(&ui), "bottom");
+    ui.choose(Tabs, false);
+    assert_eq!(
+        (shown(&ui).as_str(), ui.shell.row_at()),
+        ("top", RowAt::Top)
+    );
+    assert_eq!(ui.shell.take_row_at_change(), Some(RowAt::Top));
+    let focus = |ui: &Screen| ui.prefs.menu.items[ui.prefs.menu.focus].id;
+    assert_eq!(focus(&ui), "window.tabs");
+    ui.choose(Tabs, true);
+    assert_eq!(shown(&ui), "bottom");
+    assert_eq!(ui.shell.take_profile_change(), None);
+    // The command changes it while the panel is open: the keys stay where they are.
+    ui.press(MenuKey::Up);
+    ui.shell.choose_row_at(RowAt::Top);
+    assert!(!ui.prefs.refresh(&ui.shell));
+    assert_eq!(
+        (shown(&ui).as_str(), focus(&ui)),
+        ("top", "profile.startup")
+    );
+    // Nothing that is being typed is lost for it.
+    ui.choose(Folder, false);
+    ui.prefs.insert("draft");
+    ui.shell.choose_row_at(RowAt::Bottom);
+    ui.prefs.refresh(&ui.shell);
+    assert_eq!(ui.text(), "draft");
+    ui.press(MenuKey::Escape);
+    assert_eq!(shown(&ui), "bottom");
 }
 
 #[test]
@@ -208,6 +247,72 @@ fn profile_details_edit_only_the_chosen_fonts_and_return_to_the_picker() {
     assert_eq!(ui.prefs.menu.title_lines[0], "Sessions & Preferences");
     assert_eq!(ui.prefs.menu.focus, 0);
     assert_eq!(ui.press(MenuKey::Escape), Flow::Close);
+}
+
+#[test]
+fn the_see_through_panel_changes_the_window_and_one_profile_and_says_why_not() {
+    let mut ui = Screen::new();
+    let value = |ui: &Screen, field| {
+        let mut rows = ui.prefs.menu.items.iter();
+        let row = rows
+            .find(|row| row.action == Action::Preference(field))
+            .unwrap();
+        row.spoken.value.clone().unwrap()
+    };
+    assert_eq!(value(&ui, Ground), "100 % (solid)");
+    let main = ui.prefs.stage();
+    ui.choose(Ground, false);
+    assert_ne!(ui.prefs.stage(), main);
+    assert_eq!(ui.shell.take_opacity_change(), None);
+    // Left is less, Right is more, and past an end it goes on at the other
+    ui.choose(Opacity, true);
+    ui.choose(Opacity, true);
+    assert_eq!(value(&ui, Opacity), "90 %");
+    ui.choose(Opacity, false);
+    assert_eq!(value(&ui, Opacity), "95 %");
+    ui.choose(Cells, false);
+    ui.choose(Blur, false);
+    assert_eq!(
+        ui.shell.take_opacity_change().as_deref(),
+        Some("95 cells blur")
+    );
+    ui.choose(Opacity, false);
+    ui.choose(Opacity, false);
+    assert_eq!(value(&ui, Opacity), "30 %");
+    ui.choose(Opacity, true);
+    assert_eq!(value(&ui, Opacity), "100 % (solid)");
+    // the profile follows the window until it has a value of its own
+    assert_eq!(value(&ui, ProfileOpacity), "Window");
+    for (reverse, expected, kept) in [
+        (true, "100 % (solid)", Some(100)),
+        (true, "95 %", Some(95)),
+        (false, "100 % (solid)", Some(100)),
+        (false, "Window", None),
+        (false, "30 %", Some(30)),
+    ] {
+        ui.choose(ProfileOpacity, reverse);
+        assert_eq!(value(&ui, ProfileOpacity), expected);
+        assert_eq!(ui.shell.profiles().get("default").unwrap().opacity, kept);
+    }
+    // what the system does not do is said, and follows it while the panel is open
+    assert!(ui.prefs.menu.title_lines[1].contains("Left and Right"));
+    ui.shell
+        .set_opacity_limits(Some("no compositor runs"), Some("not here"));
+    assert!(!ui.prefs.refresh(&ui.shell));
+    assert_eq!(
+        ui.prefs.menu.title_lines[1],
+        "The window stays solid: no compositor runs"
+    );
+    assert_eq!(value(&ui, Blur), "On   ·   not here");
+    ui.press(MenuKey::Escape);
+    assert_eq!(ui.prefs.stage(), main);
+    assert_eq!(value(&ui, Ground), "30 %");
+    // what the command asks to know whether a reason is due
+    for (value, asked) in [("100", false), ("60", true), ("-", false)] {
+        let args = ["set", "default", "opacity", value].map(String::from);
+        ui.shell.profile_command(&args).unwrap();
+        assert_eq!(ui.shell.see_through_profile(), asked, "{value}");
+    }
 }
 
 #[test]

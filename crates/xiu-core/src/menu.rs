@@ -56,6 +56,9 @@ pub enum Action {
     KeepTab,
     Root,
     NewTab,
+    /// Of the tab that the menu is about ([`Menu::of_tab`]).
+    RenameTab,
+    CloseTab,
     Preferences,
     Preference(preferences::Field),
     ToggleText,
@@ -137,6 +140,10 @@ pub struct Menu {
     pub identity: Identity,
     /// Device pixels at the press that opened a context menu.
     pub at: Option<(u32, u32)>,
+    /// Whether `at` is the lower edge of the pop-up: it opens upwards.
+    pub above: bool,
+    /// The tab whose block in the row this is the menu of.
+    pub of_tab: Option<u64>,
     pub title_lines: Vec<String>,
     pub items: Vec<MenuItem>,
     pub focus: usize,
@@ -239,6 +246,8 @@ impl Menu {
         Self {
             identity,
             at: None,
+            above: false,
+            of_tab: None,
             title_lines,
             items,
             default: focus,
@@ -278,6 +287,28 @@ pub fn window_menu() -> Menu {
         ],
         0,
     )
+}
+
+/// The menu of a tab in the row: over its rows `lines` with what the row has no room for. λ has no name to
+/// give and does not close.
+pub fn tab_menu(tab: u64, lines: Vec<String>) -> Menu {
+    let item = |id, label, action| MenuItem::new(id, label, Scope::Tab, action);
+    let mut items = Vec::new();
+    if tab != 0 {
+        items.push(item("xiu.tab.rename", "Rename…", Action::RenameTab));
+        let mut close = item("xiu.tab.close", "Close tab", Action::CloseTab);
+        close.capability = Some(Capability::Close);
+        items.push(close);
+    }
+    items.push(MenuItem::new(
+        "xiu.sessions.new",
+        "New tab…",
+        Scope::Window,
+        Action::NewTab,
+    ));
+    let mut menu = Menu::new(Identity::Menu, lines, items, 0);
+    menu.of_tab = Some(tab);
+    menu
 }
 
 /// One command per line, in the same order as the caller's command list.
@@ -574,6 +605,11 @@ impl Rect {
 pub enum Anchor {
     Center,
     Below {
+        x: u32,
+        y: u32,
+    },
+    /// With its lower edge at `y`: what opens from the bottom of the window.
+    Above {
         x: u32,
         y: u32,
     },
@@ -910,6 +946,7 @@ fn place(
     let (x, y) = match anchor {
         Anchor::Center => ((vw - panel_w) / 2, (vh - panel_h) / 2),
         Anchor::Below { x, y } => (x.min(vw - panel_w), y.min(vh - panel_h)),
+        Anchor::Above { x, y } => (x.min(vw - panel_w), y.min(vh).saturating_sub(panel_h)),
         Anchor::Beside { panel, row } => {
             // About one column lies on the parent's edge, so that the chain reads as one.
             let lap = cw.min(panel.width / 2);
@@ -1423,6 +1460,29 @@ mod tests {
         );
         assert!(g.rows.len() < 6 && g.panel.height <= 100);
         assert!(g.parent.as_deref().unwrap().panel.height <= 100);
+    }
+
+    #[test]
+    fn a_menu_of_the_row_ends_where_it_is_told_to_and_stays_in_the_window() {
+        let m = tab_menu(3, vec!["shell://".into(), "running".into()]);
+        let at = |x, y, viewport| layout(&m, viewport, CELL, 1., Anchor::Above { x, y }, |_| 1);
+        let g = at(40, 580, (900, 600));
+        assert_eq!((g.panel.x, g.panel.y + g.panel.height), (40, 580));
+        assert_eq!(g.title_text, ["shell://", "running"]);
+        let g = at(890, 580, (900, 600));
+        assert_eq!(g.panel.x + g.panel.width, 900);
+        // No room above: from the window's upper edge, and never out of it.
+        let g = at(40, 60, (900, 600));
+        assert_eq!(g.panel.y, 0);
+        assert!(at(0, 9999, (900, 90)).panel.height <= 90);
+        // λ keeps its name and stays open.
+        let actions = |m: &Menu| m.items.iter().map(|i| i.action).collect::<Vec<_>>();
+        assert_eq!(
+            actions(&m),
+            [Action::RenameTab, Action::CloseTab, Action::NewTab]
+        );
+        assert_eq!(actions(&tab_menu(0, vec![])), [Action::NewTab]);
+        assert_eq!(m.of_tab, Some(3));
     }
 
     #[test]

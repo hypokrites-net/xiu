@@ -1,8 +1,10 @@
-//! The row of tabs and the address bar stay on the window when the console tilts. The row is drawn as a status
-//! line with arrows: λ at the far left, a block for each tab, and at the right the blocks that plug-ins of the
-//! window fill. Keep only hit rectangles and stable ids after drawing, never session text.
-use super::{CellSize, Face, Labels, Rect};
-use xiu_core::controls::Stop;
+//! The row of tabs stays on the window when the console tilts. It is drawn as a status line with arrows: λ at the
+//! far left, a block for each tab, a button for a new one, and at the right the blocks that plug-ins of the window
+//! fill. While an address is typed its line covers the row, with the suggestions beside it. What the window has to
+//! say, and what a block has no room for, stands on lines of their own over the text, only as long as there is
+//! something to say. Keep only hit rectangles and stable ids after drawing, never session text.
+use super::{CellSize, Face, Labels, Rect, edge_px, grown};
+use xiu_core::controls::{RowAt, Stop};
 use xiu_core::grid::margins;
 use xiu_scheme::Theme;
 use xiu_term::width::Widths;
@@ -22,6 +24,10 @@ const NAME_CELLS: [u32; 10] = [20, 16, 12, 8, 6, 4, 3, 2, 1, 0];
 const TEXT_CELLS: u32 = 32;
 /// λ between two blanks, and its arrow.
 const ROOT_CELLS: u32 = 4;
+/// The button for a new tab: + between two blanks.
+const NEW_CELLS: u32 = 3;
+/// The most suggestions that are shown at once.
+const SUGGESTIONS: usize = 8;
 
 #[derive(Clone, Copy)]
 pub struct TabLabel<'a> {
@@ -121,13 +127,23 @@ pub struct RowBlock<'a> {
     pub items: &'a [RowItem<'a>],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct TabBars<'a> {
     /// Children in command order. The line shell always has its own λ button.
     pub tabs: &'a [TabLabel<'a>],
     pub active: u64,
-    /// A prompt or a launch refusal takes priority over transient previews.
+    /// The line in which an address or a name is typed. It covers the row, and nothing else is told meanwhile.
+    pub address: Option<&'a str>,
+    /// What the line can be completed to, and the one that is chosen.
+    pub suggestions: &'a [&'a str],
+    pub chosen: Option<usize>,
+    /// What the window has to say, on a line beside the row. It takes priority over transient previews.
     pub message: Option<&'a str>,
+    /// What a key has just set ([`super::Widgets::sign`]), on a line of its own beside the message, which it never
+    /// takes the place of.
+    pub sign: Option<&'a str>,
+    /// What a block of the row has no room for, on a line at that block.
+    pub hint: Option<(Stop, &'a str)>,
     /// Where the keys stand, whichever tab is selected.
     pub focus: Option<Stop>,
     /// The blocks at the right of the row, from left to right. Tabs come first: these give way to them.
@@ -168,10 +184,12 @@ impl Tone {
 #[derive(Clone, Copy)]
 pub(super) struct RowColours {
     bar: Rgb,
-    /// A tab that is not selected: its number and thin arrow, its name, and a state that is a warning.
+    /// A tab that is not selected: its number and thin arrow, its name, and a state that is a warning or that
+    /// waits for something.
     number: Rgb,
     name: Rgb,
     warn: Rgb,
+    wait: Rgb,
     /// The selected tab's block, with its number and its name.
     select: Rgb,
     select_number: Rgb,
@@ -195,6 +213,7 @@ const CLASSIC: RowColours = RowColours {
     number: [148, 148, 148],
     name: [175, 175, 0],
     warn: [255, 110, 100],
+    wait: [255, 175, 0],
     select: [0, 118, 156],
     select_number: [225, 243, 255],
     select_name: [255, 255, 255],
@@ -224,6 +243,7 @@ const VIVID: RowColours = RowColours {
     number: [147, 161, 161],
     name: [95, 215, 215],
     warn: [255, 110, 100],
+    wait: [255, 215, 0],
     select: [0, 112, 235],
     select_number: [255, 255, 255],
     select_name: [255, 255, 255],
@@ -253,6 +273,7 @@ const CONTRAST: RowColours = RowColours {
     number: [255; 3],
     name: [255; 3],
     warn: [255; 3],
+    wait: [255; 3],
     select: [255; 3],
     select_number: [0; 3],
     select_name: [0; 3],
@@ -311,11 +332,61 @@ fn cells(text: &str, most: u32) -> u32 {
     cols
 }
 
-fn warning(state: &str) -> bool {
-    matches!(
-        state,
-        "key changed" | "key refused" | "check key" | "SSH error"
-    )
+/// `text` on at most `most` cells. What is left out has … in its place.
+fn cut(text: &str, most: u32) -> std::borrow::Cow<'_, str> {
+    if cells(text, u32::MAX) <= most {
+        return text.into();
+    }
+    let widths = Widths::default();
+    let mut left = most.saturating_sub(1);
+    let mut kept = String::new();
+    for (_, label, _) in xiu_core::text::cells(text) {
+        let Some(rest) = left.checked_sub(widths.cluster_width(label) as u32) else {
+            break;
+        };
+        left = rest;
+        kept.push_str(label);
+    }
+    (kept + "…").into()
+}
+
+/// What a tab that does not just run shows in its block, before the word for it and also when the names are gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sign {
+    Ended,
+    Waits,
+    Asks,
+    Warning,
+}
+
+impl Sign {
+    fn of(state: &str) -> Option<Self> {
+        Some(match state {
+            "running" => return None,
+            "ended" => Self::Ended,
+            "verifying" => Self::Waits,
+            "asks" | "check key" => Self::Asks,
+            _ => Self::Warning,
+        })
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Ended => "■",
+            Self::Waits => "…",
+            Self::Asks => "?",
+            Self::Warning => "!",
+        }
+    }
+
+    /// Its colour on the bar.
+    fn ink(self, row: &RowColours) -> Rgb {
+        match self {
+            Self::Ended => row.number,
+            Self::Waits | Self::Asks => row.wait,
+            Self::Warning => row.warn,
+        }
+    }
 }
 
 /// What a tab's block holds, in cells: its number, and with room a thin arrow, the mark of an SSH tab, the name,
@@ -326,7 +397,7 @@ struct Shape {
     named: bool,
     remote: bool,
     name: u32,
-    /// The state's cells: one for the `!` that stands for a warning when the names are gone.
+    /// The state's cells: its sign, a blank and the word, or the sign alone when the names are gone.
     state: u32,
 }
 
@@ -336,8 +407,8 @@ impl Shape {
         let remote = tab.place == Place::RemoteNamed;
         let state = match tab.state {
             "running" => 0,
-            state if limit == 0 => u32::from(warning(state)),
-            state => cells(state, TEXT_CELLS),
+            _ if limit == 0 => 1,
+            state => 2 + cells(state, TEXT_CELLS),
         };
         Self {
             number,
@@ -409,8 +480,15 @@ pub fn right_floor(blocks: &[RowBlock<'_>], cells: u32) -> Option<u8> {
 #[derive(Clone, Default)]
 pub struct TabHits {
     strip: Rect,
-    address: Rect,
+    /// The line of an address covers the row: nothing of the row is seen or clicked.
+    covered: bool,
+    /// The suggestions that are shown, by their number.
+    list: Vec<(usize, Rect)>,
+    message: Rect,
+    sign: Rect,
+    hint: Rect,
     root: Rect,
+    new: Rect,
     first: usize,
     buttons: Vec<(u64, Rect)>,
     /// The most cells of a name in this row.
@@ -423,33 +501,112 @@ pub struct TabHits {
 }
 
 impl TabHits {
-    pub fn new(size: (u32, u32), cell: CellSize, scale: f64, bars: TabBars<'_>) -> Self {
+    pub fn new(size: (u32, u32), cell: CellSize, scale: f64, at: RowAt, bars: TabBars<'_>) -> Self {
         let mut hits = Self::default();
-        hits.layout(size, cell, margins(scale).top.max(cell.height), bars);
+        hits.layout(size, cell, margins(scale).top.max(cell.height), at, bars);
         hits
     }
 
+    /// `top` is where the title strip ends.
     pub(super) fn layout(
         &mut self,
         (w, h): (u32, u32),
         cell: CellSize,
         top: u32,
+        at: RowAt,
         bars: TabBars<'_>,
     ) {
         let top = top.min(h);
+        let height = cell.height.min(h - top);
         self.strip = Rect {
             x: 0,
-            y: top,
+            y: match at {
+                RowAt::Bottom => h - height,
+                RowAt::Top => top,
+            },
             width: w,
-            height: cell.height.min(h - top),
+            height,
         };
-        let y = h.saturating_sub(cell.height).max(top + self.strip.height);
-        self.address = Rect {
-            y,
-            height: h - y,
-            ..self.strip
+        self.covered = bars.address.is_some();
+        self.row(w, cell.width.max(1), bars);
+        self.beside((top, h), cell, at, bars);
+    }
+
+    /// What stands beside the row: the suggestions, or what the window and a block have to say.
+    fn beside(&mut self, (top, h): (u32, u32), cell: CellSize, at: RowAt, bars: TabBars<'_>) {
+        self.list.clear();
+        (self.message, self.sign, self.hint) = Default::default();
+        let (col, line, strip) = (cell.width.max(1), cell.height, self.strip);
+        if line == 0 || strip.height < line {
+            return;
+        }
+        let lines = match at {
+            RowAt::Bottom => (strip.y - top) / line,
+            RowAt::Top => (h - strip.y - line) / line,
         };
-        let col = cell.width.max(1);
+        // The line that is `n` lines away from the row.
+        let place = |n: u32, x: u32, width: u32| {
+            (n < lines).then(|| Rect {
+                x,
+                y: match at {
+                    RowAt::Bottom => strip.y - (n + 1) * line,
+                    RowAt::Top => strip.y + (n + 1) * line,
+                },
+                width,
+                height: line,
+            })
+        };
+        let wide = |text: &str| ((cells(text, strip.width / col) + 2) * col).min(strip.width);
+        if self.covered {
+            let shown = bars.suggestions.len().min(SUGGESTIONS).min(lines as usize);
+            // As many as there is room for, moved on as far as the chosen one needs it.
+            let first = bars.chosen.map_or(0, |at| (at + 1).saturating_sub(shown));
+            let names = bars.suggestions.iter().skip(first).take(shown);
+            let width = names.map(|name| wide(name)).max().unwrap_or(0);
+            for i in 0..shown {
+                // They are read from the top on, wherever the row is.
+                let away = match at {
+                    RowAt::Bottom => shown - 1 - i,
+                    RowAt::Top => i,
+                };
+                let place = place(away as u32, 0, width.max((24 * col).min(strip.width)));
+                self.list.extend(place.map(|place| (first + i, place)));
+            }
+            return;
+        }
+        if let Some(text) = bars.message.filter(|text| !text.is_empty()) {
+            let width = wide(text);
+            self.message = place(0, strip.width - width, width).unwrap_or_default();
+        }
+        if let Some(text) = bars.sign {
+            // The message may be a question: the sign is one line further away, or not there without room for both.
+            let width = wide(text);
+            let away = u32::from(self.message.width > 0);
+            self.sign = place(away, strip.width - width, width).unwrap_or_default();
+        }
+        let block = bars.hint.and_then(|(stop, text)| {
+            let block = match stop {
+                Stop::Tab(id) => self.button(id),
+                Stop::NewTab => self.new_tab(),
+                _ => None,
+            };
+            Some((block?, text))
+        });
+        if let Some((block, text)) = block {
+            let width = wide(text);
+            let x = block.x.min(strip.width - width);
+            // What the window says stays where it is: the hint goes over it where both need the same cells.
+            let said = [self.message, self.sign];
+            let free = |at: &Rect| {
+                let mut said = said.iter().filter(|r| r.width > 0 && r.y == at.y);
+                said.all(|r| at.x + at.width <= r.x)
+            };
+            let mut places = (0..3).filter_map(|n| place(n, x, width));
+            self.hint = places.find(free).unwrap_or_default();
+        }
+    }
+
+    fn row(&mut self, w: u32, col: u32, bars: TabBars<'_>) {
         self.root = Rect {
             width: w.min(ROOT_CELLS * col),
             ..self.strip
@@ -462,7 +619,7 @@ impl TabHits {
         };
         self.floor = u16::MAX;
         self.spare = None;
-        let room = (w - self.root.width) / col;
+        let mut room = (w - self.root.width) / col;
         let n = bars.tabs.len();
         let active = bars
             .tabs
@@ -472,6 +629,12 @@ impl TabHits {
         let width = |index: usize, limit| Shape::new(&bars.tabs[index], index, limit).cells();
         // Names give way until the selected tab and both its neighbours fit, λ stays where it is.
         let near = active.saturating_sub(1)..n.min(active + 2);
+        // The button for a new tab has its cells before any name, but not before one of these three.
+        let least: u32 = near.clone().map(|i| width(i, 0)).sum();
+        let button = room >= least + NEW_CELLS;
+        if button {
+            room -= NEW_CELLS;
+        }
         self.limit = NAME_CELLS
             .into_iter()
             .find(|&limit| near.clone().map(|i| width(i, limit)).sum::<u32>() <= room)
@@ -510,6 +673,11 @@ impl TabHits {
             }
             x += width;
         }
+        self.new = Rect {
+            x,
+            width: if button { NEW_CELLS * col } else { 0 },
+            ..self.strip
+        };
         // Tabs come first. The right side keeps what fits beside all of them at their full names.
         if self.limit == NAME_CELLS[0] && end - first == n {
             self.spare = Some(room - used);
@@ -526,6 +694,9 @@ impl TabHits {
     }
 
     pub fn tab_hit(&self, x: f64, y: f64) -> Option<u64> {
+        if self.covered {
+            return None;
+        }
         if self.root.contains((x, y)) {
             return Some(0);
         }
@@ -535,17 +706,43 @@ impl TabHits {
             .map(|(id, _)| *id)
     }
 
+    pub fn new_tab_hit(&self, x: f64, y: f64) -> bool {
+        self.new_tab().is_some_and(|r| r.contains((x, y)))
+    }
+
     pub fn address_hit(&self, x: f64, y: f64) -> bool {
-        self.address.contains((x, y))
+        self.address_rect().contains((x, y))
     }
 
-    /// The strip, for a frame that shows the bars.
+    /// The suggestion there, by its number in [`TabBars::suggestions`].
+    pub fn suggestion_hit(&self, x: f64, y: f64) -> Option<usize> {
+        self.suggestions()
+            .find(|(_, r)| r.contains((x, y)))
+            .map(|(i, _)| i)
+    }
+
+    /// Whether the point is on the row, or on the line that covers it.
+    pub fn row_hit(&self, x: f64, y: f64) -> bool {
+        self.strip.contains((x, y))
+    }
+
+    /// The row, for a frame that shows it.
     pub fn strip(&self) -> Option<Rect> {
-        (self.strip.height > 0).then_some(self.strip)
+        (self.strip.height > 0 && !self.covered).then_some(self.strip)
     }
 
-    /// The button of the child `id`, or of λ for zero. None when the strip has no room for it.
+    /// The button of the child `id`, or of λ for zero. None when the strip has no room for it, and while an address
+    /// is typed there.
     pub fn button(&self, id: u64) -> Option<Rect> {
+        self.held(id).filter(|_| !self.covered)
+    }
+
+    /// Whether the row has room for the tab, seen or covered.
+    pub fn holds(&self, id: u64) -> bool {
+        self.held(id).is_some()
+    }
+
+    fn held(&self, id: u64) -> Option<Rect> {
         if id == 0 {
             return (self.root.height > 0).then_some(self.root);
         }
@@ -553,6 +750,31 @@ impl TabHits {
             .iter()
             .find(|(tab, r)| *tab == id && r.height > 0)
             .map(|(_, r)| *r)
+    }
+
+    /// The button for a new tab. None when the tabs left it no room.
+    pub fn new_tab(&self) -> Option<Rect> {
+        (self.new.width > 0 && self.new.height > 0 && !self.covered).then_some(self.new)
+    }
+
+    /// The suggestions that are shown, each with its number in [`TabBars::suggestions`].
+    pub fn suggestions(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
+        self.list.iter().copied()
+    }
+
+    /// Where [`TabBars::message`] stands, while there is one.
+    pub fn message(&self) -> Option<Rect> {
+        (self.message.width > 0).then_some(self.message)
+    }
+
+    /// Where [`TabBars::sign`] stands.
+    pub fn sign(&self) -> Option<Rect> {
+        (self.sign.width > 0).then_some(self.sign)
+    }
+
+    /// Where [`TabBars::hint`] stands.
+    pub fn hint(&self) -> Option<Rect> {
+        (self.hint.width > 0).then_some(self.hint)
     }
 
     /// The cross at the end of a tab, drawn while the keys stand on it.
@@ -582,8 +804,13 @@ impl TabHits {
         self.right().is_some() && u16::from(rank) >= self.floor
     }
 
+    /// The line in which an address is typed, in the row's place. Empty while none is.
     pub fn address_rect(&self) -> Rect {
-        self.address
+        if self.covered {
+            self.strip
+        } else {
+            Rect::default()
+        }
     }
 }
 
@@ -604,7 +831,7 @@ impl Labels<'_> {
         self.label(rect, text, face, ink);
     }
 
-    fn inset(&self, rect: Rect) -> Rect {
+    pub(super) fn inset(&self, rect: Rect) -> Rect {
         let pad = self.cell.width.min(rect.width / 8);
         Rect {
             x: rect.x + pad,
@@ -613,61 +840,44 @@ impl Labels<'_> {
         }
     }
 
-    // Reserve the right end before clipping the title or address to whole
-    // graphemes. An SSH key warning takes precedence over the title.
-    fn state(&mut self, rect: Rect, state: &str) -> Rect {
-        let col = self.cell.width;
-        let full = state.len() as u32 * col;
-        let warning = warning(state);
-        let room = if warning { full } else { full + 5 * col };
-        let width = if rect.width >= room {
-            full
-        } else {
-            col.min(rect.width)
-        };
-        let ink = match state {
-            "running" => self.palette.running,
-            "failed start" => self.palette.mark,
-            _ if warning => self.palette.mark,
-            _ => self.palette.dim,
-        };
-        self.label(
-            Rect {
-                x: rect.x + rect.width - width,
-                width,
-                ..rect
-            },
-            if warning && width < full { "!" } else { state },
-            Face::Regular,
-            ink,
-        );
-        Rect {
-            width: rect.width.saturating_sub(width + col),
-            ..rect
+    /// A line of its own over the text, with the edge of a pop-up around it.
+    fn note(&mut self, place: Rect, text: &str) {
+        let px = edge_px(self.cell, self.palette.shadow == 0.);
+        self.fill(grown(place, px, self.size), self.palette.edge, 1.);
+        self.fill(place, self.palette.panel, 1.);
+        let inside = self.inset(place);
+        let text = cut(text, inside.width / self.cell.width.max(1));
+        self.label(inside, &text, Face::Regular, self.palette.ink);
+    }
+
+    /// The line of an address in the row's place, and what it can be completed to.
+    fn address(&mut self, hits: &TabHits, bars: TabBars<'_>, text: &str) -> Rect {
+        let whole = hits.list.iter().map(|(_, r)| *r).reduce(|a, b| Rect {
+            y: a.y.min(b.y),
+            height: a.height + b.height,
+            ..a
+        });
+        if let Some(whole) = whole {
+            self.note(whole, "");
         }
-    }
-
-    fn prefix(&mut self, mut rect: Rect, text: &str, gap: u32) -> Rect {
-        self.label(rect, text, Face::Bold, self.palette.ink);
-        let width = (text.len() as u32 + gap) * self.cell.width;
-        rect.x += width;
-        rect.width = rect.width.saturating_sub(width);
-        rect
-    }
-
-    // The address bar reserves the SSH marker outside any program title, user
-    // rename, address prompt or preview. Only the resolved URL decides.
-    fn content(&mut self, rect: Rect, tab: &TabLabel<'_>) -> Rect {
-        let mut text = self.inset(rect);
-        if tab.url.starts_with("ssh://") {
-            // On a crowded bar give up the padding before clipping "remote" or the compact state indicator.
-            let col = self.cell.width;
-            if text.width < 8 * col {
-                text = rect;
+        for &(i, place) in &hits.list {
+            let chosen = bars.chosen == Some(i);
+            if chosen {
+                self.fill(place, self.palette.focus, 1.);
+                self.outline(place);
             }
-            text = self.prefix(text, "remote", u32::from(text.width >= 8 * col));
+            let ink = if chosen {
+                self.palette.ink
+            } else {
+                self.palette.dim
+            };
+            let inside = self.inset(place);
+            self.label(inside, bars.suggestions[i], Face::Regular, ink);
         }
-        self.state(text, tab.state)
+        self.fill(hits.strip, self.palette.panel, 1.);
+        let line = self.inset(hits.strip);
+        self.label(line, text, Face::Regular, self.palette.ink);
+        line
     }
 
     /// `text` from the cell `at` of `within` on, on at most `most` cells; `at` moves on behind it.
@@ -737,11 +947,11 @@ impl Labels<'_> {
         let col = self.cell.width;
         let shape = Shape::new(tab, index, limit);
         let c = self.row;
-        let (ground, number, name, warn) = match (selected, tab.place != Place::Here) {
-            (true, false) => (c.select, c.select_number, c.select_name, c.select_name),
-            (true, true) => (c.remote, c.remote_number, c.remote_ink, c.remote_ink),
-            (false, false) => (c.bar, c.number, c.name, c.warn),
-            (false, true) => (c.bar, c.number, c.remote_name, c.warn),
+        let (ground, number, name) = match (selected, tab.place != Place::Here) {
+            (true, false) => (c.select, c.select_number, c.select_name),
+            (true, true) => (c.remote, c.remote_number, c.remote_ink),
+            (false, false) => (c.bar, c.number, c.name),
+            (false, true) => (c.bar, c.number, c.remote_name),
         };
         if selected {
             self.fill(button, ground, 1.);
@@ -787,13 +997,24 @@ impl Labels<'_> {
         let cells = shape.name;
         self.put(text, &mut at, cells, tab.title, bold, name);
         at += gap;
-        if shape.state > 0 {
-            let (state, ink) = match tab.state {
-                state if warning(state) && limit == 0 => ("!", warn),
-                state if warning(state) || state.starts_with("failed") => (state, warn),
-                state => (state, number),
-            };
-            self.put(text, &mut at, shape.state, state, Face::Regular, ink);
+        if let Some(sign) = Sign::of(tab.state) {
+            let ink = sign.ink(&c);
+            // On a selected block the sign keeps its colour, on a chip of the bar.
+            if selected && (at + 1) * col <= text.width {
+                let chip = Rect {
+                    x: text.x + at * col,
+                    width: col,
+                    ..text
+                };
+                self.fill(chip, c.bar, 1.);
+            }
+            self.put(text, &mut at, 1, sign.text(), Face::Bold, ink);
+            if shape.state > 1 {
+                at += 1;
+                let ink = if selected { name } else { ink };
+                let cells = shape.state - 2;
+                self.put(text, &mut at, cells, tab.state, Face::Regular, ink);
+            }
         }
     }
 
@@ -880,26 +1101,26 @@ impl Labels<'_> {
         }
     }
 
-    /// Returns where the address bar's text went.
-    pub(super) fn tab_bars(
-        &mut self,
-        hits: &TabHits,
-        bars: TabBars<'_>,
-        preview: Option<&str>,
-    ) -> Rect {
+    /// The row with what stands beside it, or the line of an address. Returns where that line's text went.
+    pub(super) fn tab_bars(&mut self, hits: &TabHits, bars: TabBars<'_>) -> Rect {
+        if let Some(address) = bars.address {
+            return self.address(hits, bars, address);
+        }
+        if let (Some(place), Some(text)) = (hits.message(), bars.message) {
+            self.note(place, text);
+        }
+        if let (Some(place), Some(text)) = (hits.sign(), bars.sign) {
+            self.note(place, text);
+        }
+        if let (Some(place), Some((_, text))) = (hits.hint(), bars.hint) {
+            self.note(place, text);
+        }
         self.fill(hits.strip, self.row.bar, 1.);
-        self.fill(hits.address, self.palette.panel, 1.);
         self.root(hits.root, bars.active == 0);
-        let mut bottom = self.inset(hits.address);
-        let mut address = "λ  Root";
         for (i, &(_, button)) in hits.buttons.iter().enumerate() {
             let index = hits.first + i;
             let tab = &bars.tabs[index];
             let selected = bars.active == tab.id;
-            if selected {
-                bottom = self.content(hits.address, tab);
-                address = tab.url;
-            }
             let cross = hits
                 .cross(tab.id, self.cell)
                 .filter(|_| bars.focus == Some(Stop::CloseTab(tab.id)));
@@ -911,13 +1132,10 @@ impl Labels<'_> {
                 self.frame(cross, ground);
             }
         }
+        if let Some(new) = hits.new_tab() {
+            self.middle(new, "+", Face::Regular, self.row.number);
+        }
         self.right(hits, bars.right);
-        self.label(
-            bottom,
-            bars.message.or(preview).unwrap_or(address),
-            Face::Regular,
-            self.palette.ink,
-        );
         match bars.focus {
             Some(Stop::Tab(0)) => self.frame(hits.root, self.row.edge.ground),
             Some(Stop::Tab(id)) => {
@@ -928,16 +1146,20 @@ impl Labels<'_> {
                     self.frame(place, ground);
                 }
             }
-            Some(Stop::NewTab) => self.outline(hits.address),
+            Some(Stop::NewTab) => {
+                if let Some(new) = hits.new_tab() {
+                    self.frame(new, self.row.bar);
+                }
+            }
             _ => {}
         }
-        bottom
+        Rect::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{INK, MARK};
+    use super::super::INK;
     use super::*;
 
     const CELL: CellSize = CellSize {
@@ -1028,10 +1250,224 @@ mod tests {
         TabBars {
             tabs,
             active,
-            message: None,
-            focus: None,
             right,
+            ..Default::default()
         }
+    }
+
+    fn at_top(size: (u32, u32), cell: CellSize, scale: f64, bars: TabBars<'_>) -> TabHits {
+        TabHits::new(size, cell, scale, RowAt::Top, bars)
+    }
+
+    #[test]
+    fn the_row_is_the_last_line_or_the_first_and_an_address_covers_it() {
+        let tabs = [tab(3, "bash"), tab(9, "vim")];
+        let bars = row(&tabs, 9, &RIGHT);
+        let bottom = TabHits::new((1200, 100), CELL, 1., RowAt::Bottom, bars);
+        let top = at_top((1200, 100), CELL, 1., bars);
+        // Nothing of it is another one but its height in the window.
+        for hits in [&bottom, &top] {
+            let places = [0, 3, 9].map(|id| hits.button(id).unwrap().x);
+            assert_eq!(places, [0, 40, 160]);
+            assert_eq!(hits.new_tab().map(|r| (r.x, r.width)), Some((270, 30)));
+            assert_eq!(hits.spare(), Some(120 - 27 - 3));
+            assert!(hits.address_rect() == Rect::default() && hits.message().is_none());
+        }
+        for (hits, y) in [(&bottom, 79), (&top, 35)] {
+            let strip = hits.strip().unwrap();
+            assert_eq!((strip.y, strip.height), (y, 21));
+            let (above, on, last) = (f64::from(y) - 0.01, f64::from(y), f64::from(y) + 20.99);
+            assert_eq!(
+                (hits.tab_hit(45., above), hits.row_hit(45., above)),
+                (None, false)
+            );
+            assert_eq!(
+                (hits.tab_hit(45., on), hits.tab_hit(45., last)),
+                (Some(3), Some(3))
+            );
+            assert!(hits.new_tab_hit(270., on) && hits.new_tab_hit(299.9, last));
+            assert!(!hits.new_tab_hit(269.9, on) && !hits.new_tab_hit(300., on));
+        }
+        // Nothing of the row is seen or clicked while an address is typed there, and what the window measures for
+        // it goes on.
+        let typed = TabBars {
+            address: Some("URL |"),
+            message: Some("not now"),
+            hint: Some((Stop::Tab(3), "nor this")),
+            ..bars
+        };
+        let hits = TabHits::new((1200, 100), CELL, 1., RowAt::Bottom, typed);
+        assert_eq!(hits.address_rect(), bottom.strip().unwrap());
+        assert!(hits.address_hit(45., 80.) && hits.row_hit(45., 80.));
+        assert_eq!(
+            (hits.tab_hit(45., 80.), hits.new_tab_hit(275., 80.)),
+            (None, false)
+        );
+        assert!(hits.strip().is_none() && hits.button(3).is_none() && hits.new_tab().is_none());
+        assert!(hits.message().is_none() && hits.hint().is_none());
+        assert!(hits.holds(0) && hits.holds(3) && hits.holds(9) && !hits.holds(4));
+        assert_eq!(hits.spare(), bottom.spare());
+        assert!(hits.keeps(5));
+    }
+
+    #[test]
+    fn what_the_window_says_stands_beside_the_row_and_a_hint_at_its_block() {
+        let tabs = [tab(3, "bash"), tab(9, "vim")];
+        let with = |at, size, message, hint| {
+            let bars = TabBars {
+                message,
+                hint,
+                ..row(&tabs, 9, &[])
+            };
+            let hits = TabHits::new(size, CELL, 1., at, bars);
+            let place = |r: Option<Rect>| r.map(|r| (r.x, r.y, r.width));
+            (place(hits.message()), place(hits.hint()))
+        };
+        let (large, few) = ((600, 200), (600, 76));
+        let said = Some("ten  cells");
+        let hint = Some((Stop::Tab(9), "shell://"));
+        // Against the right end, one line above the row, or below it; the hint begins where its block does.
+        assert_eq!(
+            with(RowAt::Bottom, large, said, hint),
+            (Some((480, 158, 120)), Some((160, 158, 100)))
+        );
+        assert_eq!(
+            with(RowAt::Top, large, said, hint),
+            (Some((480, 56, 120)), Some((160, 56, 100)))
+        );
+        // λ and the button have one too, and a tab that is not in the row has none.
+        let at = |stop| with(RowAt::Bottom, large, None, Some((stop, "x"))).1;
+        assert_eq!(at(Stop::Tab(0)), Some((0, 158, 30)));
+        assert_eq!(at(Stop::NewTab), Some((270, 158, 30)));
+        assert_eq!((at(Stop::Tab(4)), at(Stop::CloseTab(9))), (None, None));
+        // Both on the same cells: the hint is one line further away. It never leaves the window.
+        let long = "x".repeat(50);
+        let wide = with(RowAt::Bottom, large, said, Some((Stop::Tab(9), &long)));
+        assert_eq!(wide, (Some((480, 158, 120)), Some((80, 137, 520))));
+        let long = "x".repeat(500);
+        let (message, _) = with(RowAt::Bottom, large, Some(&long), None);
+        assert_eq!(message, Some((0, 158, 600)));
+        // Without a line between the title and the row there is neither.
+        assert_eq!(with(RowAt::Bottom, few, said, hint), (None, None));
+        assert_eq!(with(RowAt::Top, few, said, hint), (None, None));
+        assert_eq!(with(RowAt::Bottom, large, Some(""), None), (None, None));
+    }
+
+    #[test]
+    fn the_sign_of_a_key_has_a_line_of_its_own_and_takes_no_message_away() {
+        let tabs = [tab(3, "bash"), tab(9, "vim")];
+        let sign = Some("Opacity 70 %");
+        let with = |at, height, message, hint, address| {
+            let bars = TabBars {
+                message,
+                sign,
+                hint,
+                address,
+                ..row(&tabs, 9, &[])
+            };
+            let hits = TabHits::new((600, height), CELL, 1., at, bars);
+            [hits.message(), hits.sign(), hits.hint()].map(|r| r.map(|r| (r.x, r.y, r.width)))
+        };
+        let asks = Some("paste waiting");
+        // Alone it stands where a message would. With one it is a line further away, and the message where it was.
+        let alone = with(RowAt::Bottom, 200, None, None, None);
+        assert_eq!(alone, [None, Some((460, 158, 140)), None]);
+        let both = with(RowAt::Bottom, 200, asks, None, None);
+        assert_eq!(both, [Some((450, 158, 150)), Some((460, 137, 140)), None]);
+        let top = with(RowAt::Top, 200, asks, None, None);
+        assert_eq!(top, [Some((450, 56, 150)), Some((460, 77, 140)), None]);
+        // A window with one line to spare keeps the message.
+        let low = with(RowAt::Bottom, 35 + 21 + 21, asks, None, None);
+        assert_eq!(low, [Some((450, 35, 150)), None, None]);
+        // A hint that needs their cells goes over both.
+        let long = "x".repeat(50);
+        let hint = Some((Stop::Tab(9), long.as_str()));
+        let [_, _, over] = with(RowAt::Bottom, 200, asks, hint, None);
+        assert_eq!(over, Some((80, 116, 520)));
+        let [_, _, over] = with(RowAt::Bottom, 200, None, hint, None);
+        assert_eq!(over, Some((80, 137, 520)));
+        // Nothing is told while an address is typed.
+        assert_eq!(
+            with(RowAt::Bottom, 200, None, None, Some("URL |")),
+            [None; 3]
+        );
+    }
+
+    #[test]
+    fn suggestions_stand_beside_the_address_and_move_with_the_chosen_one() {
+        let names: Vec<String> = (0..12).map(|i| format!("profile-{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let list = |at, size, chosen, count: usize| {
+            let bars = TabBars {
+                address: Some("|"),
+                suggestions: &names[..count],
+                chosen,
+                ..row(&[], 0, &[])
+            };
+            let hits = TabHits::new(size, CELL, 1., at, bars);
+            let list: Vec<_> = hits.suggestions().map(|(i, r)| (i, r.y)).collect();
+            for (i, r) in hits.suggestions() {
+                assert_eq!((r.x, r.width, r.height), (0, 240, 21));
+                assert_eq!(hits.suggestion_hit(1., f64::from(r.y)), Some(i));
+            }
+            assert_eq!(hits.suggestion_hit(1., hits.strip.y.into()), None);
+            assert_eq!(
+                hits.suggestion_hit(241., f64::from(list.first().map_or(0, |l| l.1))),
+                None
+            );
+            list
+        };
+        let large = (600, 400);
+        // Read from the top on in both places, with the last one beside the row at the bottom.
+        assert_eq!(
+            list(RowAt::Bottom, large, None, 3),
+            [(0, 316), (1, 337), (2, 358)]
+        );
+        assert_eq!(
+            list(RowAt::Top, large, Some(1), 3),
+            [(0, 56), (1, 77), (2, 98)]
+        );
+        assert!(list(RowAt::Bottom, large, None, 0).is_empty());
+        let shown = |chosen, height| {
+            let list = list(RowAt::Bottom, (600, height), chosen, 12);
+            (list.first().map(|l| l.0), list.len())
+        };
+        // Eight at most, and fewer in a low window, always with the chosen one.
+        assert_eq!(shown(None, 400), (Some(0), 8));
+        assert_eq!(shown(Some(7), 400), (Some(0), 8));
+        assert_eq!(shown(Some(8), 400), (Some(1), 8));
+        assert_eq!(shown(Some(11), 400), (Some(4), 8));
+        assert_eq!(shown(Some(11), 35 + 21 + 42), (Some(10), 2));
+        assert_eq!(shown(Some(11), 40), (None, 0));
+    }
+
+    #[test]
+    fn a_tab_that_does_not_just_run_has_a_sign_and_a_colour_with_and_without_names() {
+        for (state, text, ink) in [
+            ("ended", "■", CLASSIC.number),
+            ("verifying", "…", CLASSIC.wait),
+            ("asks", "?", CLASSIC.wait),
+            ("check key", "?", CLASSIC.wait),
+            ("key changed", "!", CLASSIC.warn),
+            ("key refused", "!", CLASSIC.warn),
+            ("SSH error", "!", CLASSIC.warn),
+            ("failed", "!", CLASSIC.warn),
+            ("failed start", "!", CLASSIC.warn),
+            ("not drawn", "!", CLASSIC.warn),
+        ] {
+            let sign = Sign::of(state).unwrap();
+            assert_eq!((sign.text(), sign.ink(&CLASSIC)), (text, ink), "{state}");
+            assert_ne!(ink, CLASSIC.name);
+            let tab = TabLabel {
+                state,
+                ..tab(1, "zsh")
+            };
+            let shape = |limit| Shape::new(&tab, 0, limit);
+            assert_eq!(shape(20).state, 2 + state.len() as u32, "{state}");
+            assert_eq!((shape(0).state, shape(0).named), (1, true), "{state}");
+        }
+        assert_eq!(Sign::of("running"), None);
+        assert_eq!(Shape::new(&tab(1, "zsh"), 0, 0).cells(), 5);
     }
 
     #[test]
@@ -1041,6 +1477,7 @@ mod tests {
                 (set.number, set.bar),
                 (set.name, set.bar),
                 (set.warn, set.bar),
+                (set.wait, set.bar),
                 (set.remote_name, set.bar),
                 (set.select_number, set.select),
                 (set.select_name, set.select),
@@ -1077,7 +1514,8 @@ mod tests {
         }
         for set in [CLASSIC, VIVID] {
             // Another computer's colours are used for nothing else in the row.
-            let mut others = vec![set.bar, set.number, set.name, set.warn, set.select];
+            let mut others = vec![set.bar, set.number, set.name, set.warn, set.wait];
+            others.push(set.select);
             others.extend([set.select_number, set.root_mark]);
             for tone in [set.well, set.slab, set.tag, set.edge] {
                 others.extend([tone.ground, tone.quiet, tone.bright]);
@@ -1116,7 +1554,7 @@ mod tests {
     #[test]
     fn a_tab_is_as_wide_as_its_text_and_a_new_one_stands_at_the_right_end() {
         let mut tabs = vec![tab(3, "bash"), tab(9, "powershell"), tab(4, "vim")];
-        let hits = TabHits::new((1200, 100), CELL, 1., row(&tabs, 9, &[]));
+        let hits = at_top((1200, 100), CELL, 1., row(&tabs, 9, &[]));
         // λ and its arrow, then for each tab an arrow's cell and a blank at both ends, its number, a thin arrow
         // between blanks, and its name.
         let places: Vec<_> = [0, 3, 9, 4].map(|id| hits.button(id).unwrap()).into();
@@ -1125,10 +1563,10 @@ mod tests {
             [(0, 40), (40, 120), (160, 180), (340, 110)]
         );
         // Which tab is selected moves nothing.
-        let other = TabHits::new((1200, 100), CELL, 1., row(&tabs, 3, &[]));
+        let other = at_top((1200, 100), CELL, 1., row(&tabs, 3, &[]));
         assert_eq!(other.button(9), hits.button(9));
         tabs.push(tab(11, "less"));
-        let hits = TabHits::new((1200, 100), CELL, 1., row(&tabs, 9, &[]));
+        let hits = at_top((1200, 100), CELL, 1., row(&tabs, 9, &[]));
         assert_eq!(hits.button(4).unwrap(), places[3]);
         let new = hits.button(11).unwrap();
         assert_eq!((new.x, new.width), (450, 120));
@@ -1158,36 +1596,36 @@ mod tests {
                 ..tab(5, "example")
             },
         ];
-        let hits = TabHits::new((2000, 100), CELL, 1., row(&long, 1, &[]));
+        let hits = at_top((2000, 100), CELL, 1., row(&long, 1, &[]));
         let widths: Vec<_> = long
             .iter()
             .map(|t| hits.button(t.id).unwrap().width)
             .collect();
-        assert_eq!(widths, [280, 140, 170, 340, 150]);
+        assert_eq!(widths, [280, 140, 190, 360, 150]);
     }
 
     #[test]
     fn the_right_side_gives_way_to_the_tabs_lowest_rank_first() {
         let tabs = [tab(1, "vim"), tab(2, "zsh"), tab(3, "htop")];
-        // 4 cells of λ and 34 of tabs. The right side: 31 for the load, of which 9 the bars, 5 the share and 15
-        // the three numbers; 13 the day, 8 the time, 10 the host.
+        // 4 cells of λ, 34 of tabs and 3 of the button. The right side: 31 for the load, of which 9 the bars, 5 the
+        // share and 15 the three numbers; 13 the day, 8 the time, 10 the host.
         for (cells, right, kept) in [
             (120, 62, 0..6),
-            (100, 62, 0..6),
-            (99, 47, 1..6),
-            (85, 47, 1..6),
-            (84, 38, 2..6),
-            (76, 38, 2..6),
-            (75, 31, 3..6),
-            (69, 31, 3..6),
-            (68, 18, 4..6),
-            (56, 18, 4..6),
-            (55, 10, 5..6),
-            (48, 10, 5..6),
-            (47, 0, 6..6),
-            (38, 0, 6..6),
+            (103, 62, 0..6),
+            (102, 47, 1..6),
+            (88, 47, 1..6),
+            (87, 38, 2..6),
+            (79, 38, 2..6),
+            (78, 31, 3..6),
+            (72, 31, 3..6),
+            (71, 18, 4..6),
+            (59, 18, 4..6),
+            (58, 10, 5..6),
+            (51, 10, 5..6),
+            (50, 0, 6..6),
+            (41, 0, 6..6),
         ] {
-            let hits = TabHits::new((cells * 10, 100), CELL, 1., row(&tabs, 2, &RIGHT));
+            let hits = at_top((cells * 10, 100), CELL, 1., row(&tabs, 2, &RIGHT));
             let shown = hits.right().map_or(0, |r| r.width / 10);
             assert_eq!(shown, right, "{cells} cells");
             if let Some(r) = hits.right() {
@@ -1207,30 +1645,31 @@ mod tests {
             let widths = [1, 2, 3].map(|id| hits.button(id).unwrap().width);
             assert_eq!(widths, [110, 110, 120], "{cells} cells");
             // The row says what the tabs leave, and anyone can ask what a right side shows in that room.
-            assert_eq!(hits.spare(), Some(cells - 38), "{cells} cells");
+            assert_eq!(hits.spare(), Some(cells - 41), "{cells} cells");
             let floor = (!kept.is_empty()).then_some(kept.start);
-            assert_eq!(right_floor(&RIGHT, cells - 38), floor, "{cells} cells");
+            assert_eq!(right_floor(&RIGHT, cells - 41), floor, "{cells} cells");
         }
         // The right side is gone before a name is cut, and names are cut before a tab beside the selected one
         // is hidden.
-        let hits = TabHits::new((370, 100), CELL, 1., row(&tabs, 2, &RIGHT));
+        let hits = at_top((370, 100), CELL, 1., row(&tabs, 2, &RIGHT));
         assert!(hits.right().is_none() && hits.spare().is_none());
         let widths = [1, 2, 3].map(|id| hits.button(id).unwrap().width);
-        assert_eq!(widths, [110, 110, 110]);
+        assert_eq!(widths, [100, 100, 100]);
+        assert_eq!(hits.new_tab().map(|r| (r.x, r.width)), Some((340, 30)));
         // Blocks that show nothing take no room, and an empty list is no right side.
         let empty = [RowBlock {
             ground: Ground::Well,
             items: &[text("", 0)],
         }];
         for right in [&empty[..], &[]] {
-            let hits = TabHits::new((1200, 100), CELL, 1., row(&tabs, 2, right));
+            let hits = at_top((1200, 100), CELL, 1., row(&tabs, 2, right));
             assert!(hits.right().is_none() && !hits.keeps(0));
-            assert_eq!((hits.spare(), right_floor(right, 82)), (Some(82), None));
+            assert_eq!((hits.spare(), right_floor(right, 79)), (Some(79), None));
         }
     }
 
     #[test]
-    fn ssh_bars_keep_the_remote_badge_account_and_key_warning() {
+    fn ssh_tabs_keep_the_remote_badge_and_key_warning_and_messages_stand_above_the_row() {
         use crate::glyphs::FontSource;
         use crate::snapshot::console_fixture::{StandIn, TestConsole, term};
         let Some(gpu) = xiu_draw::headless_device() else {
@@ -1242,8 +1681,13 @@ mod tests {
         let (width, height) = scene.size;
         for (count, message, status, state) in [
             (1, None, None, "key changed"),
-            (1, Some("URL |"), Some("preview"), "check key"),
-            (1, None, Some("preview"), "key refused"),
+            (
+                1,
+                Some("Clipboard busy"),
+                Some("https://example.test/"),
+                "check key",
+            ),
+            (1, None, Some("https://example.test/"), "key refused"),
             (10, None, None, "SSH error"),
         ] {
             let tab = TabLabel {
@@ -1263,8 +1707,7 @@ mod tests {
                 tabs: &tabs,
                 active: 17,
                 message,
-                focus: None,
-                right: &[],
+                ..Default::default()
             };
             scene.full_frame(
                 &gpu,
@@ -1277,7 +1720,8 @@ mod tests {
             );
             let pixels = scene.pixels(&gpu, false);
             // The selected tab's block begins behind λ and its arrow, in the colour of another computer.
-            let selected = ((36 * width + 55) * 4) as usize;
+            let y = height - 14;
+            let selected = (((y + 1) * width + 55) * 4) as usize;
             assert_eq!(pixels[selected..selected + 3], CLASSIC.remote);
             // Compare the stand-in's opaque glyph pixels to the actual bars.
             let check = |x: u32, y: u32, text: &str, face, ink: [u8; 3]| {
@@ -1291,28 +1735,31 @@ mod tests {
                     }
                 }
             };
-            // In the row: the number, the word before a name that was given, the name, the warning.
-            check(60, 35, "1", Face::Regular, CLASSIC.remote_number);
-            check(100, 35, "remote", Face::Bold, CLASSIC.remote_ink);
-            check(170, 35, tab.title, Face::Bold, CLASSIC.remote_ink);
-            check(230, 35, state, Face::Regular, CLASSIC.remote_ink);
+            // In the row: the number, the word before a name that was given, the name, the warning with its sign in
+            // its colour on a chip of the bar.
+            check(60, y, "1", Face::Regular, CLASSIC.remote_number);
+            check(100, y, "remote", Face::Bold, CLASSIC.remote_ink);
+            check(170, y, tab.title, Face::Bold, CLASSIC.remote_ink);
+            let sign = Sign::of(state).unwrap();
+            check(230, y, sign.text(), Face::Bold, sign.ink(&CLASSIC));
+            let chip = ((y * width + 230) * 4) as usize;
+            assert_eq!(pixels[chip..chip + 3], CLASSIC.bar);
+            check(250, y, state, Face::Regular, CLASSIC.remote_ink);
             if count > 1 {
                 let x = 40 + Shape::new(&tab, 0, NAME_CELLS[0]).cells() * 10;
-                check(x + 20, 35, "2", Face::Regular, CLASSIC.number);
-                check(x + 60, 35, "remote", Face::Bold, CLASSIC.remote_name);
-                check(x + 130, 35, tab.title, Face::Regular, CLASSIC.remote_name);
-                check(x + 190, 35, state, Face::Regular, CLASSIC.warn);
+                check(x + 20, y, "2", Face::Regular, CLASSIC.number);
+                check(x + 60, y, "remote", Face::Bold, CLASSIC.remote_name);
+                check(x + 130, y, tab.title, Face::Regular, CLASSIC.remote_name);
+                check(x + 190, y, "!", Face::Bold, CLASSIC.warn);
+                check(x + 210, y, state, Face::Regular, CLASSIC.warn);
             }
-            let right = width - 10 - state.len() as u32 * 10;
-            check(10, height - 14, "remote", Face::Bold, INK);
-            check(
-                80,
-                height - 14,
-                message.or(status).unwrap_or(tab.url),
-                Face::Regular,
-                INK,
-            );
-            check(right, height - 14, state, Face::Regular, MARK);
+            // What the window has to say goes before a preview, on the line above, against the right end.
+            let message_at = scene.painter.tab_hits.message();
+            assert_eq!(message_at.is_some(), message.or(status).is_some());
+            if let Some(text) = message.or(status) {
+                let x = width - (text.len() as u32 + 1) * 10;
+                check(x, y - 14, text, Face::Regular, INK);
+            }
         }
     }
 
@@ -1321,18 +1768,17 @@ mod tests {
         let tabs: Vec<_> = (0..64).map(|i| tab(8 + 2 * i, "console")).collect();
         for active in [0, 8, 84, 134] {
             let bars = row(&tabs, active, &RIGHT);
-            let hits = TabHits::new((240, 100), CELL, 1., bars);
+            let hits = at_top((240, 100), CELL, 1., bars);
             let index = tabs.iter().position(|t| t.id == active).unwrap_or(0);
             for near in &tabs[index.saturating_sub(1)..(index + 2).min(64)] {
                 assert!(hits.button(near.id).is_some(), "{active}: {}", near.id);
             }
-            // Between two neighbours the names have gone: a tab is an arrow's cell and a blank at both ends of
-            // its number. At either end of the tabs there is one neighbour, and room for a letter or two of each
-            // name. What is shown is one run without a gap behind λ, and nothing else is there.
-            let (width, count) = if index == 0 || index == 63 {
-                (100, 2)
-            } else {
-                (60, 3)
+            // The names have gone: a tab is an arrow's cell and a blank at both ends of its number. What is shown is
+            // one run without a gap behind λ, and behind it the button, where three numbers leave it room.
+            let (width, count, button) = match index {
+                0 => (50, 3, true),
+                63 => (60, 2, true),
+                _ => (60, 3, false),
             };
             let mut x = 40;
             let mut seen = 0;
@@ -1349,6 +1795,8 @@ mod tests {
             }
             assert_eq!(seen, count, "{active}");
             assert!(x <= 240);
+            let new = hits.new_tab().map(|r| (r.x, r.width));
+            assert_eq!(new, button.then_some((x, 30)), "{active}");
             assert_eq!(hits.tab_hit(f64::from(x), 35.), None);
             assert!(hits.right().is_none());
             let first = match active {
@@ -1363,18 +1811,27 @@ mod tests {
             assert_eq!(hits.tab_hit(40., 35.), Some(first));
             assert_eq!(hits.tab_hit(240., 35.), None);
             assert_eq!(hits.tab_hit(40., 56.), None);
-            assert!(!hits.address_hit(30., 78.99));
-            assert!(hits.address_hit(30., 79.));
-            assert!(!hits.address_hit(30., 100.));
         }
         // With a little more room the names come back shortened, before any tab but those three is added.
-        let hits = TabHits::new((490, 100), CELL, 1., row(&tabs, 84, &[]));
+        let hits = at_top((490, 100), CELL, 1., row(&tabs, 84, &[]));
         let widths: Vec<_> = tabs
             .iter()
             .filter_map(|t| hits.button(t.id))
             .map(|r| r.width)
             .collect();
-        assert_eq!(widths, [150, 150, 150]);
+        assert_eq!(widths, [130, 130, 130]);
+    }
+
+    #[test]
+    fn a_line_that_is_too_long_says_that_something_is_left_out() {
+        for (most, shown) in [(9, "file:///a"), (8, "file://…"), (1, "…"), (0, "…")] {
+            assert_eq!(cut("file:///a", most), shown);
+        }
+        // A wide character is whole or not there.
+        assert_eq!(
+            (cut("修修修", 6), cut("修修修", 4)),
+            ("修修修".into(), "修…".into())
+        );
     }
 
     #[test]
@@ -1383,21 +1840,38 @@ mod tests {
             width: 15,
             height: 31,
         };
-        let bars = row(&[], 0, &RIGHT);
-        let mut hits = TabHits::new((320, 200), cell, 1.5, bars);
+        let bars = TabBars {
+            message: Some("busy"),
+            ..row(&[], 0, &RIGHT)
+        };
+        let typed = TabBars {
+            address: Some("URL |"),
+            suggestions: &["work"],
+            ..bars
+        };
+        let mut hits = at_top((320, 200), cell, 1.5, bars);
         assert_eq!(hits.tab_hit(59., 60.), Some(0));
         assert_eq!(hits.tab_hit(60., 60.), None);
-        assert!(hits.address_hit(319., 169.));
         assert_eq!(hits.right().map(|r| (r.x, r.width)), Some((170, 150)));
-        hits.layout((20, 64), cell, margins(1.5).top, bars);
-        assert_eq!(hits.tab_hit(19., 63.), Some(0));
-        assert!(!hits.address_hit(19., 63.));
-        assert_eq!(hits.tab_hit(31., 60.), None);
-        assert!(!hits.address_hit(319., 169.));
-        assert!(hits.right().is_none() && !hits.keeps(5));
-        hits.layout((0, 0), cell, margins(1.5).top, bars);
-        assert_eq!(hits.tab_hit(0., 0.), None);
-        assert!(!hits.address_hit(0., 0.));
-        assert!(hits.right().is_none());
+        assert!(hits.new_tab().is_some() && hits.message().is_some());
+        for at in [RowAt::Bottom, RowAt::Top] {
+            let top = margins(1.5).top;
+            hits.layout((320, 200), cell, top, at, typed);
+            assert!(hits.address_hit(319., hits.strip.y.into()));
+            assert_eq!(hits.suggestions().count(), 1);
+            hits.layout((20, 64), cell, top, at, bars);
+            assert_eq!(hits.tab_hit(19., 63.), Some(0));
+            assert_eq!(hits.tab_hit(31., 60.), None);
+            assert!(hits.right().is_none() && !hits.keeps(5));
+            assert!(hits.new_tab().is_none() && hits.message().is_none());
+            assert_eq!(
+                (hits.suggestions().count(), hits.address_rect().width),
+                (0, 0)
+            );
+            hits.layout((0, 0), cell, top, at, typed);
+            assert_eq!(hits.tab_hit(0., 0.), None);
+            assert!(!hits.address_hit(0., 0.) && !hits.row_hit(0., 0.));
+            assert!(hits.right().is_none() && hits.suggestions().count() == 0);
+        }
     }
 }

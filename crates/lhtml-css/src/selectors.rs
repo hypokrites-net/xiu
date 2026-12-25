@@ -67,6 +67,9 @@ pub enum PseudoClass {
     Has(Vec<(Combinator, Selector)>),
     Required(bool),
     Open,
+    /// `:popover-open` (HTML §4.16.3): an element whose popover is shown. It takes an input or a
+    /// script to show one and neither does so here, so it matches no element.
+    PopoverOpen,
     Link,
     AnyLink,
     Visited,
@@ -87,6 +90,32 @@ pub enum PseudoClass {
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
+}
+
+impl PseudoClass {
+    /// Whether it asks about the element's place in the tree and not only about the element. After
+    /// `::part()` such a one is valid and never matches, as it would tell of the shadow tree
+    /// (css-shadow-parts-1 §4).
+    pub(crate) fn asks_the_tree(&self) -> bool {
+        match self {
+            Self::Root
+            | Self::Host(_)
+            | Self::Empty
+            | Self::FirstChild
+            | Self::LastChild
+            | Self::OnlyChild
+            | Self::FirstOfType
+            | Self::LastOfType
+            | Self::OnlyOfType
+            | Self::Nth { .. }
+            | Self::Has(_) => true,
+            Self::Not(list) | Self::Is(list) | Self::Where(list) => list
+                .iter()
+                .flat_map(|s| s.compounds.iter().flatten())
+                .any(|s| matches!(s, SimpleSelector::PseudoClass(class) if class.asks_the_tree())),
+            _ => false,
+        }
+    }
 }
 
 /// One simple selector.
@@ -111,6 +140,9 @@ pub enum SimpleSelector {
     PseudoElement(String),
     /// The compound inside ::slotted(), matched against the assigned element.
     Slotted(Box<Selector>),
+    /// `::part()` (css-shadow-parts-1 §4): the names, and the pseudo-classes after it as a compound
+    /// of their own, matched against the part. The compound before it is matched against the host.
+    Part(Vec<String>, Box<Selector>),
 }
 
 /// A selector's specificity: (IDs, classes and the like, types and the like).
@@ -161,6 +193,14 @@ impl Selector {
             [.., SimpleSelector::Slotted(arg), SimpleSelector::PseudoElement(_)] => Some(arg),
             _ => None,
         }
+    }
+
+    /// What `::part()` asks of the element, when the selector has one.
+    pub(crate) fn part(&self) -> Option<(&[String], &Selector)> {
+        self.compounds.first()?.iter().find_map(|s| match s {
+            SimpleSelector::Part(names, classes) => Some((names.as_slice(), &**classes)),
+            _ => None,
+        })
     }
 
     /// Whether the selector matches a pseudo-element rather than an element.
@@ -321,6 +361,7 @@ fn parse_selector(
                                 | "file-selector-button"
                                 | "picker-icon"
                                 | "permission-icon"
+                                | "interest-button"
                         ) {
                             return error("unknown pseudo-element");
                         }
@@ -357,6 +398,27 @@ fn parse_selector(
                         }
                         i += 2;
                         SimpleSelector::Slotted(Box::new(arg))
+                    }
+                    // css-shadow-parts-1 §4: `::part( <ident>+ )`
+                    Some(ComponentValue::Function { name, args }) if !nested && name.eq_ignore_ascii_case("part") => {
+                        let names: Option<Vec<String>> = args
+                            .iter()
+                            .filter(|v| !v.is_whitespace())
+                            .map(|v| match v {
+                                ComponentValue::Token(Token::Ident(name)) => Some(name.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        let Some(names) = names.filter(|names| !names.is_empty()) else {
+                            return error("::part() without names");
+                        };
+                        i += 2;
+                        let classes = Selector {
+                            compounds: vec![Vec::new()],
+                            combinators: Vec::new(),
+                            specificity: Specificity::default(),
+                        };
+                        SimpleSelector::Part(names, Box::new(classes))
                     }
                     Some(ComponentValue::Function { name, args }) if name.eq_ignore_ascii_case("picker") => {
                         let mut words = args.iter().filter(|v| !v.is_whitespace());
@@ -431,8 +493,13 @@ fn parse_selector(
             },
             _ => return error("an unexpected token in a selector"),
         };
-        if let Some(compound) = compounds.last_mut() {
-            compound.push(simple);
+        match compounds.last_mut().map(|c| (c.last_mut(), &simple)) {
+            // Only pseudo-classes and a pseudo-element can follow a part.
+            Some((Some(SimpleSelector::Part(_, classes)), SimpleSelector::PseudoClass(_))) => {
+                classes.specificity = add(classes.specificity, &simple);
+                classes.compounds[0].push(simple);
+            }
+            _ => compounds.last_mut().unwrap().push(simple),
         }
         i += 1;
     }
@@ -451,6 +518,9 @@ fn parse_selector(
                 // Only the permission icon is supported after ::slotted().
                 SimpleSelector::Slotted(_) => {
                     !matches!(&compound[j + 1..], [SimpleSelector::PseudoElement(p)] if p == "permission-icon")
+                }
+                SimpleSelector::Part(..) => {
+                    i != 0 || !matches!(&compound[j + 1..], [] | [SimpleSelector::PseudoElement(_)])
                 }
                 _ => false,
             }
@@ -493,7 +563,9 @@ fn add(s: Specificity, simple: &SimpleSelector) -> Specificity {
             let classes = name.matches(':').count() as u32 - 2 * chained;
             Specificity(s.0, s.1 + classes, s.2 + 1 + chained)
         }
-        SimpleSelector::Slotted(arg) => plus(Specificity(s.0, s.1, s.2 + 1), arg.specificity),
+        SimpleSelector::Slotted(arg) | SimpleSelector::Part(_, arg) => {
+            plus(Specificity(s.0, s.1, s.2 + 1), arg.specificity)
+        }
         SimpleSelector::Id(_) => Specificity(s.0 + 1, s.1, s.2),
         SimpleSelector::PseudoClass(PseudoClass::Where(_)) => s,
         SimpleSelector::PseudoClass(PseudoClass::Host(Some(arg))) => {
@@ -568,6 +640,7 @@ fn pseudo_class(name: &str) -> Result<SimpleSelector, SelectorError> {
         "required" => PseudoClass::Required(true),
         "optional" => PseudoClass::Required(false),
         "open" => PseudoClass::Open,
+        "popover-open" => PseudoClass::PopoverOpen,
         "root" | "scope" => PseudoClass::Root,
         "host" => PseudoClass::Host(None),
         "empty" => PseudoClass::Empty,
@@ -915,7 +988,7 @@ impl StateUse {
         for simple in selector.compounds.iter().flatten() {
             match simple {
                 SimpleSelector::PseudoClass(class) => self.add_class(class),
-                SimpleSelector::Slotted(arg) => self.add_selector(arg),
+                SimpleSelector::Slotted(arg) | SimpleSelector::Part(_, arg) => self.add_selector(arg),
                 _ => {}
             }
         }
@@ -1301,12 +1374,43 @@ const MAX_LANG_RANGES: usize = 64;
 // language attribute is immutable for the lifetime of the pass.
 pub(crate) struct MatchState {
     pub(crate) shadow_host: Option<usize>,
+    /// The search is for the host of a part whose names have been compared.
+    pub(crate) part: bool,
     context: MatchingContext,
     languages: std::collections::HashMap<usize, LanguageSource>,
     document_language: Option<LanguageSource>,
 }
 
 impl MatchState {
+    /// Whether a selector with `::part()` matches a part with these names, sorted, of `host`.
+    pub(crate) fn match_part(
+        &mut self,
+        selector: &Selector,
+        part: DomElement<'_>,
+        host: NodeId,
+        names: &[&str],
+        left: &mut usize,
+    ) -> Option<bool> {
+        let Some((wanted, classes)) = selector.part() else {
+            return Some(false);
+        };
+        charge(left, 1 + wanted.len())?;
+        if !wanted.iter().all(|name| names.binary_search(&name.as_str()).is_ok()) {
+            return Some(false);
+        }
+        for class in &classes.compounds[0] {
+            if matches!(class, SimpleSelector::PseudoClass(class) if class.asks_the_tree())
+                || !matches_simple(class, part, self, left)?
+            {
+                return Some(false);
+            }
+        }
+        self.part = true;
+        let found = search(selector, DomElement { node: host, ..part }, self, left);
+        self.part = false;
+        found
+    }
+
     pub(crate) fn context(&self) -> &MatchingContext {
         &self.context
     }
@@ -1391,6 +1495,7 @@ impl MatchState {
     pub(crate) fn new(context: MatchingContext) -> Self {
         Self {
             shadow_host: None,
+            part: false,
             context,
             languages: Default::default(),
             document_language: None,
@@ -1458,6 +1563,7 @@ fn match_host<E: Element>(
             }
             SimpleSelector::PseudoClass(Has(_)) => matched &= matches_simple(simple, host, cx, left)?,
             SimpleSelector::PseudoElement(_) => {}
+            SimpleSelector::Part(..) => matched &= cx.part,
             _ => return Some(Disallowed),
         }
     }
@@ -1546,6 +1652,7 @@ fn matches_simple<E: Element>(
     Some(match simple {
         SimpleSelector::Namespace(ns) => ns.as_ref().is_none_or(|n| *n == element.namespace()),
         SimpleSelector::Universal | SimpleSelector::PseudoElement(_) => true,
+        SimpleSelector::Part(..) => cx.part,
         // The cascade checked the argument before searching from the assigned slot.
         SimpleSelector::Slotted(_) => cx.shadow_host.is_some() && element.local_name() == "slot",
         SimpleSelector::Type(name) => {
@@ -1886,7 +1993,7 @@ fn matches_pseudo_class<E: Element>(
         }
         PseudoClass::Open => element.is_open(),
         PseudoClass::Link | PseudoClass::AnyLink => element.is_link(),
-        PseudoClass::Visited => false,
+        PseudoClass::Visited | PseudoClass::PopoverOpen => false,
         PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
             let negate = matches!(class, PseudoClass::Not(_));
             for selector in list {

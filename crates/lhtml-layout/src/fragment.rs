@@ -148,54 +148,6 @@ impl Scrolled {
     }
 }
 
-/// What holds a point's or a drawing's clips on the way down the fragments: a box's own
-/// children are inside its clip, but an absolutely positioned or fixed descendant only
-/// inside its containing block's (CSS 2.2 §11.1.1).
-#[derive(Clone, Copy, Debug)]
-pub struct Clips<T> {
-    flow: T,
-    absolute: T,
-    fixed: T,
-}
-
-impl<T: Copy> Clips<T> {
-    pub fn new(clip: T) -> Self {
-        Clips {
-            flow: clip,
-            absolute: clip,
-            fixed: clip,
-        }
-    }
-
-    /// The clip `b` is in.
-    pub fn around(&self, b: &BoxFragment) -> T {
-        match b.style.position {
-            Position::Absolute => self.absolute,
-            Position::Fixed => self.fixed,
-            _ => self.flow,
-        }
-    }
-
-    /// The clip a line or a text is in.
-    pub fn flow(&self) -> T {
-        self.flow
-    }
-
-    /// The clips of `b`'s children, whose in-flow ones are in `clip`.
-    pub fn inside(self, b: &BoxFragment, clip: T) -> Self {
-        let root = b.is_transform_root();
-        Clips {
-            flow: clip,
-            absolute: if root || b.style.position != Position::Static || b.style.stacking_item {
-                clip
-            } else {
-                self.absolute
-            },
-            fixed: if root { clip } else { self.fixed },
-        }
-    }
-}
-
 impl Affine {
     pub const IDENTITY: Affine = Affine([1., 0., 0., 1., 0., 0.]);
 
@@ -270,12 +222,18 @@ impl Affine {
 impl BoxFragment {
     /// Concrete object rectangle relative to the content box, before clipping.
     /// Object positioning uses signed free space, including overflow from cover.
+    /// With `object-view-box`, this is the fitted view box, as if it were the whole image.
     pub fn object_rect(&self) -> Option<Rect> {
         use lhtml_css::properties::ObjectFit;
         let image = self.image.as_ref()?;
         let area = (self.content.width, self.content.height);
-        let natural = image.svg.map_or((image.width, image.height), |svg| svg.resolve(area));
-        let ratio = image.svg.map_or(Some(image.width / image.height), |svg| svg.ratio);
+        let image_natural = image.svg.map_or((image.width, image.height), |svg| svg.resolve(area));
+        let view = object_view_box(image, &self.style);
+        let natural = view.map_or(image_natural, |(_, _, w, h)| (w, h));
+        let ratio = view.map_or_else(
+            || image.svg.map_or(Some(image.width / image.height), |svg| svg.ratio),
+            |(_, _, w, h)| Some(w / h),
+        );
         let (width, height) = match self.style.object_fit {
             ObjectFit::Fill => area,
             ObjectFit::None => natural,
@@ -293,6 +251,21 @@ impl BoxFragment {
             width,
             height,
         ))
+    }
+
+    /// Where the full image is drawn relative to the content box: the view box is
+    /// mapped onto [`Self::object_rect`], and the rest of the image sits around it.
+    pub fn object_paint_rect(&self) -> Option<Rect> {
+        let dest = self.object_rect()?;
+        let image = self.image.as_ref()?;
+        let Some((vx, vy, vw, vh)) = object_view_box(image, &self.style) else {
+            return Some(dest);
+        };
+        let area = (self.content.width, self.content.height);
+        let (nw, nh) = image.svg.map_or((image.width, image.height), |svg| svg.resolve(area));
+        let sx = dest.width / vw;
+        let sy = dest.height / vh;
+        Some(Rect::new(dest.x - vx * sx, dest.y - vy * sy, nw * sx, nh * sy))
     }
 
     pub fn padding_box(&self) -> Rect {
@@ -365,6 +338,12 @@ impl BoxFragment {
         (matrix != Affine::IDENTITY).then_some(matrix)
     }
 
+    /// Whether the piece of an inline box holds what stands in it on the line. The contents of
+    /// other inline boxes follow them as siblings.
+    pub fn nests_inline_content(&self) -> bool {
+        matches!(self.style.position, Position::Relative | Position::Sticky) || self.style.opacity < 1.
+    }
+
     /// Whether the box is the containing block of its absolutely positioned descendants.
     pub fn holds_absolute(&self) -> bool {
         self.style.position != Position::Static || self.style.contain.any || self.is_transform_root()
@@ -399,6 +378,25 @@ impl BoxFragment {
             height: (area.bottom() - self.content.height - self.padding.bottom).max(0.),
         }
     }
+}
+
+/// Natural width and height the view box percentages resolve against: both dimensions
+/// of a raster, or both of an SVG that states them. Missing or zero is no natural size.
+pub(crate) fn image_natural_for_view_box(image: &ImageInfo) -> Option<(f32, f32)> {
+    if let Some(svg) = image.svg {
+        match (svg.width, svg.height) {
+            (Some(w), Some(h)) if w > 0. && h > 0. => Some((w, h)),
+            _ => None,
+        }
+    } else if image.width > 0. && image.height > 0. {
+        Some((image.width, image.height))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn object_view_box(image: &ImageInfo, style: &ComputedValues) -> Option<(f32, f32, f32, f32)> {
+    style.object_view_box.resolve(image_natural_for_view_box(image)?)
 }
 
 /// Records every scroll container's scrollable overflow in a finished tree.
@@ -786,6 +784,8 @@ pub struct LineFragment {
     pub rect: Rect,
     /// Content after a forced break cannot share this line.
     pub forced_break: bool,
+    /// How much of its height is only there to reach the end of the floats that its `br` clears.
+    pub cleared: f32,
     /// The baseline, from the line's top.
     pub baseline: f32,
     /// What the line holds, in painting order: an inline box's fragment comes before the

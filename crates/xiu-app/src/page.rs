@@ -224,6 +224,7 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
                 language: None,
                 features: &[],
                 letter_spacing: 0.,
+                context: [""; 2],
                 size_adjust: None,
             };
             text.shape(&request).width
@@ -995,11 +996,11 @@ pub(crate) mod tests {
         // Unknown items cannot be constructed in the typed API. Check the reader and the host's
         // version gate independently.
         let mut list = original.clone();
-        for version in [(0, 5), (1, 0), (1, 4)] {
+        for version in [(0, 6), (1, 0), (1, 5)] {
             (list.version.major, list.version.minor) = version;
             assert_eq!(check_list(&list, false), Err(UNKNOWN_LIST), "{version:?}");
         }
-        assert_eq!(FormatVersion::CURRENT, FormatVersion { major: 0, minor: 4 });
+        assert_eq!(FormatVersion::CURRENT, FormatVersion { major: 0, minor: 5 });
         let mut wire = DisplayList::new(original.viewport);
         wire.push(DisplayItem::PushClip { rect, radii: None });
         wire.push(DisplayItem::PopClip);

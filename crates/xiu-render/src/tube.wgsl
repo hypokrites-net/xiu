@@ -58,7 +58,9 @@ struct Tube {
     darker: f32,
     // how many crests of the oscillator's wave lie between the panel's top and its bottom
     hunt_rows: f32,
-    unused: f32,
+    // 1 while `pressed` is this frame's picture, drawn from the letters' shapes where the lit
+    // area lies in the panel (without what the high voltage adds); 0: there is none
+    shapes: f32,
     // how far the beam stands off the middle, in pixels
     off: vec2f,
     // how much too large the picture is with the high voltage under its mark: a dark picture,
@@ -83,6 +85,8 @@ struct Vertex {
 @group(0) @binding(1) var console: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> tube: Tube;
 @group(0) @binding(3) var columns: texture_2d<f32>;
+// The picture pressed, as colour times cover: each pixel the mean of the piece it stands for.
+@group(0) @binding(4) var pressed: texture_2d<f32>;
 
 // The picture's levels as light, and light as the target's levels.
 fn to_light(levels: vec3f) -> vec3f {
@@ -91,6 +95,14 @@ fn to_light(levels: vec3f) -> vec3f {
 
 fn from_light(light: vec3f) -> vec3f {
     return mix(sqrt(light), light, tube.linear);
+}
+
+// The pressed picture's numbers as light. Where the target takes levels, a level `x` was written
+// as `x` times a mix of 1 and `x`, by `even` (outline.wgsl): that backwards, and its square.
+fn pressed_light(written: vec3f, even: f32) -> vec3f {
+    let plain = 1. - even;
+    let levels = 2. * written / max(plain + sqrt(plain * plain + 4. * even * written), vec3f(0.000001));
+    return mix(levels * levels, written, tube.linear);
 }
 
 @vertex fn vs_columns(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -271,36 +283,52 @@ fn coloured(mean: vec3f, shown: f32, rows: f32) -> vec3f {
         var light = coloured(column.rgb, line, piece.y);
         var ink = min(column.a * piece.y, 1.);
         if tube.picture > 0. && outside < 1. {
-            // The picture itself: the light of the rows that fall on this pixel, added up;
-            // across its columns the mean. A piece of one row or one column is that pixel of
-            // the picture, whole: the clear picture comes out pixel for pixel.
-            let one = piece < vec2f(1.0001);
-            let first = select(centre.y - 0.5 * piece.y, floor(centre.y), one.y);
-            let last = first + select(piece.y, 1., one.y);
-            let top = max(i32(floor(first)), 0);
-            let bottom = min(i32(ceil(last)), limit.y + 1);
-            let taps = clamp(i32(ceil(piece.x)), 1, 16);
+            // Pressed, the letters are not the still picture's pixels added up but drawn for
+            // the size they are seen at, from their shapes: that picture takes over evenly as
+            // the pressing begins (all of it where a pixel stands for half as much again), so
+            // nothing jumps where the still picture ends.
+            let shut = 0.25 / (tube.half.x * tube.half.y) - 1.;
+            let shapes = tube.shapes * clamp(2. * shut, 0., 1.);
             var sum = vec4f(0.);
-            for (var tap = 0; tap < taps; tap++) {
-                let at = centre.x + ((f32(tap) + 0.5) / f32(taps) - 0.5) * piece.x - 0.5;
-                let whole = select(floor(at), floor(centre.x), one.x);
-                let part = select(at - whole, 0., one.x);
-                let left = clamp(i32(whole), 0, limit.x);
-                let right = clamp(i32(whole) + 1, 0, limit.x);
-                for (var row = top; row < bottom; row++) {
-                    // the share of this row that falls on the pixel
-                    let share = min(f32(row) + 1., last) - max(f32(row), first);
-                    if share > 0. {
-                        let here = mix(
-                            textureLoad(console, vec2i(left, row), 0),
-                            textureLoad(console, vec2i(right, row), 0),
-                            part,
-                        );
-                        sum += vec4f(to_light(here.rgb), here.a) * share;
+            if shapes < 1. {
+                // The still picture: the light of the rows that fall on this pixel, added up;
+                // across its columns the mean, each by its share too. A piece of one row or
+                // one column is that pixel of the picture, whole: the clear picture comes out
+                // pixel for pixel, and the pressing leaves it evenly.
+                let one = piece < vec2f(1.0001);
+                let first = select(centre - 0.5 * piece, floor(centre), one);
+                let last = first + select(piece, vec2f(1.), one);
+                let begin = max(vec2i(floor(first)), vec2i(0));
+                let end = min(vec2i(ceil(last)), limit + vec2i(1));
+                for (var row = begin.y; row < end.y; row++) {
+                    let high = max(min(f32(row) + 1., last.y) - max(f32(row), first.y), 0.);
+                    for (var column = begin.x; column < end.x; column++) {
+                        let wide = max(min(f32(column) + 1., last.x) - max(f32(column), first.x), 0.);
+                        let here = textureLoad(console, vec2i(column, row), 0);
+                        sum += vec4f(to_light(here.rgb), here.a) * (high * wide);
                     }
                 }
+                sum /= last.x - first.x;
             }
-            sum /= f32(taps);
+            if shapes > 0. {
+                // It lies where a steady beam lights it, pixel on pixel; with the beam off its
+                // place, between four of its pixels, reckoned by hand in steps of a 64th.
+                let fine = vec2f(textureDimensions(pressed));
+                let most = vec2i(fine) - vec2i(1);
+                let exact = (vec2f(0.5) + near / (1. + v.swell) / tube.size) * fine - vec2f(0.5);
+                let spot = floor(exact * 64. + vec2f(0.5)) / 64.;
+                let whole = floor(spot);
+                let part = spot - whole;
+                let a = clamp(vec2i(whole), vec2i(0), most);
+                let b = clamp(vec2i(whole) + vec2i(1), vec2i(0), most);
+                let drawn = mix(
+                    mix(textureLoad(pressed, a, 0), textureLoad(pressed, vec2i(b.x, a.y), 0), part.x),
+                    mix(textureLoad(pressed, vec2i(a.x, b.y), 0), textureLoad(pressed, b, 0), part.x),
+                    part.y,
+                );
+                let shown = vec4f(pressed_light(drawn.rgb, clamp(shut / 3., 0., 1.)), drawn.a);
+                sum = mix(sum, shown * piece.y, shapes);
+            }
             let mean = lifted(sum.rgb / piece.y, over);
             let picture = coloured(mean, kept(most_of(mean), piece.y), piece.y);
             light = mix(light, picture, tube.picture);

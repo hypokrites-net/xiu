@@ -20,6 +20,27 @@ default; a Xiu built with `--no-default-features` shows none.
 | Elements of its own | `lm-tabs`, `lm-menu`, `lm-side`, `lm-api-cards`, `lm-icon` and `lm-theme` work without scripts. [An example](../crates/xiu-draw/tests/fixtures/pages/custom-elements.html) |
 | Forms | Fields, check boxes, radio buttons, lists and sliders can be used. Nothing is sent |
 
+## What a page can look like
+
+Xiu has an engine of its own for pages, not one of a browser. It draws what most written pages need:
+
+- text with headings, lists, tables, quotations and links, in the fonts of your computer or of the page,
+- flex boxes, grids with subgrids, floats, columns, and boxes that are placed or that stay while the page scrolls,
+- text from right to left and from top to bottom,
+- colours, gradients, shadows, round corners, turned and scaled boxes, and boxes cut to a shape with `clip-path`,
+- pictures, and SVG drawings also inside the page.
+
+It cannot do these:
+
+- Nothing that needs a script, so no `canvas` and no page that builds itself. A page from the web that you saved often
+  is one of those and stays empty.
+- No sound and no video. Of a `video` its `poster` picture is shown.
+- No `iframe`.
+- No `popover`: an element with it is not shown.
+- No blend modes, no turning in depth (3D), and no `image-rendering`: small pictures get smooth when they are enlarged.
+- Links are blue but not underlined, lists inside lists have the same marks as the outer one, and a disabled button looks
+  like any other, unless the page has styles for them.
+
 What is missing or not allowed is left out, and the rest is shown. If the page itself cannot be read, the window says why
 and stays as it was. A fault in the drawing of a page ends that page and not the window.
 
@@ -33,9 +54,7 @@ what was typed into fields. It does not remember pages after the window is close
   bottom. The page does not scroll by itself at the edge of a drag.
 - On a page that has `lm-` tabs or menus, `Tab` does not reach links in running text.
 - There is no bar for scrolling a page.
-- A menu that is opened from a bar with `position: fixed` after scrolling can stand in the wrong place, and a label in
-  such a bar that lies over other text does not reach its field.
-- Clicks inside a document of a frameset, and `iframe`, do not work.
+- Clicks inside a document of a frameset do not work.
 - Screen readers get paragraphs, links and fields with their values, but no headings or tables, no caret in a field and
   nothing of a frameset. Up to 4,096 texts and links are told.
 - A password field shows dots. A screen reader hears that it is one, and not whether it is empty.

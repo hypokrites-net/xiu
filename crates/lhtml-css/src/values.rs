@@ -85,6 +85,25 @@ pub struct FontUnitMetrics {
     pub normal_line_height: Option<f32>,
 }
 
+/// What `1lh` is (CSS Values 4 §6.1.1): the `line-height` of an element.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineUnit {
+    Px(f32),
+    /// `normal` at this `font-size`: the height the selected face gives it.
+    Normal(f32),
+}
+
+impl LineUnit {
+    /// The line height in px. `metrics` of the element's face are looked up only for `normal`;
+    /// a face without them counts 1.2em.
+    pub fn to_px(self, metrics: impl FnOnce() -> FontUnitMetrics) -> f32 {
+        match self {
+            LineUnit::Px(px) => px,
+            LineUnit::Normal(size) => clamp_length(size * metrics().normal_line_height.unwrap_or(1.2)),
+        }
+    }
+}
+
 /// What resolving a length needs: the font sizes, face metrics and viewport.
 #[derive(Clone, Copy)]
 pub struct LengthContext<'a> {
@@ -94,8 +113,8 @@ pub struct LengthContext<'a> {
     pub font_size: f32,
     /// The root element's computed `font-size`.
     pub root_font_size: f32,
-    /// The element's used `line-height` (its parent's, when `line-height` itself is resolved).
-    pub line_height: f32,
+    /// The element's `line-height` (its parent's, when `line-height` itself is resolved).
+    pub line_height: LineUnit,
     pub viewport_width: f32,
     pub viewport_height: f32,
 }
@@ -135,7 +154,7 @@ impl Length {
             LengthUnit::Rex | LengthUnit::Rch => v * cx.root_font_size * 0.5,
             LengthUnit::Ic => v * cx.font_size,
             LengthUnit::Ric => v * cx.root_font_size,
-            LengthUnit::Lh => v * cx.line_height,
+            LengthUnit::Lh => v * cx.line_height.to_px(cx.font_metrics),
             LengthUnit::Vw => v * cx.viewport_width / 100.0,
             LengthUnit::Vh => v * cx.viewport_height / 100.0,
             LengthUnit::Vmin => v * cx.viewport_width.min(cx.viewport_height) / 100.0,
@@ -657,6 +676,87 @@ impl ComputedLength {
     }
 }
 
+impl ComputedLength {
+    /// `100%` less the lengths, for a basis that is not negative: an edge that is given from
+    /// the start, as an inset from the end. `None` when more than one of them is math that
+    /// compares lengths with percentages, or one that takes three comparisons.
+    pub(crate) fn from_end(lengths: &[ComputedLength]) -> Option<ComputedLength> {
+        let positive = |&(px, percent): &(f32, f32)| px >= 0. && percent >= 0.;
+        let mut rest = (0., 1.);
+        let mut compared: Option<(MixedKind, Vec<(f32, f32)>)> = None;
+        for length in lengths {
+            let (kind, terms) = match *length {
+                ComputedLength::Px(px) => (None, vec![(px, 0.)]),
+                ComputedLength::Percent(percent) => (None, vec![(0., percent)]),
+                ComputedLength::Calc {
+                    px,
+                    percent,
+                    non_negative,
+                } => {
+                    let term = (px, percent);
+                    if non_negative && !positive(&term) {
+                        (Some(MixedKind::Max), vec![term, (0., 0.)])
+                    } else {
+                        (None, vec![term])
+                    }
+                }
+                ComputedLength::PercentageComparison(comparison, non_negative) => match comparison.mixed_terms() {
+                    None => {
+                        let percent = comparison.positive_basis;
+                        (None, vec![(0., if non_negative { percent.max(0.) } else { percent })])
+                    }
+                    Some((kind, mut terms)) => {
+                        let least = |i: usize| positive(&terms[i]);
+                        let at_least_zero = match kind {
+                            MixedKind::Min => least(0) && least(1),
+                            MixedKind::Max => least(0) || least(1),
+                            MixedKind::Clamp => least(0) || (least(1) && least(2)),
+                            MixedKind::MinOfMax => least(0) && (least(1) || least(2)),
+                        };
+                        if !non_negative || at_least_zero {
+                            (Some(kind), terms)
+                        } else if kind == MixedKind::Min {
+                            terms.insert(0, (0., 0.));
+                            (Some(MixedKind::Clamp), terms)
+                        } else {
+                            return None;
+                        }
+                    }
+                },
+            };
+            match kind {
+                None => rest = (rest.0 - terms[0].0, rest.1 - terms[0].1),
+                Some(_) if compared.is_some() => return None,
+                Some(kind) => compared = Some((kind, terms)),
+            }
+        }
+        let Some((kind, mut terms)) = compared else {
+            return Some(match rest {
+                (0., percent) => ComputedLength::Percent(percent),
+                (px, percent) => ComputedLength::Calc {
+                    px,
+                    percent,
+                    non_negative: false,
+                },
+            });
+        };
+        for (px, percent) in &mut terms {
+            (*px, *percent) = (rest.0 - *px, rest.1 - *percent);
+        }
+        // the larger a length, the smaller what is left
+        let kind = match kind {
+            MixedKind::Min => 2,
+            MixedKind::Max => 1,
+            MixedKind::Clamp => 4,
+            MixedKind::MinOfMax => 3,
+        };
+        Some(ComputedLength::PercentageComparison(
+            PercentageComparison::mixed(kind, &terms),
+            false,
+        ))
+    }
+}
+
 /// A computed `<length-percentage> | auto`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ComputedLengthOrAuto {
@@ -726,6 +826,8 @@ impl Rgba {
 pub enum Color {
     Rgba(Rgba),
     CurrentColor,
+    /// `color-mix()` with `currentcolor` in it, which is no colour before that is known.
+    CurrentMix(CurrentMix),
 }
 
 impl Color {
@@ -734,8 +836,77 @@ impl Color {
         match self {
             Color::Rgba(rgba) => rgba,
             Color::CurrentColor => current,
+            Color::CurrentMix(mix) => {
+                let [own, other] = mix.shares.map(|share| f32::from(share) / 10_000.);
+                Space::Oklab.weighted(Hue::Shorter, (current, own), (mix.other, other))
+            }
         }
     }
+}
+
+/// `currentcolor` and another colour, mixed in Oklab (css-color-5 §2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CurrentMix {
+    other: Rgba,
+    /// The percentages of `currentcolor` and of the other one, in hundredths.
+    shares: [u16; 2],
+}
+
+/// The `<system-color>`s of buttons (css-color-4 §6.2) in the UA style sheet's light widgets,
+/// also by the names that are deprecated (appendix A).
+fn button_color(name: &str) -> Option<Rgba> {
+    let rgb = match name.to_ascii_lowercase().as_str() {
+        "buttontext" => 0x000000,
+        "buttonface" | "buttonhighlight" | "buttonshadow" | "threedface" => 0xefefef,
+        "buttonborder" | "activeborder" | "inactiveborder" | "threeddarkshadow" | "threedhighlight"
+        | "threedlightshadow" | "threedshadow" | "windowframe" => 0x767676,
+        _ => return None,
+    };
+    Some(Rgba::from_rgb_u32(rgb))
+}
+
+/// `color-mix()` of two colours (css-color-5 §2), in Oklab when no space is named. One with
+/// `currentcolor` keeps it for later, which holds only an Oklab mix and one with `transparent`,
+/// the same in every space.
+fn color_mix(args: &[ComponentValue]) -> Option<Color> {
+    let mut p = ValueParser::new(args);
+    let named = p.attempt(|p| interpolation(p).filter(|_| matches!(p.next_token(), Some(Token::Comma))));
+    let (space, hue) = named.unwrap_or((Space::Oklab, Hue::Shorter));
+    let percentage = |p: &mut ValueParser<'_>| {
+        p.attempt(|p| match p.next_token()? {
+            Token::Percentage(n) if (0. ..=100.).contains(n) => Some(*n as f32 / 100.),
+            _ => None,
+        })
+    };
+    let part = |p: &mut ValueParser<'_>| {
+        let before = percentage(p);
+        let color = p.color()?;
+        Some((color, before.or_else(|| percentage(p))))
+    };
+    let (a, share_a) = part(&mut p)?;
+    if !matches!(p.next_token()?, Token::Comma) {
+        return None;
+    }
+    let (b, share_b) = part(&mut p)?;
+    let share_a = share_a.unwrap_or(1. - share_b.unwrap_or(0.5));
+    let share_b = share_b.unwrap_or(1. - share_a);
+    if !p.is_exhausted() || share_a + share_b == 0. {
+        return None;
+    }
+    let (other, own_share, other_share) = match (a, b) {
+        (Color::Rgba(a), Color::Rgba(b)) => {
+            return Some(Color::Rgba(space.weighted(hue, (a, share_a), (b, share_b))));
+        }
+        (Color::CurrentColor, Color::Rgba(other)) => (other, share_a, share_b),
+        (Color::Rgba(other), Color::CurrentColor) => (other, share_b, share_a),
+        (Color::CurrentColor, Color::CurrentColor) => (Rgba::TRANSPARENT, share_a + share_b, 0.),
+        _ => return None,
+    };
+    let hundredths = |share: f32| (share * 10_000.).round() as u16;
+    (other.a == 0 || space == Space::Oklab).then_some(Color::CurrentMix(CurrentMix {
+        other,
+        shares: [hundredths(own_share), hundredths(other_share)],
+    }))
 }
 
 /// CSS Color 4's named colours, sorted by name.
@@ -1167,11 +1338,8 @@ impl<'a> ValueParser<'a> {
             ComponentValue::Token(Token::Ident(name)) => {
                 if name.eq_ignore_ascii_case("currentcolor") {
                     Some(Color::CurrentColor)
-                } else if name.eq_ignore_ascii_case("threedface") {
-                    // CSS Color 4 §10: the same as ButtonFace, the color of the UA's buttons.
-                    Some(Color::Rgba(Rgba::from_rgb_u32(0xefefef)))
                 } else {
-                    named_color(name).map(Color::Rgba)
+                    named_color(name).or_else(|| button_color(name)).map(Color::Rgba)
                 }
             }
             ComponentValue::Token(Token::Hash { value, .. }) => hex_color(value).map(Color::Rgba),
@@ -1183,6 +1351,7 @@ impl<'a> ValueParser<'a> {
             {
                 gradient_color(&mut ValueParser::new(std::slice::from_ref(v)), &mut false, &mut None)
             }
+            ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("color-mix") => color_mix(args),
             ComponentValue::Function { name, args } => color_function(name, args).map(Color::Rgba),
             _ => None,
         })
@@ -1311,6 +1480,7 @@ pub(crate) fn number_function(name: &str, args: &[ComponentValue], depth: usize)
         .into_iter()
         .map(|part| match calc_group(part, depth, true)? {
             (value, CalcUnit::Number) => Some(value),
+            (value, _) if name == "sign" => Some(value),
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
@@ -2143,6 +2313,51 @@ fn gradient_color(p: &mut ValueParser<'_>, modern: &mut bool, source: &mut Optio
         t => turns(t).map(|a| a * 360.),
     };
     let name = name.to_ascii_lowercase();
+    // CSS Color 5 relative Lab/LCH: convert the origin before resolving
+    // channel identifiers in numeric expressions. Omitted alpha is inherited.
+    let relative;
+    let mut default_alpha = 255;
+    if matches!(name.as_str(), "lab" | "lch") && q.keyword("from") {
+        let Color::Rgba(origin) = q.color()? else { return None };
+        let (space, labels) = if name == "lab" {
+            (Space::Lab(CieStops::default()), ["l", "a", "b", "alpha"])
+        } else {
+            (Space::Lch(CieStops::default()), ["l", "c", "h", "alpha"])
+        };
+        let [l, a, b] = space.components(origin);
+        let channels = [l, a, b, f32::from(origin.a) / 255.];
+        default_alpha = origin.a;
+        fn substitute(v: &mut ComponentValue, labels: &[&str; 4], channels: &[f32; 4]) {
+            match v {
+                ComponentValue::Token(Token::Ident(s)) => {
+                    if let Some(i) = labels.iter().position(|n| s.eq_ignore_ascii_case(n)) {
+                        *v = ComponentValue::Token(Token::Number {
+                            value: f64::from(channels[i]),
+                            integer: false,
+                            signed: false,
+                        });
+                    }
+                }
+                ComponentValue::Function { args, .. } | ComponentValue::Block { contents: args, .. } => {
+                    args.iter_mut().for_each(|v| substitute(v, labels, channels));
+                }
+                _ => {}
+            }
+        }
+        let mut values = args[q.pos..].to_vec();
+        for v in &mut values {
+            substitute(v, &labels, &channels);
+            if let ComponentValue::Function { name, args } = v {
+                *v = ComponentValue::Token(Token::Number {
+                    value: number_function(name, args, 0)?,
+                    integer: false,
+                    signed: false,
+                });
+            }
+        }
+        relative = values;
+        q = ValueParser::new(&relative);
+    }
     let (space, channels) = match name.as_str() {
         "rgb" if q.keyword("from") => {
             let c = q.color()?;
@@ -2276,7 +2491,7 @@ fn gradient_color(p: &mut ValueParser<'_>, modern: &mut bool, source: &mut Optio
         _ => return None,
     };
     let alpha = if q.is_exhausted() {
-        255
+        default_alpha
     } else {
         if !matches!(q.next_token()?, Token::Delim('/')) {
             return None;
@@ -2722,6 +2937,15 @@ impl Space {
     pub fn mix(self, hue: Hue, a: Rgba, b: Rgba, t: f32) -> Rgba {
         let (channels, alpha) = self.mix_channels(hue, a, b, t);
         self.rgba(channels, alpha)
+    }
+
+    /// Two colours by their percentages (css-color-5 §2.1): their ratio mixes them, and what they
+    /// lack of 100% together makes the mix that much more transparent.
+    fn weighted(self, hue: Hue, (a, share_a): (Rgba, f32), (b, share_b): (Rgba, f32)) -> Rgba {
+        let sum = share_a + share_b;
+        let mut color = self.mix(hue, a, b, share_b / sum);
+        color.a = (color.a as f32 * sum.min(1.)).round() as u8;
+        color
     }
 
     fn mix_channels(self, hue: Hue, a: Rgba, b: Rgba, t: f32) -> ([f32; 3], u8) {

@@ -14,7 +14,7 @@ file.
 
 - When the window opens, each profile of the startup list gets a tab, in this order. A name can be there several times.
   Without a list the default profile opens once. If one cannot start, the others still do. If none can, Root is there.
-- An empty address bar opens the default profile, a name opens that profile. An address such as `shell://` opens a tab
+- An empty address line opens the default profile, a name opens that profile. An address such as `shell://` opens a tab
   without a profile, with the settings Xiu came with.
 - A tab keeps what it was opened with. `Enter` on a tab that failed or ended starts the same again, even if the profile
   was changed or deleted since.
@@ -73,6 +73,7 @@ From left to right, the first that is there.
 | Font | `font` of the profile, if it is installed; the system's monospace font; any monospace font. A character that is not in it comes from another font, else it is an empty box |
 | Colours | what the program in the tab sets, `scheme` of the profile if it is `amber` or `ice`, light grey on black |
 | Moving picture | `scheme` of the profile in front if it is `ball` or `mystify`, the last `scheme set`, none |
+| Opacity | solid under high contrast or with the system's transparency effects off, `opacity` of the profile in front, the last `opacity`, 100 |
 | Keyboard layout | what was chosen for the tab, `layout` of the profile, `system`. A tab without a profile shares Root's layout |
 | History | `scrollback` of the profile, 10,000 rows, and always at most 32 MiB for a tab and 256 MiB for all |
 
@@ -99,7 +100,7 @@ NAME   URL   FOLDER   LAYOUT   SCHEME   SCROLLBACK   BELL   and more
 - The first row names the version of the rows, the default profile and the startup list with commas. One row for each
   profile follows. `VERSION` is `1`; with `1+args` a column `args` follows `BELL`; with `2` the columns font, size, line
   height, letter spacing and padding; with `3` `args` and those five. A program stands behind them, as `program=` and
-  `program-args=`.
+  `program-args=`, and an opacity as `opacity=`.
 - There is room for 64 profiles and 4,096 characters in all.
 
 Change it by hand only while no window is open. What Xiu does with it:

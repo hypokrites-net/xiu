@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<!-- See: a framed group whose name stands in its upper line; in it a field with black text and one with a grey
+     placeholder; a checked and an empty box; a chosen and an empty round button; a closed list; two buttons. -->
+<html lang=en>
+<meta charset=utf-8>
+<title>page: forms</title>
+<style>
+body { margin: 4px; font-size: 8px; line-height: 10px }
+fieldset { margin: 0; padding: 4px; border: 1px solid #808080 }
+input, select, button { font-size: 8px; margin: 1px }
+input:not([type]) { width: 52px }
+</style>
+<form>
+<fieldset><legend>Who</legend>
+<input value=Ada><input placeholder=Town><br>
+<input type=checkbox checked><input type=checkbox><input type=radio name=r checked><input type=radio name=r>
+<br><select><option>One<option>Two</select>
+<br><button>Send</button><button disabled>Stop</button>
+</fieldset>
+</form>

@@ -600,6 +600,8 @@ struct Pages {
     index: IndexMap<Arc<GlyphKey>, EntryLoc>,
     side: u16,
     limit: usize,
+    /// How many glyphs were ever put out for another one.
+    evictions: u64,
 }
 
 impl Pages {
@@ -609,6 +611,7 @@ impl Pages {
             index: IndexMap::default(),
             side,
             limit,
+            evictions: 0,
         }
     }
 
@@ -699,6 +702,7 @@ impl Pages {
             index,
             side,
             limit,
+            evictions,
         } = self;
         // Pass 1: take a free shelf on any existing page before evicting anything.
         for (page, page_regions) in regions.iter_mut().enumerate() {
@@ -723,6 +727,7 @@ impl Pages {
             if let Ok(allocated) =
                 region.allocate_evicting(bitmap.width, bitmap.height, frame, |evicted| {
                     xiu_perf::counter("atlas.evictions", 1);
+                    *evictions += 1;
                     index.remove(evicted.as_ref());
                 })
             {
@@ -926,6 +931,13 @@ impl GlyphCache {
             .map(|p| &p.view)
             .ok_or(CacheError::Full)
     }
+    /// How many glyphs were ever put out of the atlas for another one. A caller that draws
+    /// placements it was given in an earlier frame compares this: while it is the same, every
+    /// one of them still holds its glyph.
+    pub fn evictions(&self) -> u64 {
+        self.mask.pages.evictions + self.colour.pages.evictions
+    }
+
     /// Call once across both consumers, after submitting all preceding draws.
     pub fn begin_frame(&mut self) {
         if xiu_perf::enabled() {
@@ -1283,6 +1295,14 @@ mod tests {
         for (r, expected) in [(&r0, p0), (&r1, p1), (&r2, p2), (&r3, p3), (&r4, p4)] {
             assert_eq!(pages.hit(&r.key, 2), Some(expected));
         }
+        // Nothing was put out so far, and the count says so. With every page full and no
+        // more allowed, the next glyph takes another one's place on a later frame: counted.
+        assert_eq!(pages.evictions, 0);
+        pages.limit = 2;
+        let r5 = record(5, 1, 32, 32);
+        pages.insert(&r5.key, &r5.bitmap, &r5, 1, 3).unwrap();
+        assert!(pages.evictions >= 1, "{}", pages.evictions);
+        assert_eq!(pages.regions.len(), 2);
     }
 
     #[test]

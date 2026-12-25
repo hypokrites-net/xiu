@@ -65,7 +65,7 @@ fn checksum(data: &[u8]) -> u32 {
 
 /// An sfnt file from its tables (sorted here by tag), with checksums and the head table's
 /// adjustment filled in.
-fn build_sfnt(flavor: u32, mut tables: Vec<([u8; 4], Vec<u8>)>) -> Result<Vec<u8>> {
+pub(crate) fn build_sfnt(flavor: u32, mut tables: Vec<([u8; 4], Vec<u8>)>) -> Result<Vec<u8>> {
     tables.sort_by_key(|t| t.0);
     if tables.windows(2).any(|w| w[0].0 == w[1].0) {
         return bad("duplicate table");
@@ -846,6 +846,23 @@ pub fn sample_joining_font(family: &str) -> Vec<u8> {
     sample_gsub_font(family, 0x628, gsub, b"init")
 }
 
+/// [`sample_font`] with a ligature: `a` maps to the box (glyph 1, 600 units wide), and the
+/// GSUB `feature` of the `latn` script joins two of them into glyph 2 (900 units wide, no
+/// outline). For tests of ligatures.
+#[doc(hidden)]
+pub fn sample_ligature_font(family: &str, feature: &[u8; 4]) -> Vec<u8> {
+    let mut gsub = Vec::new();
+    // header: version 1.0, ScriptList at 10, FeatureList at 30, LookupList at 44
+    be(&mut gsub, &[1, 0, 10, 30, 44]);
+    // ScriptList: latn -> Script at 8, its DefaultLangSys at 4 with one feature
+    gsub.extend_from_slice(&[0, 1]);
+    gsub.extend_from_slice(b"latn");
+    be(&mut gsub, &[8, 4, 0, 0, 0xffff, 1, 0]);
+    // LookupList: one ligature substitution of glyphs 1 1 by glyph 2
+    let join = [1, 4, 4, 0, 1, 8, 1, 8, 1, 14, 1, 1, 1, 1, 4, 2, 2, 1];
+    sample_gsub_with_lookups(family, 0x62, gsub, feature, &join)
+}
+
 /// [`sample_font`] with one variation axis, `THCK` from 0 to 1000 (default 0). Its MVAR
 /// table makes the underline up to 200 units thicker than the default instance's 50.
 #[doc(hidden)]
@@ -873,8 +890,24 @@ pub fn sample_underline_axis_font(family: &str) -> Vec<u8> {
     build_sfnt(0x0001_0000, tables).expect("a valid table set")
 }
 
+/// A two-layer glyph using CPAL followed by the foreground, for tests.
+#[doc(hidden)]
+pub fn sample_color_font() -> Vec<u8> {
+    let mut tables = sample_tables_of("Layers");
+    let words = |nums: &[u16]| nums.iter().flat_map(|v| v.to_be_bytes()).collect();
+    tables.push((*b"COLR", words(&[0, 1, 0, 14, 0, 20, 2, 1, 0, 2, 1, 0, 1, 0xffff])));
+    tables.push((
+        *b"CPAL",
+        words(&[
+            1, 2, 3, 4, 0, 30, 0, 1, 2, 0, 46, 0, 0, 0, 0, 0, 0x00ff, 0x00ff, 0x0080, 0xff00, 0x00ff, 0, 0xffff, 0, 0,
+            0, 1, 0, 3,
+        ]),
+    ));
+    build_sfnt(0x10000, tables).unwrap()
+}
+
 /// The tables of a [`sample_font`] 600 units wide.
-fn sample_tables_of(family: &str) -> Vec<([u8; 4], Vec<u8>)> {
+pub(crate) fn sample_tables_of(family: &str) -> Vec<([u8; 4], Vec<u8>)> {
     let base = sample_font(family, 600);
     let count = usize::from(u16::from_be_bytes([base[4], base[5]]));
     (0..count)
@@ -893,9 +926,22 @@ fn be(out: &mut Vec<u8>, values: &[i32]) {
     }
 }
 
+/// A LookupList of one single substitution (format 2) of glyph 1 by glyph 2.
+const SWAP: [i32; 13] = [1, 4, 1, 0, 1, 8, 2, 8, 1, 2, 1, 1, 1];
+
 /// [`sample_font`] with `a` and `letter` on glyph 1 and an empty glyph 2 that `feature`
-/// swaps for it; `gsub` holds the table's header and ScriptList.
-fn sample_gsub_font(family: &str, letter: i32, mut gsub: Vec<u8>, feature: &[u8; 4]) -> Vec<u8> {
+/// substitutes through its LookupList.
+pub(crate) fn sample_gsub_font(family: &str, letter: i32, gsub: Vec<u8>, feature: &[u8; 4]) -> Vec<u8> {
+    sample_gsub_with_lookups(family, letter, gsub, feature, &SWAP)
+}
+
+fn sample_gsub_with_lookups(
+    family: &str,
+    letter: i32,
+    mut gsub: Vec<u8>,
+    feature: &[u8; 4],
+    lookups: &[i32],
+) -> Vec<u8> {
     let mut tables = sample_tables_of(family);
     for (tag, data) in &mut tables {
         match &*tag {
@@ -929,8 +975,7 @@ fn sample_gsub_font(family: &str, letter: i32, mut gsub: Vec<u8>, feature: &[u8;
     gsub.extend_from_slice(&[0, 1]);
     gsub.extend_from_slice(feature);
     be(&mut gsub, &[8, 0, 1, 0]);
-    // LookupList: one single substitution (format 2) of glyph 1 by glyph 2
-    be(&mut gsub, &[1, 4, 1, 0, 1, 8, 2, 8, 1, 2, 1, 1, 1]);
+    be(&mut gsub, lookups);
     tables.push((*b"GSUB", gsub));
     build_sfnt(0x0001_0000, tables).expect("a valid table set")
 }

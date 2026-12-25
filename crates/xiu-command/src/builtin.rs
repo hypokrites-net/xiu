@@ -202,9 +202,9 @@ pub fn builtins() -> Registry {
         concat!(
             "profile set <name> <field> <value> (name|url|program|args|folder, layout, scheme amber|ice|window scheme name, ",
             "scrollback, bell on|off, default on, startup name,name, font family name, size 8–64 px, ",
-            "line-height 100–200 percent or 1.00–2.00, letter-spacing 0–16 px, padding 0–64 px. ",
+            "line-height 100–200 percent or 1.00–2.00, letter-spacing 0–16 px, padding 0–64 px, opacity 30–100 percent. ",
             "startup is the list of profiles that open with the window, whatever <name> is. ",
-            "Use - to reset program, args, folder, scheme, startup, font or size. ",
+            "Use - to reset program, args, folder, scheme, startup, font, size or opacity. ",
             "Ctrl+= increases tab size, Ctrl+- decreases it, Ctrl+0 restores profile size. ",
             "A program is a full path or a name found in PATH. ",
             "Separate args with spaces, quote words with spaces, write \"\" for a quote inside. ",
@@ -231,10 +231,17 @@ pub fn builtins() -> Registry {
     // New commands go here, at the end: an older command keeps its number in the audit records.
     add(
         &["row"],
-        "shows or sets what stands at the right of the row of tabs, and the row's colours",
+        "shows or sets what stands at the right of the row of tabs, the row's colours and its place",
         ROW_USAGE,
         Act,
         row,
+    );
+    add(
+        &["opacity"],
+        "shows or sets how much of the window's ground there is: the rest is see-through",
+        OPACITY_USAGE,
+        Act,
+        opacity,
     );
     registry
 }
@@ -361,7 +368,7 @@ pub fn local_commands() -> impl Iterator<Item = LocalCommand> {
         ),
         entry(
             &["new-tab"],
-            "opens the new tab address bar",
+            "opens the address line for a new tab",
             "new-tab",
             Arguments::None(LocalAction::NewTab),
         ),
@@ -690,8 +697,8 @@ fn overlay(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Resu
     line(out, if on { "overlay: on" } else { "overlay: off" })
 }
 
-pub(crate) const ROW_VERBS: [&str; 2] = ["set", "colours"];
-const ROW_USAGE: &str = "row [set NAME...|none] | [colours NAME]";
+pub(crate) const ROW_VERBS: [&str; 3] = ["set", "colours", "at"];
+const ROW_USAGE: &str = "row [set NAME...|none] | [colours NAME] | [at bottom|top]";
 
 /// The right side of the row of tabs is a list of plug-ins by name, in their order.
 fn row(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
@@ -725,6 +732,18 @@ fn row(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
                 );
             }
         }
+        [verb, place] if verb == "at" => {
+            if !ctx.set_row_at(place) {
+                return error(
+                    out,
+                    Status::Failed,
+                    &format!(
+                        "row: no place called {} (there are: bottom, top)",
+                        shown(place)
+                    ),
+                );
+            }
+        }
         _ => return wrong(),
     }
     let plugins = match ctx.row() {
@@ -733,8 +752,74 @@ fn row(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
     };
     line(
         out,
-        &format!("row: {plugins} (colours: {})", ctx.row_colours()),
+        &format!(
+            "row: {plugins} (at: {}, colours: {})",
+            ctx.row_at(),
+            ctx.row_colours()
+        ),
     )
+}
+
+pub(crate) const OPACITY_VERBS: [&str; 2] = ["cells", "blur"];
+const OPACITY_USAGE: &str = "opacity [30-100] | [cells on|off] | [blur on|off]";
+
+/// The window's ground in percent (100 is solid), and the two that go with it: whether cells
+/// with a colour of their own are let through too, and whether what is behind is blurred. What
+/// the system cannot do is said after the setting, which is kept as given.
+fn opacity(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
+    let mut wanted = ctx.opacity();
+    let switch = |word: &str| match word {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    match args {
+        [] => {}
+        [percent] if percent.bytes().all(|b| b.is_ascii_digit()) && !percent.is_empty() => {
+            let percent = percent
+                .parse()
+                .ok()
+                .filter(|p| crate::Opacity::in_range(*p));
+            let Some(percent) = percent else {
+                return error(
+                    out,
+                    Status::Failed,
+                    "opacity: from 30 to 100 percent (100 is solid)",
+                );
+            };
+            wanted.percent = percent;
+        }
+        [what, word] if what == "cells" || what == "blur" => {
+            let Some(on) = switch(word) else {
+                return wrong();
+            };
+            if what == "cells" {
+                wanted.cells = on;
+            } else {
+                wanted.blur = on;
+            }
+        }
+        _ => return wrong(),
+    }
+    if wanted != ctx.opacity() && !ctx.set_opacity(wanted) {
+        return error(out, Status::Failed, "opacity: not set");
+    }
+    let is = ctx.opacity();
+    let word = |on| if on { "on" } else { "off" };
+    let mut text = format!(
+        "opacity: {} % (cells: {}, blur: {})",
+        is.percent,
+        word(is.cells),
+        word(is.blur)
+    );
+    let (solid, sharp) = ctx.opacity_limits();
+    if let Some(why) = solid.filter(|_| is.percent < 100 || ctx.see_through_profile()) {
+        text.push_str(&format!("\nthe window stays solid: {why}"));
+    }
+    if let Some(why) = sharp.filter(|_| is.blur) {
+        text.push_str(&format!("\nnothing is blurred: {why}"));
+    }
+    line(out, &text)
 }
 
 fn scheme_list(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {

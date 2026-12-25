@@ -162,6 +162,89 @@ impl<'a> ProfileRequest<'a> {
     }
 }
 
+/// How much of the window's ground there is: the rest lets through what is behind the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opacity {
+    /// In percent, from [`Opacity::LEAST`] to 100; 100 is a solid window.
+    pub percent: u8,
+    /// Cells to which a program gave a colour of its own are let through too.
+    pub cells: bool,
+    /// What is behind the window is blurred, where the system does that.
+    pub blur: bool,
+}
+
+impl Default for Opacity {
+    fn default() -> Self {
+        Self::SOLID
+    }
+}
+
+impl Opacity {
+    /// The weakest ground there is, in percent.
+    pub const LEAST: u8 = 30;
+    /// What one press of a key changes, in percent.
+    pub const STEP: u8 = 5;
+    pub const SOLID: Self = Self {
+        percent: 100,
+        cells: false,
+        blur: false,
+    };
+
+    /// Whether `percent` is one a ground can have.
+    pub fn in_range(percent: u8) -> bool {
+        (Self::LEAST..=100).contains(&percent)
+    }
+
+    /// One step more of the ground, or one less, on the steps from the least to solid.
+    pub fn stepped(self, more: bool) -> Self {
+        let step = Self::STEP;
+        let percent = if more {
+            (self.percent / step + 1) * step
+        } else {
+            self.percent.div_ceil(step).saturating_sub(1) * step
+        };
+        Self {
+            percent: percent.clamp(Self::LEAST, 100),
+            ..self
+        }
+    }
+
+    /// As it is kept: the percent, then a word for each of the two that is on.
+    pub fn words(self) -> String {
+        let mut words = self.percent.to_string();
+        for (on, word) in [(self.cells, " cells"), (self.blur, " blur")] {
+            if on {
+                words.push_str(word);
+            }
+        }
+        words
+    }
+
+    /// From what [`Opacity::words`] gave; none for anything else.
+    pub fn from_words(words: &str) -> Option<Self> {
+        let mut words = words.split(' ');
+        let percent = words.next()?;
+        let plain = !percent.is_empty() && percent.bytes().all(|b| b.is_ascii_digit());
+        let percent = percent
+            .parse()
+            .ok()
+            .filter(|p| plain && Self::in_range(*p))?;
+        let mut kept = Self {
+            percent,
+            ..Self::SOLID
+        };
+        for word in words {
+            let on = match word {
+                "cells" if !kept.cells && !kept.blur => &mut kept.cells,
+                "blur" if !kept.blur => &mut kept.blur,
+                _ => return None,
+            };
+            *on = true;
+        }
+        Some(kept)
+    }
+}
+
 /// Presentation settings and window metadata available to a command.
 /// It cannot write to a pty or read the screen, scrollback, selection or clipboard.
 pub trait Context {
@@ -185,6 +268,19 @@ pub trait Context {
     fn row_colour_sets(&self) -> &[String];
     /// Choose the row's set of colours by name. Reject unknown names.
     fn set_row_colours(&mut self, name: &str) -> bool;
+    /// How see-through the window's ground is.
+    fn opacity(&self) -> Opacity;
+    /// Make it so. Refuse a percent no ground can have.
+    fn set_opacity(&mut self, opacity: Opacity) -> bool;
+    /// Why this window stays solid whatever is chosen, and why nothing behind it is blurred:
+    /// each none where the system does it.
+    fn opacity_limits(&self) -> (Option<&str>, Option<&str>);
+    /// Whether a profile asks for a see-through window in its tabs.
+    fn see_through_profile(&self) -> bool;
+    /// Where in the window the row stands: `bottom` or `top`.
+    fn row_at(&self) -> &str;
+    /// Put the row at `bottom` or `top`. Reject every other word.
+    fn set_row_at(&mut self, place: &str) -> bool;
     fn mystify(&self) -> bool;
     fn set_mystify(&mut self, on: bool);
     fn overlay(&self) -> bool;

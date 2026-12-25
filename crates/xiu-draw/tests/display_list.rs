@@ -2,8 +2,9 @@
 
 mod support;
 use lhtml_display_list::{
-    BorderStyle, Color, DisplayItem as Item, DisplayList, FontIndex, Glyph, ImageDescriptor,
-    ImageIndex, ImageRendering, Point, Radii, Rect, Sides, Size, TextRun,
+    BorderStyle, Color, DisplayItem as Item, DisplayList, FillRule, FontIndex, Glyph,
+    ImageDescriptor, ImageIndex, ImageRendering, Point, Radii, Rect, Sides, Size, TextRun,
+    polygon_coverage,
 };
 use support::{fixture, fixtures, golden, read_png};
 use xiu_draw::{
@@ -326,6 +327,126 @@ fn nested_opacity_composites_inside_parent_in_srgb_space() {
         probe(im, 2, 3, [127, 127, 127, 255], 1);
         probe(im, 5, 5, [191, 191, 191, 255], 1);
     });
+}
+
+fn polygon(points: &[(f32, f32)], rule: FillRule) -> Item {
+    Item::PushPolygonClip {
+        points: points.iter().map(|&(x, y)| Point { x, y }).collect(),
+        rule,
+        frame: None,
+    }
+}
+
+/// A star in one line: its middle is in it by one rule and not by the other.
+const STAR: [(f32, f32); 5] = [(20., 1.), (32., 37.), (1., 14.5), (39., 14.5), (8., 37.)];
+
+#[test]
+fn a_polygon_covers_a_group_as_the_display_list_says() {
+    let Some(gpu) = headless_device() else { return };
+    let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+    let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+    // Turned by a quarter and moved, at a scale that is no whole number.
+    let (matrix, scale) = ([0., 1., -1., 0., 43., 2.5], 1.5);
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let items = vec![
+            Item::PushTransform { matrix },
+            polygon(&STAR, rule),
+            // The seam of two halves must not be seen, nor an edge twice as dark.
+            rect(-9., -9., 29., 99., Color::BLACK),
+            rect(20., -9., 99., 99., Color::BLACK),
+            rect(-9., -9., 199., 199., Color::BLACK),
+            Item::PopPolygonClip,
+            Item::PopTransform,
+        ];
+        let (im, report) = drawer
+            .render_offscreen(&list(44., 44., items), scale, &mut cache, &mut (), &mut ())
+            .unwrap();
+        assert_eq!((im.width, im.height, report.layers), (66, 66, 1));
+        let place = |(x, y): (f32, f32)| [(43. - y) * scale, (x + 2.5) * scale].map(f64::from);
+        let covered = polygon_coverage(&STAR.map(place), rule, 66, 66);
+        assert!(covered.contains(&0) && covered.contains(&255));
+        for (i, covered) in covered.iter().enumerate() {
+            let left = 255 - covered;
+            let (x, y) = (i as u32 % 66, i as u32 / 66);
+            probe(&im, x, y, [left, left, left, 255], 1);
+        }
+        let middle = if rule == FillRule::NonZero {
+            BLACK
+        } else {
+            WHITE
+        };
+        probe(&im, 33, 33, middle, 0);
+    }
+}
+
+#[test]
+fn polygons_nest_with_opacity_and_an_empty_one_hides_its_group() {
+    let Some(gpu) = headless_device() else { return };
+    let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+    let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+    let mut render = |items| {
+        drawer
+            .render_offscreen(&list(16., 16., items), 1., &mut cache, &mut (), &mut ())
+            .unwrap()
+    };
+    let left = [(0., 0.), (8., 0.), (8., 16.), (0., 16.)];
+    let top = [(0., 0.), (16., 0.), (16., 8.), (0., 8.)];
+    let (im, report) = render(vec![
+        layer(0.5),
+        polygon(&left, FillRule::NonZero),
+        rect(0., 0., 16., 16., Color::BLACK),
+        layer(0.5),
+        polygon(&top, FillRule::NonZero),
+        rect(0., 0., 16., 16., Color::WHITE),
+        Item::PopPolygonClip,
+        Item::PopStackingContext,
+        Item::PopPolygonClip,
+        Item::PopStackingContext,
+        rect(15., 15., 1., 1., Color::BLACK),
+    ]);
+    assert_eq!(report.layers, 4);
+    probe(&im, 4, 4, [191, 191, 191, 255], 1);
+    probe(&im, 4, 12, [127, 127, 127, 255], 1);
+    probe(&im, 12, 4, WHITE, 0);
+    probe(&im, 12, 12, WHITE, 0);
+    probe(&im, 15, 15, BLACK, 0);
+    let line = [(2., 2.), (9., 9.)];
+    let outside = [(-9., -9.), (-1., -9.), (-1., -1.)];
+    for points in [&[][..], &line, &outside] {
+        let (im, _) = render(vec![
+            polygon(points, FillRule::NonZero),
+            rect(0., 0., 16., 16., Color::BLACK),
+            Item::PopPolygonClip,
+            rect(15., 15., 1., 1., Color::BLACK),
+        ]);
+        let white = im.pixels.iter().filter(|v| **v == 255).count();
+        assert_eq!(white, 16 * 16 * 4 - 3, "{points:?}");
+    }
+}
+
+#[test]
+fn polygons_that_take_too_long_are_refused() {
+    let Some(gpu) = headless_device() else { return };
+    let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+    let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+    let mut render = |groups, [w, h]: [f32; 2]| {
+        let group = [
+            polygon(&[(0., 0.), (w, 0.), (0., h)], FillRule::NonZero),
+            rect(0., 0., 1920., 1080., Color::BLACK),
+            Item::PopPolygonClip,
+        ];
+        let items = std::iter::repeat_n(&group, groups).flatten().cloned();
+        let list = list(1920., 1080., items.collect());
+        drawer.render_offscreen(&list, 1., &mut cache, &mut (), &mut ())
+    };
+    assert!(render(2, [1920., 1080.]).is_ok());
+    // a small one costs little, whatever it cuts
+    assert!(render(40, [20., 20.]).is_ok());
+    let refused = render(40, [1920., 1080.]).unwrap_err();
+    assert!(
+        matches!(refused, DrawError::Budget("polygon clips")),
+        "{refused}"
+    );
 }
 
 fn image_scene(rendering: ImageRendering) -> DisplayList {

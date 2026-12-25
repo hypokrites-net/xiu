@@ -267,7 +267,7 @@ fn the_uniform_is_what_the_shader_reads() {
         [
             "darker: f32",
             "hunt_rows: f32",
-            "unused: f32",
+            "shapes: f32",
             "off: vec2f",
             "swell: vec2f",
             "hunt: vec2f",
@@ -489,22 +489,20 @@ fn the_shader_reckons_no_wave_of_the_graphics_card_s_own() {
     );
     // and the picture is only ever read at places held inside it
     let reads: Vec<&str> = code.matches("textureLoad(console, ").collect();
-    assert_eq!(reads.len(), 3);
-    for place in [
-        "textureLoad(console, vec2i(column, row), 0)",
-        "textureLoad(console, vec2i(left, row), 0)",
-        "textureLoad(console, vec2i(right, row), 0)",
-    ] {
-        assert!(code.contains(place), "{place}");
-    }
+    assert_eq!(reads.len(), 2);
+    let place = "textureLoad(console, vec2i(column, row), 0)";
+    assert_eq!(code.matches(place).count(), 2);
+    // the pressed picture likewise, at the four places about one
+    assert_eq!(code.matches("textureLoad(pressed, ").count(), 4);
     for held in [
         "let column = clamp(i32(at.x), 0, size.x - 1);",
         "for (var row = 0; row < size.y; row++) {",
-        "let left = clamp(i32(whole), 0, limit.x);",
-        "let right = clamp(i32(whole) + 1, 0, limit.x);",
-        "let top = max(i32(floor(first)), 0);",
-        "let bottom = min(i32(ceil(last)), limit.y + 1);",
-        "for (var row = top; row < bottom; row++) {",
+        "let begin = max(vec2i(floor(first)), vec2i(0));",
+        "let end = min(vec2i(ceil(last)), limit + vec2i(1));",
+        "for (var row = begin.y; row < end.y; row++) {",
+        "for (var column = begin.x; column < end.x; column++) {",
+        "let a = clamp(vec2i(whole), vec2i(0), most);",
+        "let b = clamp(vec2i(whole) + vec2i(1), vec2i(0), most);",
     ] {
         assert!(code.contains(held), "{held}");
     }

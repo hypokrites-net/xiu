@@ -53,8 +53,8 @@ pub use box_tree::{
 };
 pub use flow::{BlockMeasurements, Viewport, layout, layout_changed};
 pub use fragment::{
-    Affine, BorderGap, BoxFragment, Clips, Fragment, FragmentKind, FragmentTree, LineFragment, Scrolled, Sides,
-    TextFragment, UsedTracks, overflow_sides,
+    Affine, BorderGap, BoxFragment, Fragment, FragmentKind, FragmentTree, LineFragment, Scrolled, Sides, TextFragment,
+    UsedTracks, overflow_sides,
 };
 
 /// Maximum fragments from one node, including the inline boxes reopened by
@@ -261,6 +261,59 @@ pub(crate) fn resolve_from_font(tree: &BoxTree, text: &mut dyn lhtml_text::TextS
     })
 }
 
+fn web_settings(style: &ComputedValues) -> std::sync::Arc<[lhtml_text::WebSettings]> {
+    use lhtml_css::properties::FaceStyle;
+    use lhtml_text::{FaceSelector, FontFeature, WebSettings};
+    let mut settings = Vec::new();
+    for (face, features, axes) in &style.font_rules.descriptors {
+        if !style
+            .font_family
+            .iter()
+            .any(|f| matches!(f, FontFamily::Named(name) if name.eq_ignore_ascii_case(&face.family)))
+        {
+            continue;
+        }
+        settings.push(WebSettings {
+            family: face.family.clone(),
+            face: Some(FaceSelector {
+                weight: face.weight,
+                explicit_weight: face.explicit_weight,
+                oblique_range: face.oblique_range,
+                stretch: face.stretch,
+                unicode_range: face.unicode_range.clone(),
+                style: match face.style {
+                    FaceStyle::Normal => FontStyle::Normal,
+                    FaceStyle::Italic => FontStyle::Italic,
+                    FaceStyle::Oblique => FontStyle::Oblique,
+                },
+            }),
+            features: features
+                .iter()
+                .map(|(&tag, &value)| FontFeature { tag, value })
+                .collect(),
+            variations: axes.clone(),
+        });
+    }
+    if !style.font_variant_alternates.is_empty() {
+        for family in style.font_family.iter().take(64) {
+            let FontFamily::Named(name) = family else { continue };
+            let features = style.font_rules.named_features(name, &style.font_variant_alternates);
+            if !features.is_empty() {
+                settings.push(WebSettings {
+                    family: name.clone(),
+                    face: None,
+                    features: features
+                        .into_iter()
+                        .map(|(tag, value)| FontFeature { tag, value })
+                        .collect(),
+                    variations: Default::default(),
+                });
+            }
+        }
+    }
+    settings.into()
+}
+
 /// The font matching inputs and variation coordinates for an element's text.
 pub fn font_query(style: &ComputedValues) -> FontQuery {
     let families = style
@@ -285,6 +338,28 @@ pub fn font_query(style: &ComputedValues) -> FontQuery {
     }
     FontQuery {
         families,
+        web_settings: web_settings(style),
+        automatic_slant: matches!(style.font_style, lhtml_css::properties::FontStyle::ObliqueAngle(_))
+            && !style.font_variation_settings.contains_key(b"slnt"),
+        synthesis: lhtml_text::SynthesisOptions {
+            weight: style.font_synthesis_weight,
+            style: style.font_synthesis_style == "auto"
+                || style.font_synthesis_style == "oblique-only"
+                    && matches!(
+                        style.font_style,
+                        lhtml_css::properties::FontStyle::Oblique | lhtml_css::properties::FontStyle::ObliqueAngle(_)
+                    ),
+            oblique_only: style.font_synthesis_style == "oblique-only",
+            small_caps: style.font_synthesis_small_caps
+                && matches!(
+                    style.font_variant_caps,
+                    lhtml_css::properties::FontVariantCaps::SmallCaps
+                        | lhtml_css::properties::FontVariantCaps::AllSmallCaps
+                        | lhtml_css::properties::FontVariantCaps::PetiteCaps
+                        | lhtml_css::properties::FontVariantCaps::AllPetiteCaps
+                ),
+            position: style.font_synthesis_position && style.font_variant_position != "normal",
+        },
         weight: style.font_weight,
         style: match style.font_style {
             lhtml_css::properties::FontStyle::Normal => FontStyle::Normal,

@@ -1,6 +1,7 @@
 //! GPU drawing shared by Xiu's terminal and page renderers.
 
 mod device;
+pub mod outline;
 pub mod text;
 
 #[cfg(feature = "display-list")]

@@ -38,14 +38,17 @@ use xiu_core::shell::View;
 
 pub mod backdrop;
 mod console;
+pub mod glass;
+pub use glass::{Composed, Glass, Host, Solid};
 pub mod headless;
+mod letters;
 #[cfg(feature = "page")]
 pub mod page;
 pub mod paint;
 pub use paint::Prepared;
 pub use paint::chrome::{
     Caret, Ground, Ink, Place, RowBlock, RowItem, RowLook, Shown, TabBars, TabHits, TabLabel,
-    Widgets, find_band, menu_layout, right_floor, status_band,
+    Widgets, find_band, menu_layout, right_floor, status_band, title_band,
 };
 pub mod scene;
 pub mod snapshot;
@@ -83,6 +86,10 @@ pub struct Renderer {
     glyph_cache: GlyphCache,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    /// How the surface can be composed with what is behind the window, and how it is while the
+    /// window is solid: as it was configured at the start.
+    alpha_modes: Vec<wgpu::CompositeAlphaMode>,
+    solid_alpha: wgpu::CompositeAlphaMode,
     backend: RenderBackend,
     adapter: wgpu::AdapterInfo,
     painter: Painter,
@@ -91,7 +98,7 @@ pub struct Renderer {
     page: Option<page::Page>,
 }
 
-/// Publish the panel and both bars together, only after queue.present.
+/// Publish the panel and the row of tabs together, only after queue.present.
 #[derive(Default)]
 struct Presented {
     panel: Option<(Camera, Grid)>,
@@ -114,6 +121,7 @@ struct Started {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    alpha_modes: Vec<wgpu::CompositeAlphaMode>,
     backend: RenderBackend,
     adapter: wgpu::AdapterInfo,
     anisotropy: u16,
@@ -131,23 +139,25 @@ fn watch_loss(device: &wgpu::Device) -> Arc<AtomicBool> {
 }
 
 /// Configures `surface` for `adapter` and `device` at `size` (within the device's largest
-/// texture), in a format that is not sRGB when the surface offers one, else its first.
+/// texture), in a format that is not sRGB when the surface offers one, else its first. With it,
+/// the ways the surface can be composed with what is behind the window: none is chosen here, a
+/// solid window keeps the one it always had.
 fn configure(
     surface: &wgpu::Surface<'static>,
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
     size: (u32, u32),
-) -> Result<wgpu::SurfaceConfiguration, String> {
+) -> Result<(wgpu::SurfaceConfiguration, Vec<wgpu::CompositeAlphaMode>), String> {
     let (w, h) = fit_surface(size, device.limits().max_texture_dimension_2d);
     let mut config = surface
         .get_default_config(adapter, w, h)
         .ok_or_else(|| "the adapter cannot present to this window".to_string())?;
-    let formats = surface.get_capabilities(adapter).formats;
-    config.format = pick_format(&formats, config.format);
+    let offered = surface.get_capabilities(adapter);
+    config.format = pick_format(&offered.formats, config.format);
     // Fifo is always there; it paces frames to the display and does not tear
     config.present_mode = wgpu::PresentMode::AutoVsync;
     surface.configure(device, &config);
-    Ok(config)
+    Ok((config, offered.alpha_modes))
 }
 
 /// The surface's format: the first the surface offers that is not sRGB, so the text is blended
@@ -238,12 +248,13 @@ impl Renderer {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&device_descriptor(&adapter)))
                 .map_err(|e| format!("no device: {e}"))?;
-        let config = configure(&surface, &adapter, &device, size)?;
+        let (config, alpha_modes) = configure(&surface, &adapter, &device, size)?;
         Ok(Started {
             surface,
             device,
             queue,
             config,
+            alpha_modes,
             backend,
             adapter: info,
             anisotropy: xiu_draw::anisotropy(&adapter),
@@ -261,6 +272,7 @@ impl Renderer {
             device,
             queue,
             config,
+            alpha_modes,
             backend,
             adapter,
             anisotropy,
@@ -274,6 +286,10 @@ impl Renderer {
             config.format,
             config.width,
             config.height
+        );
+        log::info!(
+            "the surface can be composed as {alpha_modes:?}, and is as {:?} while it is solid",
+            config.alpha_mode
         );
         let lost = watch_loss(&device);
         let device = xiu_glyphs::SharedDevice::new(device);
@@ -302,11 +318,42 @@ impl Renderer {
             device,
             lost,
             queue,
+            solid_alpha: config.alpha_mode,
             config,
+            alpha_modes,
             backend,
             adapter,
             painter,
         }
+    }
+
+    /// Whether a window on `host` can be see-through with this renderer, or why not.
+    pub fn see_through(&self, host: Host) -> Result<(), Solid> {
+        glass::compose(&self.alpha_modes, self.backend, host).map(|_| ())
+    }
+
+    /// The ground of the window from the next frame on: see-through as `glass` says, where the
+    /// surface of a window on `host` can be composed with what is behind it; else solid, with
+    /// why. Nothing is done while what is asked stays the same, and the surface is configured
+    /// again only when the way it is composed changes: a solid window keeps the way it had.
+    pub fn set_glass(&mut self, glass: Option<Glass>, host: Host) -> Result<(), Solid> {
+        let composed = glass
+            .map(|_| glass::compose(&self.alpha_modes, self.backend, host))
+            .transpose();
+        let mode = match composed {
+            Ok(Some(Composed::Named(mode))) => mode,
+            _ => self.solid_alpha,
+        };
+        // A window the system composes by its alpha whatever is asked gets all of it when solid.
+        let solid = host.always_by_alpha().then_some(Glass::FULL);
+        self.painter
+            .set_glass(glass.filter(|_| composed.is_ok()).or(solid));
+        if self.config.alpha_mode != mode {
+            log::info!("the surface is composed as {mode:?}");
+            self.config.alpha_mode = mode;
+            self.surface.configure(&self.device, &self.config);
+        }
+        composed.map(|_| ())
     }
 
     /// Pass the window's transient pose before preparing either shell or tab.
@@ -325,12 +372,21 @@ impl Renderer {
         self.presented.caret
     }
 
-    /// Reserve one row above and one below the native grid, including on root.
+    /// Reserve the line of the row of tabs beside the native grid, including on root.
     pub fn set_tab_bars(&mut self, shown: bool) {
         self.painter.set_tab_bars(shown);
     }
 
-    /// The two bars of the presented frame.
+    /// Where the row of tabs stands. Whether that moved it: the grid is another one then.
+    pub fn set_row_at(&mut self, at: xiu_core::controls::RowAt) -> bool {
+        self.painter.set_row_at(at)
+    }
+
+    pub fn row_at(&self) -> xiu_core::controls::RowAt {
+        self.painter.row_at
+    }
+
+    /// The row of tabs of the presented frame, with what stands beside it or in its place.
     pub fn tab_hits(&self) -> &TabHits {
         &self.presented.tabs
     }
@@ -340,7 +396,7 @@ impl Renderer {
         self.painter.scale()
     }
 
-    /// The height of the title strip, above the tabs.
+    /// The height of the title strip.
     pub fn title_height(&self) -> u32 {
         self.painter.header_margins().top.min(self.size().1)
     }

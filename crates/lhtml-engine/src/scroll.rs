@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lhtml_css::properties::{Display, Float, Overflow, OverscrollBehavior, VisualBox};
 use lhtml_dom::NodeId;
-use lhtml_layout::{BoxFragment, Edges, Fragment, FragmentKind, FragmentTree, Rect, Scrolled, overflow_sides};
+use lhtml_layout::{BoxFragment, Edges, Fragment, FragmentKind, FragmentTree, Rect, overflow_sides};
 
 /// How far an arrow key scrolls, in CSS px.
 pub(crate) const LINE: f32 = 40.;
@@ -75,23 +75,6 @@ fn clip_edges(b: &BoxFragment) -> Edges {
         top,
         bottom,
     }
-}
-
-/// The clip a box puts on its children, in its parent's coordinates (an axis it does not
-/// clip is wider than any page), or `None`.
-pub(crate) fn child_clip(b: &BoxFragment) -> Option<Rect> {
-    // a scrolling table's overflow is its wrapper's: it does not clip (as in the painter)
-    let table = matches!(b.style.display, Display::Table | Display::InlineTable)
-        && (b.style.overflow_x.user_scrollable() || b.style.overflow_y.user_scrollable());
-    let clips = b.style.overflow_not_visible()
-        && !table
-        && (b.scrollable_overflow.is_some() || matches!(b.kind, FragmentKind::Block | FragmentKind::InlineBlock));
-    clips.then(|| {
-        let e = clip_edges(b);
-        let far = |v: f32| v.clamp(-1e7, 1e7);
-        let (x, y) = (far(e.left), far(e.top));
-        Rect::new(x, y, far(e.right) - x, far(e.bottom) - y)
-    })
 }
 
 /// Layout records positive border-box overflow. Also measure in-flow margin
@@ -327,90 +310,48 @@ pub(crate) fn apply(tree: &mut FragmentTree, offsets: &mut Offsets, origins: &mu
     }
 }
 
-/// The scroll containers under a document point, outermost first: the topmost box's
-/// (later boxes paint over earlier ones), each through its ancestors' clips and offsets.
-pub(crate) fn frames_at(tree: &FragmentTree, x: f32, y: f32) -> Vec<Frame> {
-    fn inside(r: &Rect, x: f32, y: f32) -> bool {
-        x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+impl crate::DocumentSession {
+    /// The scroll containers under a point, outermost first: those that hold what is painted
+    /// topmost there, and the point from the corner of its content.
+    pub(crate) fn frames_at(&self, x: f32, y: f32) -> (Vec<Frame>, (f32, f32)) {
+        let Some(under) = self.elements.under(x, y) else {
+            return (Vec::new(), (0., 0.));
+        };
+        let chain = self.elements.hits.scrollers(&under);
+        (frames_of(&self.fragments, &chain), under.at)
     }
-    fn walk(
-        children: &[Fragment],
-        (ox, oy): (f32, f32),
-        moved: Scrolled,
-        (x, y): (f32, f32),
-        out: &mut Vec<Frame>,
-    ) -> bool {
-        for child in children.iter().rev() {
+}
+
+/// The scroll containers of `nodes`, in their order.
+fn frames_of(tree: &FragmentTree, nodes: &[NodeId]) -> Vec<Frame> {
+    fn walk(children: &[Fragment], nodes: &[NodeId], out: &mut Vec<Option<Frame>>, left: &mut usize) {
+        for child in children {
+            if *left == 0 {
+                return;
+            }
             match child {
                 Fragment::Box(b) => {
-                    let ((ox, oy), inner) = moved.enter(b, (ox, oy));
-                    // the point where the box was laid out, before its transform
-                    let (x, y) = match b.transform_at(ox, oy).map(|t| t.inverse()) {
-                        None => (x, y),
-                        Some(Some(back)) => back.apply(x, y),
-                        Some(None) => continue,
-                    };
-                    let frame = b
-                        .scrollable_overflow
-                        .is_some()
-                        .then(|| b.node.map(|n| Frame::of(b, n)))
-                        .flatten();
-                    if b.style.overflow_not_visible()
-                        && (frame.is_some() || matches!(b.kind, FragmentKind::Block | FragmentKind::InlineBlock))
+                    if b.scrollable_overflow.is_some()
+                        && let Some(n) = b.node
+                        && let Some(index) = nodes.iter().position(|&m| m == n)
+                        && out[index].is_none()
                     {
-                        let clip = clip_edges(b);
-                        if x < ox + clip.left || x >= ox + clip.right || y < oy + clip.top || y >= oy + clip.bottom {
-                            // An inset clip hides descendants, not the scrollport's own padding.
-                            if let Some(f) = frame
-                                && inside(&b.padding_box().translate(ox, oy), x, y)
-                            {
-                                out.push(f);
-                                return true;
-                            }
-                            continue;
-                        }
+                        out[index] = Some(Frame::of(b, n));
+                        *left -= 1;
                     }
-                    let at = out.len();
-                    let (cx, cy) = (
-                        ox + b.content.x - b.scroll_offset.0,
-                        oy + b.content.y - b.scroll_offset.1,
-                    );
-                    if walk(&b.children, (cx, cy), inner, (x, y), out) {
-                        if let Some(f) = frame {
-                            out.insert(at, f);
-                        }
-                        return true;
-                    }
-                    if let Some(f) = frame {
-                        out.push(f);
-                        return true;
-                    }
-                    if inside(&b.border_box().translate(ox, oy), x, y) {
-                        return true;
-                    }
+                    walk(&b.children, nodes, out, left);
                 }
-                Fragment::Line(l) => {
-                    if walk(&l.children, (ox + l.rect.x, oy + l.rect.y), moved, (x, y), out) {
-                        return true;
-                    }
-                }
+                Fragment::Line(l) => walk(&l.children, nodes, out, left),
                 Fragment::Text(_) => {}
             }
         }
-        false
     }
-    let mut out = Vec::new();
+    let mut out = vec![None; nodes.len()];
+    let mut left = nodes.len();
     if let Some(root) = &tree.root {
-        let (left, top) = tree.page_origin();
-        walk(
-            &root.children,
-            (left + root.content.x, top + root.content.y),
-            Scrolled::page(tree),
-            (x, y),
-            &mut out,
-        );
+        walk(&root.children, nodes, &mut out, &mut left);
     }
-    out
+    out.into_iter().flatten().collect()
 }
 
 /// The scroll containers from the root down to `node`'s (itself included when it is one),

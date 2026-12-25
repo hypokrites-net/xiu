@@ -82,36 +82,13 @@ impl Frame {
         }
     }
 
-    pub(super) fn address_places(&self, node: &mut Node, tab: Option<xiu_render::TabLabel<'_>>) {
+    pub(super) fn address_places(&self, node: &mut Node) {
         let mut rect = self.bars.address_rect();
         let w = self.cell.width.max(1);
-        let remote = tab.as_ref().is_some_and(|s| s.url.starts_with("ssh://"));
         let pad = w.min(rect.width / 8);
-        if !remote || rect.width - 2 * pad >= 8 * w {
-            rect.x += pad;
-            rect.width -= 2 * pad;
-        }
-        let mut reserve = 2;
-        if let Some(tab) = tab {
-            reserve = 3 + tab.state.len() + if remote { 7 } else { 0 };
-            if remote {
-                let prefix = if rect.width >= 8 * w { 7 * w } else { 6 * w };
-                rect.x += prefix;
-                rect.width = rect.width.saturating_sub(prefix);
-            }
-            let state = tab.state.len() as u32 * w;
-            let warning = matches!(
-                tab.state,
-                "key changed" | "key refused" | "check key" | "SSH error"
-            );
-            let width = if rect.width >= state + if warning { 0 } else { 5 * w } {
-                state
-            } else {
-                w
-            };
-            rect.width = rect.width.saturating_sub(width + w);
-        }
-        let columns = ((self.size.0 / w) as usize).saturating_sub(reserve);
+        rect.x += pad;
+        rect.width -= 2 * pad;
+        let columns = ((self.size.0 / w) as usize).saturating_sub(2);
         let label = if columns > 22 {
             16
         } else if columns > 6 {

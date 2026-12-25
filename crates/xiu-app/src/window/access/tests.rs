@@ -9,7 +9,7 @@ use super::{Key, Link, Refused};
 use crate::tab::access::{Event, MAX_EVENTS};
 use crate::tab::scroll::Motion;
 use crate::tab::tests::Harness;
-use xiu_core::controls::Action as Action_;
+use xiu_core::controls::{Action as Action_, RowAt};
 use xiu_core::grid::{CellSize, Margins, grid_size, margins};
 use xiu_core::menu::Reserved;
 use xiu_core::scene::{Camera, Grid, Pose};
@@ -39,10 +39,17 @@ pub(super) fn show_at(x: &mut Ui, scale: f64) -> Option<(Camera, Grid)> {
     };
     let edge = margins(scale);
     let title = edge.top.max(cell.height);
-    let edge = Margins {
-        top: title + cell.height,
-        bottom: edge.bottom.max(cell.height),
-        ..edge
+    let at = x.shell.as_ref().unwrap().row_at();
+    let edge = match at {
+        RowAt::Bottom => Margins {
+            top: title,
+            bottom: edge.bottom.max(cell.height),
+            ..edge
+        },
+        RowAt::Top => Margins {
+            top: title + cell.height,
+            ..edge
+        },
     };
     let (cols, rows) = grid_size(size, cell, edge);
     let _ = x.pointer.set_scale(scale);
@@ -87,15 +94,31 @@ pub(super) fn show_at(x: &mut Ui, scale: f64) -> Option<(Camera, Grid)> {
     x.scene_frame_done(FrameOutcome::Presented, tab);
     x.program_shown(0);
     let labels: Vec<_> = x.surfaces.tabs.order.iter().map(|s| s.label()).collect();
+    // As `Surfaces::draw_chrome` puts them together.
+    let columns = (size.0 / cell.width) as usize - 2;
+    let (prompt, ..) = x.surfaces.fields(columns, x.pointer.focus);
+    let address = x.surfaces.address.as_ref();
+    let suggestions = address.map(|a| a.suggestions()).unwrap_or_default();
+    let status = x.surfaces.tabs.as_ref().and_then(Tab::status);
     let bars = TabBars {
         tabs: &labels,
         active: x.surfaces.active_id(),
-        message: None,
+        address: prompt.as_deref(),
+        suggestions: &suggestions,
+        chosen: address.and_then(|a| a.chosen()),
+        message: x
+            .surfaces
+            .message
+            .as_deref()
+            .or(x.surfaces.page_notice.as_deref())
+            .or(status),
+        sign: x.surfaces.sign.as_ref().map(|(sign, _)| sign.as_str()),
+        hint: None,
         focus: x.pointer.focus.current(),
         right: &[],
     };
     let bars = if shown {
-        TabHits::new(size, cell, scale, bars)
+        TabHits::new(size, cell, scale, at, bars)
     } else {
         TabHits::default()
     };
@@ -234,7 +257,7 @@ fn typed(name: &str, mods: ModifiersState) -> Stroke {
 pub(super) fn press(x: &mut Ui, name: &str, mods: ModifiersState) -> &'static str {
     let key = typed(name, mods);
     let (_, exclusive, alternate) = x.key_state(0);
-    x.surfaces.message = None;
+    x.message_read();
     if !exclusive
         && !x.keyboard.page.active()
         && x.surfaces.owner().is_none()
@@ -336,20 +359,28 @@ const BEHIND: &str = r#"Window "Liminal 修" +focus
 "#;
 const TABS: &str = r#"  TabList "Tabs"
     Tab "Root" +select
-    Tab "one" (running) +select
+    Tab "one" (running, shell://) +select
       Button "Close one" +press
-    Tab "two" (running) selected +select
+    Tab "two" (running, shell://) selected +select
       Button "Close two" +press
 "#;
 const TABS_BEHIND: &str = r#"  TabList "Tabs"
     Tab "Root" disabled
-    Tab "one" (running) disabled
+    Tab "one" (running, shell://) disabled
       Button "Close one" disabled
-    Tab "two" (running) disabled selected
+    Tab "two" (running, shell://) disabled selected
       Button "Close two" disabled
 "#;
-const NEW: &str = "  Button \"New tab\" (shell://) +press\n";
-const NEW_BEHIND: &str = "  Button \"New tab\" (shell://) disabled\n";
+/// While the line of an address has the row's place.
+const TABS_COVERED: &str = r#"  TabList "Tabs" unseen
+    Tab "Root" unseen +select
+    Tab "one" (running, shell://) unseen +select
+      Button "Close one" unseen +press
+    Tab "two" (running, shell://) selected unseen +select
+      Button "Close two" unseen +press
+"#;
+const NEW: &str = "  Button \"New tab\" <Ctrl+Shift+T> +press\n";
+const NEW_BEHIND: &str = "  Button \"New tab\" <Ctrl+Shift+T> disabled\n";
 
 pub(super) fn feed(h: &Harness, x: &mut Ui, bytes: &[u8]) {
     h.output.send(bytes.to_vec()).unwrap();
@@ -418,15 +449,16 @@ fn a_terminal_with_its_search_field_and_the_address_field() {
     press(&mut x, "Escape", NONE);
     press(&mut x, "t", BOTH);
     let field = "  >Field \"URL or profile\" = \"\" at 0 (Enter opens default) +focus +set\n";
-    same(&mut x, &[FREE, TABS, under, field]);
+    let profiles = "  Menu \"Profiles\"\n    MenuItem \"default\" +press\n";
+    same(&mut x, &[FREE, TABS_COVERED, under, field, profiles]);
     x.address_ime(&Ime::Commit("修x".into()));
     let field = "  >Field \"URL or profile\" = \"修x\" at 2 +focus +set\n";
-    same(&mut x, &[FREE, TABS, under, field]);
+    same(&mut x, &[FREE, TABS_COVERED, under, field]);
     // The bar shows the refusal in place of the address, and so does the tree.
     x.address_ime(&Ime::Commit("a\nb".into()));
     let field = "  >Field \"URL or profile\" = \"\" (URL refused. Enter one address without control \
                  characters.) failed +focus +set\n";
-    same(&mut x, &[FREE, TABS, under, field]);
+    same(&mut x, &[FREE, TABS_COVERED, under, field]);
 }
 
 #[test]
@@ -545,7 +577,8 @@ fn questions_are_dialogs_with_their_words_and_answers() {
     Button "Paste" +press +focus
     >Button "Cancel" +press +focus
 "#;
-    same(&mut x, &[BEHIND, TABS_BEHIND, under, NEW_BEHIND, paste]);
+    let asks = TABS_BEHIND.replace("\"two\" (running", "\"two\" (asks");
+    same(&mut x, &[BEHIND, &asks, under, NEW_BEHIND, paste]);
     // What does not fit is not drawn, and it is not told either.
     let long = format!("{}SECRET\ntwo", "x".repeat(80));
     x.paste_in_tab(0, &long);
@@ -579,11 +612,13 @@ fn preferences_are_names_and_values_and_the_editor_is_a_field() {
     Setting "Starting folder" = "Home" +press +focus
     Setting "Keyboard layout" = "System" +press +focus
     Setting "Colour scheme" = "Window" +press +focus
+    Setting "See-through" = "100 % (solid)" +press +focus
     Setting "Scrollback" = "10000 rows" +press +focus
     Switch "Bell" on +press +focus
     Setting "Default profile" = "default" +press +focus
     Setting "Startup tabs" = "Default (default)" +press +focus
-    Setting "Keyboard" = "Layout chart and key scanner" +press +focus
+    Setting "Row of tabs" = "bottom" unseen +press +focus
+    Setting "Keyboard" = "Layout chart and key scanner" unseen +press +focus
     Button "New profile…" unseen +press +focus
     Button "Delete default…" unseen +press +focus
     Button "Done" unseen +press +focus
@@ -682,7 +717,7 @@ fn root_a_tab_that_failed_messages_and_hidden_text() {
     let root = r#"  Document "Root" text "Liminal 修 \nλ ls"
     >Field "Command line" = "ls" at 1 +focus +set
   Message "Tab unknown"
-  Button "New tab" +press
+  Button "New tab" <Ctrl+Shift+T> +press
 "#;
     let shell = x.shell.as_mut().unwrap();
     shell.key(EditorKey::Text("ls".into()));
@@ -703,7 +738,8 @@ fn root_a_tab_that_failed_messages_and_hidden_text() {
     let id = x.surfaces.tabs.push("ssh://dev@example.test", "SSH");
     show(&mut x);
     let failed = node(&x, Role::Tab, "SSH");
-    assert!(failed.state.failed && failed.description == "remote, failed start");
+    let words = "remote, failed start, ssh://dev@example.test";
+    assert!(failed.state.failed && failed.description == words);
     let document = tree(&x).document().unwrap().clone();
     let words = &document.text.as_ref().unwrap().content.text;
     assert!(words.contains("Press Enter to retry"), "{words}");

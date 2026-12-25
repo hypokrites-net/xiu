@@ -1,6 +1,7 @@
 //! Sessions & Preferences uses the same rows, navigation and hit testing as
 //! questions. Titles and editor text are data, never parsed as commands.
 use super::{Action, Identity, Menu, MenuItem, MenuOutcome, Reserved, Scope};
+use crate::controls::RowAt;
 use crate::grid::DEFAULT_SIZE;
 use crate::line::LineEditor;
 use crate::profiles::{Offer, PALETTES, Profiles};
@@ -30,10 +31,18 @@ pub enum Field {
     Folder,
     Layout,
     Scheme,
+    /// The panel of the see-through window.
+    Ground,
+    Opacity,
+    Cells,
+    Blur,
+    ProfileOpacity,
     Scrollback,
     Bell,
     Default,
     Startup,
+    /// Where the window's row of tabs stands.
+    Tabs,
     Keyboard,
     New,
     Delete,
@@ -52,20 +61,50 @@ pub enum Flow {
     Close,
 }
 
+/// The panels one level below the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Inner {
+    Font,
+    Ground,
+}
+
 /// See [`Preferences::stage`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Stage {
     editor: Option<u64>,
-    details: bool,
+    details: Option<Inner>,
+}
+
+/// Where the row of tabs stands, how see-through the window is, and what the system does not do of that, as the
+/// rows show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Window {
+    row_at: RowAt,
+    opacity: xiu_command::Opacity,
+    solid: Option<String>,
+    sharp: Option<String>,
+}
+
+impl Window {
+    fn of(shell: &Shell) -> Self {
+        let (solid, sharp) = shell.opacity_limits();
+        Self {
+            row_at: shell.row_at(),
+            opacity: Context::opacity(shell),
+            solid: solid.map(str::to_owned),
+            sharp: sharp.map(str::to_owned),
+        }
+    }
 }
 
 pub struct Preferences {
     pub menu: Menu,
     snapshot: Profiles,
+    window: Window,
     selected: String,
     focus: usize,
     /// While inside the selected profile, remember both levels of focus.
-    details: Option<usize>,
+    details: Option<(Inner, usize)>,
     edit: Option<(Field, LineEditor)>,
     /// How many editors and questions were opened.
     opened: u64,
@@ -183,7 +222,73 @@ fn details(profiles: &Profiles, selected: &str, focus: usize, error: Option<&str
     )
 }
 
-fn main(profiles: &Profiles, selected: &str, focus: usize, error: Option<&str>) -> Menu {
+fn percent(value: Option<u8>) -> String {
+    match value {
+        None => "Window".into(),
+        Some(100) => "100 % (solid)".into(),
+        Some(n) => format!("{n} %"),
+    }
+}
+
+/// The see-through window. The second line says why the window stays solid, if it does.
+fn ground(
+    profiles: &Profiles,
+    window: &Window,
+    selected: &str,
+    focus: usize,
+    error: Option<&str>,
+) -> Menu {
+    use Field::*;
+    let p = profiles.get(selected).unwrap();
+    let Window {
+        opacity,
+        solid,
+        sharp,
+        ..
+    } = window;
+    let asked = p.opacity.unwrap_or(opacity.percent) < 100;
+    let line = match (error, solid) {
+        (Some(error), _) => error.into(),
+        (None, Some(why)) if asked => format!("The window stays solid: {why}"),
+        _ => "Left and Right change a value   ·   Esc goes back".into(),
+    };
+    let on = |on| if on { "On" } else { "Off" };
+    let blur = match sharp {
+        Some(why) => format!("{}   ·   {why}", on(opacity.blur)),
+        None => on(opacity.blur).into(),
+    };
+    panel(
+        vec!["See-through window".into(), line],
+        vec![
+            cycle(
+                "window.opacity",
+                "Opacity",
+                &percent(Some(opacity.percent)),
+                Opacity,
+            ),
+            setting(
+                "profile.opacity",
+                "In this profile",
+                format!("‹ {} ›   ({})", percent(p.opacity), p.name),
+                percent(p.opacity),
+                ProfileOpacity,
+            ),
+            plain("window.cells", "Coloured cells", on(opacity.cells), Cells)
+                .switches("Coloured cells see-through", opacity.cells),
+            plain("window.blur", "Blur behind", blur, Blur).switches("Blur behind", opacity.blur),
+            row("profile.back", "Back", Back),
+        ],
+        focus,
+    )
+}
+
+fn main(
+    profiles: &Profiles,
+    window: &Window,
+    selected: &str,
+    focus: usize,
+    error: Option<&str>,
+) -> Menu {
     use Field::*;
     let p = profiles.get(selected).unwrap();
     let startup = if profiles.startup().is_empty() {
@@ -238,6 +343,12 @@ fn main(profiles: &Profiles, selected: &str, focus: usize, error: Option<&str>) 
                 Scheme,
             ),
             plain(
+                "window.ground",
+                "See-through",
+                percent(Some(p.opacity.unwrap_or(window.opacity.percent))),
+                Ground,
+            ),
+            plain(
                 "profile.scroll",
                 "Scrollback",
                 format!("{} rows", p.scrollback),
@@ -261,6 +372,7 @@ fn main(profiles: &Profiles, selected: &str, focus: usize, error: Option<&str>) 
                 Default,
             ),
             plain("profile.startup", "Startup tabs", startup, Startup),
+            cycle("window.tabs", "Row of tabs", window.row_at.name(), Tabs),
             plain(
                 "profile.keyboard",
                 "Keyboard",
@@ -279,8 +391,10 @@ impl Preferences {
     pub fn new(shell: &Shell) -> Self {
         let profiles = shell.profiles();
         let selected = profiles.default_name().to_owned();
+        let window = Window::of(shell);
         Self {
-            menu: main(profiles, &selected, 0, None),
+            menu: main(profiles, &window, &selected, 0, None),
+            window,
             snapshot: profiles.clone(),
             selected,
             focus: 0,
@@ -297,6 +411,13 @@ impl Preferences {
     pub fn refresh(&mut self, shell: &Shell) -> bool {
         if &self.snapshot == shell.profiles() {
             self.show_offers(shell);
+            // The rows follow the window, as after `row at` or `opacity` in another tab. What is open, typed or
+            // asked stays.
+            if self.edit.is_none() && self.window != Window::of(shell) {
+                let focus = self.menu.focus;
+                self.reset(shell);
+                self.menu.focus = focus;
+            }
             return false;
         }
         self.error = Some("Profiles changed. Review before editing.");
@@ -351,10 +472,21 @@ impl Preferences {
             self.selected = self.snapshot.default_name().into();
         }
         self.edit = None;
+        self.window = Window::of(shell);
         self.menu = match self.details {
-            Some(focus) => details(&self.snapshot, &self.selected, focus, self.error.take()),
+            Some((Inner::Font, focus)) => {
+                details(&self.snapshot, &self.selected, focus, self.error.take())
+            }
+            Some((Inner::Ground, focus)) => ground(
+                &self.snapshot,
+                &self.window,
+                &self.selected,
+                focus,
+                self.error.take(),
+            ),
             None => main(
                 &self.snapshot,
+                &self.window,
                 &self.selected,
                 self.focus,
                 self.error.take(),
@@ -393,7 +525,7 @@ impl Preferences {
     pub fn stage(&self) -> Stage {
         Stage {
             editor: self.edit.as_ref().map(|_| self.opened),
-            details: self.details.is_some(),
+            details: self.details.map(|(inner, _)| inner),
         }
     }
 
@@ -517,7 +649,7 @@ impl Preferences {
             _ => return Flow::Stay,
         };
         if self.edit.is_none() {
-            if let Some(focus) = &mut self.details {
+            if let Some((_, focus)) = &mut self.details {
                 *focus = self.menu.focus;
             } else {
                 self.focus = self.menu.focus;
@@ -542,10 +674,47 @@ impl Preferences {
                 self.reset(shell);
                 return Flow::Stay;
             }
-            Details | Back => {
-                self.details = (field == Details).then_some(0);
+            Details | Ground | Back => {
+                self.details = match field {
+                    Details => Some((Inner::Font, 0)),
+                    Ground => Some((Inner::Ground, 0)),
+                    _ => None,
+                };
                 self.reset(shell);
                 return Flow::Stay;
+            }
+            Opacity | Cells | Blur => {
+                let mut wanted = Context::opacity(shell);
+                match field {
+                    Cells => wanted.cells = !wanted.cells,
+                    Blur => wanted.blur = !wanted.blur,
+                    // Right is more; past either end it goes on at the other.
+                    _ if reverse && wanted.percent <= xiu_command::Opacity::LEAST => {
+                        wanted.percent = 100;
+                    }
+                    _ if !reverse && wanted.percent >= 100 => {
+                        wanted.percent = xiu_command::Opacity::LEAST;
+                    }
+                    _ => wanted = wanted.stepped(!reverse),
+                }
+                shell.set_opacity(wanted);
+                self.reset(shell);
+                return Flow::Stay;
+            }
+            ProfileOpacity => {
+                // The window's own value stands between the two ends.
+                let least = xiu_command::Opacity::LEAST;
+                let at = |percent| xiu_command::Opacity {
+                    percent,
+                    ..xiu_command::Opacity::SOLID
+                };
+                let value = match p.opacity {
+                    None if reverse => "100".into(),
+                    None => least.to_string(),
+                    Some(n) if (reverse && n <= least) || (!reverse && n >= 100) => "-".into(),
+                    Some(n) => at(n).stepped(!reverse).percent.to_string(),
+                };
+                set("opacity", &value)
             }
             Profile => {
                 self.cycle_profile(shell, reverse);
@@ -573,6 +742,11 @@ impl Preferences {
                     .copied()
                     .unwrap_or("-");
                 set("scheme", scheme)
+            }
+            Tabs => {
+                shell.choose_row_at(self.window.row_at.other());
+                self.reset(shell);
+                return Flow::Stay;
             }
             Bell => set("bell", if p.bell { "off" } else { "on" }),
             Default => set("default", "on"),

@@ -295,6 +295,21 @@ fn the_address_prompt_blocks_the_grid_until_dismissed() {
 }
 
 #[test]
+fn text_that_lies_under_the_row_is_not_reached_through_it() {
+    let mut x = window(Harness::new(Kind::Linux).tab);
+    let shown = frame(Pose::FLAT);
+    // Behind the last tab and the button for a new one, where the row has nothing to click.
+    send(&mut x, shown, moved((700., 45.)));
+    assert!(x.hit(Some(shown)).is_some());
+    let (cell, at) = (shown.1.cell, controls::RowAt::Top);
+    x.widget_pointer.bars = xiu_render::TabHits::new(SIZE, cell, 1., at, Default::default());
+    assert_eq!(x.widget_pointer.bars.tab_hit(700., 45.), None);
+    assert!(x.hit(Some(shown)).is_none());
+    send(&mut x, shown, moved((700., 75.)));
+    assert!(x.hit(Some(shown)).is_some());
+}
+
+#[test]
 fn changing_mouse_owner_or_losing_capture_does_not_resume_a_stale_turn() {
     let mut x = window(Harness::new(Kind::Linux).tab);
     let flat = frame(Pose::FLAT);

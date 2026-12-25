@@ -69,9 +69,9 @@ fn encoding(bytes: &[u8], media: &str, options: &ParseOptions) -> Result<(&'stat
     Ok((UTF_8, 0))
 }
 
-// In the absence of a type or extension, inspect only the document element's
-// own binding. Namespace strings in comments, scripts and descendants do not count.
-fn xhtml_root(mut input: Cursor<'_>) -> Result<bool> {
+// Inspect only the document element's own binding. Namespace strings in
+// comments, scripts and descendants do not count.
+fn xhtml_root(mut input: Cursor<'_>, html_media: bool) -> Result<bool> {
     input.declaration()?;
     loop {
         input.skip();
@@ -88,19 +88,31 @@ fn xhtml_root(mut input: Cursor<'_>) -> Result<bool> {
     input.expect("<")?;
     let root = input.name()?;
     let prefix = root.split_once(':').map(|(p, _)| p);
+    let html_root = html_media && root.eq_ignore_ascii_case("html");
+    let mut binding = None;
     while input.skip() && !input.0.starts_with(['>', '/']) {
         let key = input.name()?;
         let value = input.value()?;
         if prefix.map_or(key == "xmlns", |p| key.strip_prefix("xmlns:") == Some(p)) {
-            let mut probe = Values {
-                remaining: Namespace::Html.url().len(),
-                references: MAX_REFERENCES,
-                xhtml: false,
-            };
-            return Ok(probe.decode(value, true)? == Namespace::Html.url());
+            binding = Some(value);
+            if !html_root {
+                break;
+            }
         }
     }
-    Ok(false)
+    // HTML §13.1.2, §13.2: xmlns is inert on an HTML start tag served
+    // as text/html. Preserve the XML probe for XML-only root syntax
+    // (e.g. a qualified name or an empty-element tag) and untyped input.
+    if html_root && input.0.starts_with('>') {
+        return Ok(false);
+    }
+    let Some(value) = binding else { return Ok(false) };
+    let mut probe = Values {
+        remaining: Namespace::Html.url().len(),
+        references: MAX_REFERENCES,
+        xhtml: false,
+    };
+    Ok(probe.decode(value, true)? == Namespace::Html.url())
 }
 
 /// Parse the pseudo-attributes of an xml-stylesheet PI without expanding DTD entities.
@@ -142,7 +154,7 @@ pub(super) fn try_parse_str(text: &str, url: &Url, options: &ParseOptions) -> Op
     if generic_path(url) {
         return Some(parse_decoded(text, "application/xml", url, options, None, false));
     }
-    if !(xhtml_path(url) || (text.contains("xmlns") && xhtml_root(Cursor(text)).unwrap_or(false))) {
+    if !(xhtml_path(url) || (text.contains("xmlns") && xhtml_root(Cursor(text), false).unwrap_or(false))) {
         return None;
     }
     Some(parse_decoded(text, "application/xhtml+xml", url, options, None, false))
@@ -180,7 +192,7 @@ fn try_parse_with(
     };
     let (enc, skip) = decision.as_ref().copied().unwrap_or((UTF_8, 0));
     let (decoded, malformed) = decode_body(&bytes[skip..], enc);
-    if !explicit && !xhtml_root(Cursor(&decoded)).unwrap_or(false) {
+    if !explicit && !xhtml_root(Cursor(&decoded), essence == "text/html").unwrap_or(false) {
         return None;
     }
     Some(parse_decoded(

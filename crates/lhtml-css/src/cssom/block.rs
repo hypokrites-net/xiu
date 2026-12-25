@@ -15,20 +15,7 @@ use crate::{LonghandId, ShorthandId};
 use LonghandId as L;
 
 /// Properties that follow the writing mode, which the engine keeps as the physical ones here.
-const FLOW: [(&str, LonghandId); 12] = [
-    ("block-size", L::Height),
-    ("inline-size", L::Width),
-    ("min-block-size", L::MinHeight),
-    ("min-inline-size", L::MinWidth),
-    ("max-block-size", L::MaxHeight),
-    ("max-inline-size", L::MaxWidth),
-    ("margin-block-start", L::MarginTop),
-    ("margin-block-end", L::MarginBottom),
-    ("contain-intrinsic-block-size", L::ContainIntrinsicHeight),
-    ("contain-intrinsic-inline-size", L::ContainIntrinsicWidth),
-    ("overflow-block", L::OverflowY),
-    ("overflow-inline", L::OverflowX),
-];
+const FLOW: [(&str, LonghandId); 2] = [("overflow-block", L::OverflowY), ("overflow-inline", L::OverflowX)];
 
 /// Names that only stand for a newer one.
 const OLDER: [&str; 16] = [
@@ -77,14 +64,30 @@ impl Property {
             Property::Named(_) => return None,
         };
         Some(match id {
-            L::MarginInlineStart | L::MarginInlineEnd => (0, true),
+            L::MarginInlineStart | L::MarginInlineEnd | L::MarginBlockStart | L::MarginBlockEnd => (0, true),
             L::MarginTop | L::MarginRight | L::MarginBottom | L::MarginLeft => (0, flow),
-            L::PaddingInlineStart | L::PaddingInlineEnd => (1, true),
+            L::PaddingInlineStart | L::PaddingInlineEnd | L::PaddingBlockStart | L::PaddingBlockEnd => (1, true),
             L::PaddingTop | L::PaddingRight | L::PaddingBottom | L::PaddingLeft => (1, flow),
+            L::InlineSize | L::BlockSize => (2, true),
             L::Width | L::Height => (2, flow),
+            L::MinInlineSize | L::MinBlockSize => (3, true),
             L::MinWidth | L::MinHeight => (3, flow),
+            L::MaxInlineSize | L::MaxBlockSize => (4, true),
             L::MaxWidth | L::MaxHeight => (4, flow),
+            L::BorderTopWidth | L::BorderRightWidth | L::BorderBottomWidth | L::BorderLeftWidth => (7, flow),
+            L::BorderInlineStartWidth | L::BorderInlineEndWidth | L::BorderBlockStartWidth | L::BorderBlockEndWidth => {
+                (7, true)
+            }
+            L::BorderTopStyle | L::BorderRightStyle | L::BorderBottomStyle | L::BorderLeftStyle => (8, flow),
+            L::BorderInlineStartStyle | L::BorderInlineEndStyle | L::BorderBlockStartStyle | L::BorderBlockEndStyle => {
+                (8, true)
+            }
+            L::BorderTopColor | L::BorderRightColor | L::BorderBottomColor | L::BorderLeftColor => (9, flow),
+            L::BorderInlineStartColor | L::BorderInlineEndColor | L::BorderBlockStartColor | L::BorderBlockEndColor => {
+                (9, true)
+            }
             L::OverflowX | L::OverflowY => (5, flow),
+            L::ContainIntrinsicInlineSize | L::ContainIntrinsicBlockSize => (6, true),
             L::ContainIntrinsicWidth | L::ContainIntrinsicHeight => (6, flow),
             _ => return None,
         })
@@ -122,13 +125,9 @@ impl Shorthand {
     }
 
     fn longhands(self) -> Vec<Property> {
-        let flow = |name| Property::Flow(FLOW.iter().position(|(known, _)| *known == name).expect("in the table"));
         let ids: &[LonghandId] = match self {
-            Shorthand::Of(ShorthandId::MarginBlock) => {
-                return vec![flow("margin-block-start"), flow("margin-block-end")];
-            }
             Shorthand::Of(id) => id.longhands(),
-            Shorthand::PaddingBlock => &[L::PaddingTop, L::PaddingBottom],
+            Shorthand::PaddingBlock => &[L::PaddingBlockStart, L::PaddingBlockEnd],
             Shorthand::PaddingInline => &[L::PaddingInlineStart, L::PaddingInlineEnd],
         };
         ids.iter().copied().map(Property::Longhand).collect()

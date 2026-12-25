@@ -142,6 +142,90 @@ impl Painter<'_> {
         if nx == 0 || ny == 0 {
             return;
         }
+        let clip = snapped(clip);
+        let mesh = self.gradient_mesh(g, style.color, clip, (w, x, dx, nx), (h, y, dy, ny));
+        for (r, ink) in mesh {
+            if let Some((t, mut space, origin)) = text {
+                space.clip = Some(intersect(r, space.clip));
+                if !self.text_runs(t, space, origin, color(ink), true) {
+                    return;
+                }
+            } else {
+                self.add_in(
+                    Some(clip),
+                    self.round.and(curve),
+                    DisplayItem::Rect {
+                        rect: rect(r),
+                        color: color(ink),
+                        radii: None,
+                    },
+                );
+            }
+        }
+    }
+
+    /// CSS Masking 1, mask-image and mask-mode: for a generated image
+    /// match-source uses the alpha channel. For a single solid fill we can
+    /// apply coverage directly, retaining enclosing clips. Overlapping draws
+    /// need an offscreen mask on the composited group.
+    pub(super) fn gradient_mask(
+        &mut self,
+        g: &Gradient<ComputedLength>,
+        current: Rgba,
+        area: LayoutRect,
+        first: usize,
+    ) {
+        let mut fill = None;
+        for (i, item) in self.list.items[first..].iter().enumerate() {
+            match item {
+                DisplayItem::PushClip { .. } | DisplayItem::PopClip => (),
+                DisplayItem::Rect {
+                    rect,
+                    color,
+                    radii: None,
+                } if fill.is_none() => {
+                    fill = Some((first + i, *rect, *color));
+                }
+                _ => return,
+            }
+        }
+        let Some((index, r, ink)) = fill else { return };
+        let clip = intersect(area, Some(LayoutRect::new(r.x, r.y, r.width, r.height)));
+        let mesh = self.gradient_mesh(
+            g,
+            current,
+            clip,
+            (area.width, area.x, area.width, 1),
+            (area.height, area.y, area.height, 1),
+        );
+        if self.list.items.len() - 1 + self.open + mesh.len() > MAX_ITEMS {
+            self.reached(LimitReached::Items);
+            return;
+        }
+        self.list.items.splice(
+            index..=index,
+            mesh.into_iter().map(|(cell, mask)| {
+                let a = ((u16::from(ink.a) * u16::from(mask.a) + 127) / 255) as u8;
+                DisplayItem::Rect {
+                    rect: rect(cell),
+                    color: Color { a, ..ink },
+                    radii: None,
+                }
+            }),
+        );
+    }
+
+    fn gradient_mesh(
+        &mut self,
+        g: &Gradient<ComputedLength>,
+        current: Rgba,
+        clip: LayoutRect,
+        (w, x, dx, nx): (f32, f32, f32, usize),
+        (h, y, dy, ny): (f32, f32, f32, usize),
+    ) -> Vec<(LayoutRect, Rgba)> {
+        if w <= 0. || h <= 0. || clip.width <= 0. || clip.height <= 0. {
+            return Vec::new();
+        }
         let (cx, cy) = (g.center[0].resolve(Some(w)), g.center[1].resolve(Some(h)));
         let (line, basis) = match g.kind {
             GradientKind::Linear(turns) => {
@@ -176,12 +260,11 @@ impl Painter<'_> {
                 (Line::Radial(rx, ry), rx)
             }
         };
-        let ramp = Ramp::new(g, basis, style.color);
+        let ramp = Ramp::new(g, basis, current);
         let solid = ramp.stops.len() == 1;
         // Bound the entire fill, including repeats. The display list has no
         // procedural image primitive. Sample a device-aligned mesh at cell
         // centres, spending the resolution on the varying axes only.
-        let clip = snapped(clip);
         let flat_x = (solid || matches!(line, Line::Linear(0., _))) && dx == w;
         let flat_y = (solid || matches!(line, Line::Linear(_, 0.))) && dy == h;
         // Keep sharp edges at device resolution when adjacent cells
@@ -210,7 +293,7 @@ impl Painter<'_> {
             let ys = cells(y, dy, h, ny, clip.y, clip.bottom(), flat_y);
             let Some(budget) = self.gradient_budget.checked_sub((xs.len() * ys.len()).max(1)) else {
                 self.reached(LimitReached::Items);
-                return;
+                return Vec::new();
             };
             self.gradient_budget = budget;
             for (top, bottom, v) in ys {
@@ -251,24 +334,7 @@ impl Painter<'_> {
             }
             break;
         }
-        for (r, ink) in mesh {
-            if let Some((t, mut space, origin)) = text {
-                space.clip = Some(intersect(r, space.clip));
-                if !self.text_runs(t, space, origin, color(ink)) {
-                    return;
-                }
-            } else {
-                self.add_in(
-                    Some(clip),
-                    self.round.and(curve),
-                    DisplayItem::Rect {
-                        rect: rect(r),
-                        color: color(ink),
-                        radii: None,
-                    },
-                );
-            }
-        }
+        mesh
     }
 }
 
@@ -313,6 +379,20 @@ pub(super) fn visual_box(b: &BoxFragment, edge: VisualBox) -> LayoutRect {
         VisualBox::PaddingBox => b.padding_box(),
         VisualBox::BorderBox => b.border_box(),
     }
+}
+
+/// CSS Backgrounds 3 §3.5: a local layer moves with the contents. Extend
+/// its chosen box by the scrollable range, keeping the insets of that box
+/// relative to the padding edge. Both image types use this positioning area.
+pub(super) fn local_area(
+    mut area: LayoutRect,
+    padding: LayoutRect,
+    overflow: LayoutRect,
+    offset: (f32, f32),
+) -> LayoutRect {
+    area.width += overflow.width - padding.width;
+    area.height += overflow.height - padding.height;
+    area.translate(-offset.0, -offset.1)
 }
 
 /// First visible origin, stride and count. The positioning area establishes

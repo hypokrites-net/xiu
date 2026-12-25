@@ -353,6 +353,37 @@ pub struct Chrome {
     pub focus: Option<Symbol>,
 }
 
+/// Where the row of tabs stands: on the last line of the window, or right under its title.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowAt {
+    #[default]
+    Bottom,
+    Top,
+}
+
+impl RowAt {
+    /// As a person writes it and as it is kept.
+    pub fn name(self) -> &'static str {
+        match self {
+            RowAt::Bottom => "bottom",
+            RowAt::Top => "top",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        [RowAt::Bottom, RowAt::Top]
+            .into_iter()
+            .find(|at| at.name() == name)
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            RowAt::Bottom => RowAt::Top,
+            RowAt::Top => RowAt::Bottom,
+        }
+    }
+}
+
 /// A place in the window that the keys can stand on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {

@@ -12,7 +12,7 @@ use crate::Direction;
 
 /// Keep Bengali ya-phala attached even when the shaper splits it from
 /// an independent vowel. ZWJ preserves the conjunct, ZWNJ prevents it.
-pub(crate) fn suppress_tracking(text: &str, cluster: Range<usize>) -> bool {
+pub fn suppress_tracking(text: &str, cluster: Range<usize>) -> bool {
     let end = cluster.end;
     if text[end..].starts_with('\u{9af}')
         && (text[..end].ends_with('\u{9cd}') || text[..end].ends_with("\u{9cd}\u{200d}"))
@@ -24,7 +24,7 @@ pub(crate) fn suppress_tracking(text: &str, cluster: Range<usize>) -> bool {
 
 /// Tracking cursive letters would pull joined forms apart. Test the cluster's
 /// base, since digits and spaces can share a script run with the letters.
-fn cursive_letter(c: char) -> bool {
+pub fn cursive_letter(c: char) -> bool {
     use unicode_script::Script::*;
     !c.is_ascii()
         && c.is_alphabetic()
@@ -32,6 +32,15 @@ fn cursive_letter(c: char) -> bool {
             c.script(),
             Arabic | Syriac | Mandaic | Mongolian | Nko | Adlam | Hanifi_Rohingya | Manichaean | Phags_Pa
         ) || c == '\u{640}') // Arabic tatweel has Script=Common.
+}
+
+/// Formatting controls and tabs have no advance of their own.
+pub fn zero_width_control(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r')
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        )
 }
 
 /// The discretionary hyphen in source text.

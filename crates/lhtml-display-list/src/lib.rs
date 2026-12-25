@@ -8,14 +8,16 @@
 //!   may change (on [`FormatVersion`]): a later minor version only appends.
 //! - Its two encodings: JSON ([`DisplayList::to_json`], for people, tests and fixtures) and
 //!   binary ([`DisplayList::to_bytes`]: the magic `LHDL`, the version as two little-endian
-//!   `u16`s, then the list's parts in postcard), each read back version first, then validated.
-//!   Every later reader must read the lists of 0.1. 0.3 appends scroll frames and sticky boxes, 0.4
-//!   fixed boxes.
+//!   `u16`s, then the list's parts in postcard), each read back version first, then
+//!   validated. Every later reader must read the lists of 0.1. 0.3 appends scroll frames and
+//!   sticky boxes, 0.4 fixed boxes, 0.5 groups cut by a polygon.
 //! - Identity ([`Fingerprint`]): fonts and images are named by the SHA-256 of their bytes.
 //! - Validation ([`DisplayList::validate`]): pushes and pops balanced and nested, indexes
 //!   inside their tables, numbers finite and bounded, and the limits a drawer allocates by
 //!   ([`MAX_ITEMS`], [`MAX_GLYPHS`], [`MAX_RUN_GLYPHS`], [`MAX_TEXT_SIZE`], [`MAX_LAYERS`],
-//!   [`MAX_DEPTH`]). A receiver validates before drawing.
+//!   [`MAX_DEPTH`], [`MAX_POLYGON_POINTS`], [`MAX_POINTS`]). A receiver validates before drawing.
+//! - What a polygon covers ([`polygon_coverage`]), so that every drawer cuts the same pixels, and
+//!   [`DisplayList::draw_polygon_groups`] for a drawer that has no such cut.
 //!
 //! # What it must not do
 //!
@@ -37,14 +39,17 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
+mod polygon;
+pub use polygon::{Picture, polygon_coverage};
+
 /// The binary form's first four bytes.
 pub const MAGIC: [u8; 4] = *b"LHDL";
 
 /// The most pushes open at once (clips, transforms and stacking contexts together).
 pub const MAX_DEPTH: usize = 1024;
 
-/// The most stacking contexts with an opacity below 1 open at once: each is a layer the
-/// drawer composites, an offscreen target as large as what it covers.
+/// The most stacking contexts with an opacity below 1 and groups cut by a polygon open at once:
+/// each is a layer the drawer composites, an offscreen target as large as what it covers.
 pub const MAX_LAYERS: usize = 32;
 
 /// The most items in a list. The binary reader checks the count before it reads an item,
@@ -56,6 +61,12 @@ pub const MAX_GLYPHS: usize = 1 << 22;
 
 /// The most glyphs in one run.
 pub const MAX_RUN_GLYPHS: usize = 1 << 16;
+
+/// The most points of one polygon.
+pub const MAX_POLYGON_POINTS: usize = 256;
+
+/// The most points of all the polygons together.
+pub const MAX_POINTS: usize = 1 << 20;
 
 /// The largest text, in px: a glyph costs its size squared to rasterize.
 pub const MAX_TEXT_SIZE: f32 = 10_000.0;
@@ -128,7 +139,7 @@ pub struct FormatVersion {
 }
 
 impl FormatVersion {
-    pub const CURRENT: FormatVersion = FormatVersion { major: 0, minor: 4 };
+    pub const CURRENT: FormatVersion = FormatVersion { major: 0, minor: 5 };
 
     /// Whether a reader of this version reads lists of `other`.
     pub fn reads(self, other: FormatVersion) -> bool {
@@ -367,6 +378,16 @@ pub enum ImageRendering {
     Pixelated,
 }
 
+/// Which points a polygon that crosses itself has inside.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FillRule {
+    /// Those it goes around, more often one way than the other.
+    #[default]
+    NonZero,
+    /// Those it goes around an odd number of times.
+    EvenOdd,
+}
+
 /// A paint command. Every rectangle, a clip's too, is in the space the transforms pushed
 /// before it make: a clip moves with the current transform, and stays where it was put when
 /// a later transform is pushed inside it.
@@ -455,6 +476,21 @@ pub enum DisplayItem {
         rect: Rect,
     },
     PopFixed,
+    /// Since 0.5. What follows, up to the matching pop, is composited as one group (a layer: at
+    /// most [`MAX_LAYERS`] open at once) whose coverage is multiplied by the polygon's
+    /// ([`polygon_coverage`]): the polygon cuts the finished group, not each item, so an edge that
+    /// several items share is blended once. The last point is joined to the first; a polygon
+    /// without an area leaves nothing. The clips open around it cut the group as well.
+    ///
+    /// The polygon moves with what is open around it. With `frame`, it also belongs to that
+    /// scroll frame, which is not open here because an item of the group may lie outside it:
+    /// a drawer that scrolls the frame itself moves the polygon as the frame's items.
+    PushPolygonClip {
+        points: Vec<Point>,
+        rule: FillRule,
+        frame: Option<u32>,
+    },
+    PopPolygonClip,
 }
 
 /// How far a sticky box moves (css-position-3 §3.4): `rect` its border box and `bounds`
@@ -657,7 +693,8 @@ pub enum ValidationError {
     Unclosed(usize),
     /// More than [`MAX_DEPTH`] pushes open.
     TooDeep(usize),
-    /// More than [`MAX_LAYERS`] stacking contexts with an opacity below 1 open.
+    /// More than [`MAX_LAYERS`] stacking contexts with an opacity below 1 and groups cut by a
+    /// polygon open.
     TooManyLayers(usize),
     /// A font or image index past its table.
     IndexOutOfRange(usize),
@@ -672,7 +709,8 @@ pub enum ValidationError {
     BadFont(usize),
     /// Past a size limit: more than [`MAX_ITEMS`] items, [`MAX_FONTS`] fonts or
     /// [`MAX_IMAGES`] images (`None`), or a run past [`MAX_RUN_GLYPHS`] or the glyphs past
-    /// [`MAX_GLYPHS`] (the item).
+    /// [`MAX_GLYPHS`], or a polygon past [`MAX_POLYGON_POINTS`] or the points past
+    /// [`MAX_POINTS`] (the item).
     TooLarge(Option<usize>),
     /// An accessible region (the number is its index) whose role is not one of [`ROLES`],
     /// whose name is longer than [`MAX_NAME_BYTES`], or past [`MAX_NAMES_BYTES`] of names.
@@ -682,6 +720,8 @@ pub enum ValidationError {
     /// frame that is not open, or an offset outside the scrollable range. Or a fixed item in a
     /// list before 0.4, or inside another.
     BadFrame(usize),
+    /// A group cut by a polygon (the number is the item) in a list before 0.5.
+    TooNew(usize),
 }
 
 impl fmt::Display for ValidationError {
@@ -696,9 +736,10 @@ impl fmt::Display for ValidationError {
             ValidationError::BadNumber(None) => f.write_str("the header has a number out of range"),
             ValidationError::BadClusters(i) => write!(f, "item {i}'s clusters do not match its glyphs"),
             ValidationError::BadFont(i) => write!(f, "font table entry {i} is out of range"),
-            ValidationError::TooLarge(Some(i)) => write!(f, "item {i} passes the glyph limits"),
+            ValidationError::TooLarge(Some(i)) => write!(f, "item {i} passes the limits for glyphs or points"),
             ValidationError::TooLarge(None) => f.write_str("too many items, fonts or images"),
             ValidationError::BadFrame(i) => write!(f, "item {i} names a scroll frame wrongly or is fixed twice"),
+            ValidationError::TooNew(i) => write!(f, "item {i} is newer than the list's version"),
             ValidationError::BadRegion(i) => write!(f, "accessible region {i} has an unknown role or a name too long"),
         }
     }
@@ -747,6 +788,13 @@ enum Open {
     ScrollFrame(u32),
     Sticky,
     Fixed,
+    Polygon,
+}
+
+impl Open {
+    fn is_layer(self) -> bool {
+        matches!(self, Open::StackingContext(true) | Open::Polygon)
+    }
 }
 
 /// A reader of the binary form's parts, in order.
@@ -934,8 +982,8 @@ impl DisplayList {
         }
     }
 
-    /// The oldest version from 0.2 that holds what the list carries: 0.4 with a fixed box, 0.3
-    /// with a scroll frame, a sticky item or a form control's role, 0.2 otherwise. A writer that labels
+    /// The oldest version from 0.2 that holds what the list carries: 0.5 with a group cut by a
+    /// polygon, 0.4 with a fixed box, 0.3 with a scroll frame, a sticky item or a form control's role, 0.2 otherwise. A writer that labels
     /// its lists with it keeps pages without them readable by 0.2 drawers.
     pub fn least_version(&self) -> FormatVersion {
         let scrolls = self
@@ -944,9 +992,15 @@ impl DisplayList {
             .any(|i| matches!(i, DisplayItem::PushScrollFrame { .. } | DisplayItem::PushSticky { .. }))
             || self.accessibility.iter().any(|r| !ROLES_0_2.contains(&r.role.as_str()));
         let fixed = self.items.iter().any(|i| matches!(i, DisplayItem::PushFixed { .. }));
+        let polygon = self
+            .items
+            .iter()
+            .any(|i| matches!(i, DisplayItem::PushPolygonClip { .. }));
         FormatVersion {
             major: 0,
-            minor: if fixed {
+            minor: if polygon {
+                5
+            } else if fixed {
                 4
             } else if scrolls {
                 3
@@ -1081,6 +1135,10 @@ impl DisplayList {
                 | DisplayItem::PopSticky
                 | DisplayItem::PushFixed { .. }
                 | DisplayItem::PopFixed => return false,
+                DisplayItem::PushPolygonClip { frame, .. } => {
+                    *frame = None;
+                    return true;
+                }
                 _ => return true,
             };
             true
@@ -1140,6 +1198,7 @@ impl DisplayList {
         let mut frames: std::collections::HashMap<u32, (&Rect, &Size, &Point)> = std::collections::HashMap::new();
         let mut layers = 0;
         let mut glyphs = 0;
+        let mut points = 0;
         for (i, item) in self.items.iter().enumerate() {
             let bad = ValidationError::BadNumber(Some(i));
             let pushed = match item {
@@ -1258,11 +1317,25 @@ impl DisplayList {
                     }
                     Some(Open::Fixed)
                 }
+                DisplayItem::PushPolygonClip { points: own, .. } => {
+                    if self.version.minor < 5 {
+                        return Err(ValidationError::TooNew(i));
+                    }
+                    points += own.len();
+                    if own.len() > MAX_POLYGON_POINTS || points > MAX_POINTS {
+                        return Err(ValidationError::TooLarge(Some(i)));
+                    }
+                    if !own.iter().all(|p| bounded(&[p.x, p.y])) {
+                        return Err(bad);
+                    }
+                    Some(Open::Polygon)
+                }
                 DisplayItem::PopClip
                 | DisplayItem::PopTransform
                 | DisplayItem::PopStackingContext
                 | DisplayItem::PopScrollFrame
                 | DisplayItem::PopSticky
+                | DisplayItem::PopPolygonClip
                 | DisplayItem::PopFixed => {
                     let top = open.pop();
                     let matched = matches!(
@@ -1273,11 +1346,12 @@ impl DisplayList {
                             | (DisplayItem::PopScrollFrame, Some(Open::ScrollFrame(_)))
                             | (DisplayItem::PopSticky, Some(Open::Sticky))
                             | (DisplayItem::PopFixed, Some(Open::Fixed))
+                            | (DisplayItem::PopPolygonClip, Some(Open::Polygon))
                     );
                     if !matched {
                         return Err(ValidationError::UnbalancedPop(i));
                     }
-                    if top == Some(Open::StackingContext(true)) {
+                    if top.is_some_and(Open::is_layer) {
                         layers -= 1;
                     }
                     None
@@ -1287,7 +1361,7 @@ impl DisplayList {
                 if open.len() >= MAX_DEPTH {
                     return Err(ValidationError::TooDeep(i));
                 }
-                if kind == Open::StackingContext(true) {
+                if kind.is_layer() {
                     layers += 1;
                     if layers > MAX_LAYERS {
                         return Err(ValidationError::TooManyLayers(i));

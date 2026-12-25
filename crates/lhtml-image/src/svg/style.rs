@@ -25,7 +25,9 @@ struct StyleRule {
 }
 
 fn is_css(e: &Element) -> bool {
-    e.name.ns == Namespace::Svg
+    // SVG 2's secure image modes disable external resource references. An
+    // embedded SVG or HTML style element is an internal author sheet.
+    matches!(e.name.ns, Namespace::Svg | Namespace::Html)
         && e.name.local == "style"
         && e.attr("type")
             .is_none_or(|t| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("text/css"))
@@ -89,7 +91,7 @@ pub(super) fn apply(doc: &mut Document, root: NodeId) -> Result<()> {
     let cx = MatchingContext::default();
     let mut budget = MAX_MATCHES;
     let mut computed = Vec::new();
-    for node in doc.descendants(root) {
+    for node in std::iter::once(root).chain(doc.descendants(root)) {
         let Some(e) = doc.element(node) else { continue };
         let element = DomElement {
             doc,

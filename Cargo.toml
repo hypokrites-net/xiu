@@ -18,7 +18,7 @@ members = [
     "crates/xiu-cli",
     # the release tool: manifest, notices, staged tree and install steps; nothing in Xiu links it
     "crates/xiu-package",
-    # the page renderer and the moving backgrounds, copied in by tools/copy_renderer.py
+    # the page renderer and the moving backgrounds, copied in by tools/sync_renderer.py and tools/copy_backgrounds.py
     "crates/lhtml-*",
     "crates/xiu-demos",
 ]

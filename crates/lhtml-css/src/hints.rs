@@ -263,12 +263,23 @@ fn legacy_pixels(input: &str) -> Option<Length> {
 
 /// Flat rules get their thickness from the two borders. Inset rules use an
 /// outer height, dropping the lower border for a single pixel.
-/// The presentation attributes of an SVG element that stand for the transform properties
-/// (css-transforms-1 §6, §7): a gradient and a pattern name `transform` their own way. A
-/// value that does not parse is ignored.
+/// The presentation attributes of an SVG element that stand for CSS properties the boxes of
+/// the page use: `width` and `height` of an `svg` element (SVG 2 §6.6, §7) and the transform
+/// properties (css-transforms-1 §6, §7), where a gradient and a pattern name `transform`
+/// their own way. A value that does not parse is ignored.
 fn svg_hints(e: &Element, out: &mut Vec<PropertyDeclaration>) {
     use crate::transform::{parse_svg_transform, parse_transform_origin};
     use crate::values::ValueParser;
+    if e.name.local == "svg" {
+        for name in ["width", "height"] {
+            // a number is a length in user units (SVG 2 §6.6), as in quirks mode
+            let declarations = e.attr(name).and_then(|value| {
+                let value = crate::syntax::parse_component_values(value);
+                crate::properties::parse_declaration(name, &value, lhtml_dom::QuirksMode::Quirks).ok()
+            });
+            out.extend(declarations.into_iter().flatten());
+        }
+    }
     let transform = match e.name.local.as_str() {
         "linearGradient" | "radialGradient" => "gradientTransform",
         "pattern" => "patternTransform",

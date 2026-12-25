@@ -21,9 +21,14 @@ pub struct Widgets<'a> {
     pub tabs: Option<TabBars<'a>>,
     pub menu: Option<(&'a Menu, &'a Layout)>,
     pub find: Option<&'a str>,
+    /// What the window shows in place of a tab, in the title strip where the search field is while it is open.
+    pub title: Option<&'a str>,
     /// Where the open field's own text is edited.
     pub caret: Option<Caret>,
     pub status: Option<&'a str>,
+    /// What a key has just set, for a moment: on a line of its own beside the message or the status, with the row of
+    /// tabs and without it.
+    pub sign: Option<&'a str>,
     pub flash: bool,
 }
 
@@ -32,7 +37,7 @@ pub struct Widgets<'a> {
 pub enum Caret {
     /// In [`Widgets::find`].
     Find(usize),
-    /// In [`TabBars::message`].
+    /// In [`TabBars::address`].
     Address(usize),
 }
 
@@ -64,7 +69,6 @@ const RING: [u8; 3] = [120, 170, 230];
 const INK: [u8; 3] = [240, 241, 244];
 const DIM: [u8; 3] = [164, 169, 177];
 const MARK: [u8; 3] = [255, 95, 87];
-const RUNNING: [u8; 3] = [117, 222, 175];
 // The line around a pop-up: at least 3:1 against the panel, so that one lying on another is
 // told apart, and with the shadow against any ground of a program.
 const EDGE: [u8; 3] = [112, 122, 138];
@@ -77,7 +81,6 @@ struct Palette {
     ink: [u8; 3],
     dim: [u8; 3],
     mark: [u8; 3],
-    running: [u8; 3],
     edge: [u8; 3],
     /// How dark a pop-up's shadow is at most. High contrast has the edge alone, twice as thick.
     shadow: f32,
@@ -93,7 +96,6 @@ impl Palette {
                 ink: [255; 3],
                 dim: [205; 3],
                 mark: [255; 3],
-                running: [255; 3],
                 edge: [255; 3],
                 shadow: 0.,
             }
@@ -105,7 +107,6 @@ impl Palette {
                 ink: INK,
                 dim: DIM,
                 mark: MARK,
-                running: RUNNING,
                 edge: EDGE,
                 shadow: 0.5,
             }
@@ -124,7 +125,20 @@ pub fn find_band(width: u32, cell: CellSize, top: u32, scale: f64) -> Rect {
     }
 }
 
-/// The status line of a window without its two bars, below the title strip.
+/// `text` in the free part of the title strip: no wider than it needs, so that the rest of the strip stays free.
+pub fn title_band(width: u32, cell: CellSize, top: u32, scale: f64, text: &str) -> Rect {
+    let band = find_band(width, cell, top, scale);
+    let columns = Widths::default();
+    let cells: usize = xiu_core::text::cells(text)
+        .map(|(_, label, _)| columns.cluster_width(label))
+        .sum();
+    Rect {
+        width: band.width.min((cells as u32 + 2) * cell.width),
+        ..band
+    }
+}
+
+/// The status line of a window without its row of tabs: the last line, never over the title strip.
 pub fn status_band((width, height): (u32, u32), cell: CellSize, top: u32) -> Rect {
     let h = cell.height.min(height.saturating_sub(top));
     Rect {
@@ -136,7 +150,7 @@ pub fn status_band((width, height): (u32, u32), cell: CellSize, top: u32) -> Rec
 }
 
 /// The places of `menu` and of the pop-ups it was opened from. The first of them says where the
-/// chain begins: below the word Menu, at a right click, or in the middle.
+/// chain begins: below the word Menu, at a right click, at a block of the row, or in the middle.
 pub fn menu_layout(menu: &Menu, size: (u32, u32), cell: CellSize, scale: f64) -> Layout {
     let root = menu.root();
     let anchor = match root.identity {
@@ -145,7 +159,11 @@ pub fn menu_layout(menu: &Menu, size: (u32, u32), cell: CellSize, scale: f64) ->
                 let (x, _, _, bottom) = menu_target(scale);
                 (x.floor() as u32, bottom.ceil() as u32)
             });
-            Anchor::Below { x, y }
+            if root.above {
+                Anchor::Above { x, y }
+            } else {
+                Anchor::Below { x, y }
+            }
         }
         Identity::Reserved(_) => Anchor::Center,
     };
@@ -416,15 +434,22 @@ impl Painter {
         let cell = self.cell();
         let top = self.header_margins().top.min(size.1);
         self.caret = None;
-        if let Some(bars) = widgets.tabs {
-            self.tab_hits.layout(size, cell, top, bars);
+        let tabs = widgets.tabs.map(|bars| TabBars {
+            message: bars.message.or(widgets.status),
+            sign: widgets.sign,
+            ..bars
+        });
+        if let Some(bars) = tabs {
+            self.tab_hits.layout(size, cell, top, self.row_at, bars);
         } else {
             self.tab_hits = TabHits::default();
         }
         if widgets.tabs.is_none()
             && widgets.menu.is_none()
             && widgets.find.is_none()
+            && widgets.title.is_none()
             && widgets.status.is_none()
+            && widgets.sign.is_none()
             && !widgets.flash
             && self.scrollbar.is_none()
         {
@@ -486,17 +511,32 @@ impl Painter {
                 labels.fill(band, labels.palette.focus, 1.);
             }
             labels.label(band, find, Face::Regular, labels.palette.ink);
+        } else if let Some(title) = widgets.title {
+            let band = title_band(size.0, cell, top, self.scale, title);
+            labels.fill(band, labels.palette.panel, 1.);
+            let inside = labels.inset(band);
+            labels.label(inside, title, Face::Regular, labels.palette.ink);
         }
-        if let Some(tabs) = widgets.tabs {
-            let address = labels.tab_bars(&self.tab_hits, tabs, widgets.status);
-            if let (Some(Caret::Address(at)), Some(text)) = (widgets.caret, tabs.message) {
+        if let Some(tabs) = tabs {
+            let address = labels.tab_bars(&self.tab_hits, tabs);
+            if let (Some(Caret::Address(at)), Some(text)) = (widgets.caret, tabs.address) {
                 labels.focus_edge(self.tab_hits.address_rect());
                 self.caret = Some(label_cell(address, cell, text, at));
             }
-        } else if let Some(status) = widgets.status {
-            let band = status_band(size, cell, top);
-            labels.fill(band, labels.palette.panel, 1.);
-            labels.label(band, status, Face::Regular, labels.palette.ink);
+        } else {
+            // The status first, on the last line, then the sign above it if there is room.
+            let mut band = status_band(size, cell, top);
+            for text in [widgets.status, widgets.sign].into_iter().flatten() {
+                if band.y < top {
+                    break;
+                }
+                labels.fill(band, labels.palette.panel, 1.);
+                labels.label(band, text, Face::Regular, labels.palette.ink);
+                let Some(y) = band.y.checked_sub(cell.height) else {
+                    break;
+                };
+                band.y = y;
+            }
         }
         layers[0].upload_terminal(
             device,
@@ -544,7 +584,7 @@ mod a11y_tests {
             let p = Palette::new(high_contrast);
             let threshold = if high_contrast { 7. } else { 4.5 };
             for ground in [p.panel, p.focus] {
-                for ink in [p.ink, p.dim, p.mark, p.running] {
+                for ink in [p.ink, p.dim, p.mark] {
                     let c = Theme::contrast(ink, ground);
                     assert!(c >= threshold, "{ink:?} on {ground:?}: {c:.2}:1");
                 }

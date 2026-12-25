@@ -864,6 +864,16 @@ pub(crate) mod tests {
         text.replace("\r\n", "\n")
     }
 
+    /// The names of the crates. Beside them is a file that says where the page renderer is copied from.
+    fn crates_in(folder: &Path) -> Vec<String> {
+        std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_dir())
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .collect()
+    }
+
     /// Without Cargo's metadata this sees a crate that came, went or changed its version. The whole page is compared
     /// by `xiu-package notices --check`.
     #[test]
@@ -904,8 +914,7 @@ pub(crate) mod tests {
             assert!(root(page).contains("BSD 3-Clause"), "{page}");
         }
         let mut crates = 0;
-        for entry in std::fs::read_dir(root_folder.join("crates")).unwrap() {
-            let name = entry.unwrap().file_name().into_string().unwrap();
+        for name in crates_in(&root_folder.join("crates")) {
             let manifest = root(&format!("crates/{name}/Cargo.toml"));
             assert!(manifest.contains("\nlicense.workspace = true\n"), "{name}");
             crates += 1;
@@ -995,8 +1004,7 @@ pub(crate) mod tests {
     fn the_copied_crates_bring_their_notices() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut with_texts = Vec::new();
-        for entry in std::fs::read_dir(&crates).unwrap() {
-            let name = entry.unwrap().file_name().into_string().unwrap();
+        for name in crates_in(&crates) {
             let mut json = package(&name, Some("BSD-3-Clause"), "lib", true);
             json["manifest_path"] = json!(crates.join(&name).join("Cargo.toml"));
             for (_, text) in texts(&serde_json::from_value(json).unwrap()).unwrap() {

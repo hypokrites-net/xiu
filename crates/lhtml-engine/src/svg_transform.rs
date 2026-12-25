@@ -116,6 +116,11 @@ impl<'a> SvgTransforms<'a> {
                 .find(|a| a.name.ns == Some(Namespace::XLink) && a.name.local == "href")
                 .map(|a| a.value.as_str())
         })?;
+        self.by_id(link.trim().strip_prefix('#')?)
+    }
+
+    /// The element of the SVG with an `id`.
+    pub(crate) fn by_id(&self, id: &str) -> Option<NodeId> {
         let ids = self.ids.get_or_init(|| {
             let mut ids = HashMap::new();
             for n in self.doc.descendants(self.root) {
@@ -125,7 +130,7 @@ impl<'a> SvgTransforms<'a> {
             }
             ids
         });
-        ids.get(link.trim().strip_prefix('#')?).copied()
+        ids.get(id).copied()
     }
 
     /// The user size of the nearest viewport around an element.

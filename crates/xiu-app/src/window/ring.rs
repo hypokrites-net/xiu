@@ -35,7 +35,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
         if s.address.is_some() {
             ring.extend(field);
-        } else if bars.address_rect().height > 0 {
+        } else if bars.new_tab().is_some() {
             ring.push(Some(Stop::NewTab));
         }
         ring
@@ -58,19 +58,21 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.settle_focus();
         let ring = self.ring();
         let mut action = None;
+        let host = tabs::Launchers::native();
         match key.control_key(&ring, &mut self.pointer.focus)? {
             Some(Stop::Control(symbol)) => action = Some(symbol.action()),
-            Some(Stop::Tab(id)) => self.use_bar(Bar::Select(id)),
-            Some(Stop::CloseTab(id)) => self.use_bar(Bar::Close(id)),
-            Some(Stop::NewTab) => self.use_bar(Bar::Address),
+            Some(Stop::Tab(id)) => self.use_bar(Bar::Select(id), &host),
+            Some(Stop::CloseTab(id)) => self.use_bar(Bar::Close(id), &host),
+            Some(Stop::NewTab) => self.use_bar(Bar::NewTab, &host),
             None => {
-                if let Some(Stop::Tab(id) | Stop::CloseTab(id)) = self.pointer.focus.current()
-                    && id != 0
-                    && key.mods.is_empty()
-                {
+                if let Some(Stop::Tab(id) | Stop::CloseTab(id)) = self.pointer.focus.current() {
+                    // The keys of the menu are those of the terminal's.
+                    let plain = key.mods.is_empty();
                     match key.logical.as_str() {
-                        "F2" => self.ask_name(id),
-                        "Delete" => self.use_bar(Bar::Close(id)),
+                        "ContextMenu" if plain => self.open_tab_menu(id),
+                        "F10" if key.mods == ModifiersState::SHIFT => self.open_tab_menu(id),
+                        "F2" if plain && id != 0 => self.ask_name(id),
+                        "Delete" if plain && id != 0 => self.use_bar(Bar::Close(id), &host),
                         _ => {}
                     }
                 }

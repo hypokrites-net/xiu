@@ -1,4 +1,4 @@
-# copied by tools/copy_renderer.py from revision 173df452d99cd3a1d42c8ed3df280d8a6b1f1de5
+# copied by tools/sync_renderer.py; the revision is in crates/RENDERER.txt
 [package]
 name = "lhtml-layout"
 description = "The page renderer's layout: the box tree from the styled document, formatting contexts and the fragment tree"

@@ -5,7 +5,9 @@
 //! they are: they resolve against lengths that are already zoomed.
 
 use lhtml_css::ComputedValues;
-use lhtml_css::properties::{ComputedCornerRadius, ComputedLineHeight, GridTrack, TrackBreadth, VerticalAlign};
+use lhtml_css::properties::{
+    ComputedCornerRadius, ComputedLineHeight, GridTrack, ObjectViewBox, TrackBreadth, VerticalAlign,
+};
 use lhtml_css::transform::TransformFunction;
 use lhtml_css::values::{ComputedLength, ComputedLengthOrAuto, ComputedLengthOrNone, MAX_LENGTH};
 
@@ -75,6 +77,8 @@ pub(crate) fn scale(s: &mut ComputedValues, z: f32) {
         &mut s.margin_inline_end,
         &mut s.row_gap,
         &mut s.column_gap,
+        &mut s.column_width,
+        &mut s.column_height,
         &mut s.flex_basis,
         &mut s.width,
         &mut s.height,
@@ -98,11 +102,26 @@ pub(crate) fn scale(s: &mut ComputedValues, z: f32) {
     for l in s.background_position.iter_mut().chain(s.object_position.iter_mut()) {
         *l = length(*l, z);
     }
+    match &mut s.object_view_box {
+        ObjectViewBox::None => {}
+        ObjectViewBox::Inset(edges) | ObjectViewBox::Xywh(edges) => {
+            for l in edges {
+                *l = length(*l, z);
+            }
+        }
+        ObjectViewBox::Rect(edges) => {
+            for l in edges.iter_mut().flatten() {
+                *l = length(*l, z);
+            }
+        }
+    }
     for w in [
         &mut s.border_top_width,
         &mut s.border_right_width,
         &mut s.border_bottom_width,
         &mut s.border_left_width,
+        &mut s.column_rule_width,
+        &mut s.row_rule_width,
         &mut s.letter_spacing,
     ] {
         *w = px(*w, z);

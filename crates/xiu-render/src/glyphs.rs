@@ -8,6 +8,7 @@
 //! font is the system's grid font, with cosmic-text's own fallback for other scripts, and the
 //! fallback is Xiu's missing box ([`MissingBoxes`]).
 
+use xiu_draw::outline::Outline;
 use xiu_glyphs::{Bitmap, Glyph, GlyphKey, Kind, RasterVersion, Strike, face_hash};
 
 use crate::builtin;
@@ -59,6 +60,19 @@ pub trait GlyphSource {
         self.draw_bitmap(grapheme, width, height)
     }
 
+    /// The grapheme's outline in the same box, where it has one that fills the box as its bitmap
+    /// does: x to the right, y down, in the box's pixels. None for what is drawn from its bitmap
+    /// at every size (a colour emoji, a letter of a bitmap font, a hollow box).
+    fn outline_for(
+        &mut self,
+        _grapheme: &str,
+        _width: u16,
+        _height: u16,
+        _face: Face,
+    ) -> Option<Outline> {
+        None
+    }
+
     /// Budget source decisions for the visible grid before a changed frame.
     fn prepare_cells(&mut self, _cells: usize) {}
 
@@ -104,6 +118,17 @@ pub trait FontSource {
         _face: Face,
     ) -> Option<Vec<u8>> {
         self.draw(grapheme, width, height)
+    }
+    /// The outline of what [`FontSource::draw_for`] draws, where the font gives one: see
+    /// [`GlyphSource::outline_for`].
+    fn outline_for(
+        &mut self,
+        _grapheme: &str,
+        _width: u16,
+        _height: u16,
+        _face: Face,
+    ) -> Option<Outline> {
+        None
     }
     fn describe(&self) -> String;
 }
@@ -273,6 +298,18 @@ impl<F: FontSource, B: Fallback> GlyphSource for Layered<F, B> {
             width,
             height,
         )
+    }
+    fn outline_for(
+        &mut self,
+        grapheme: &str,
+        width: u16,
+        height: u16,
+        face: Face,
+    ) -> Option<Outline> {
+        // only the font has outlines: what the fallback draws is a bitmap
+        self.font
+            .as_mut()?
+            .outline_for(grapheme, width, height, face)
     }
 
     fn describe(&self) -> String {
@@ -456,6 +493,21 @@ pub fn bitmap_for(
         ));
     }
     Some(source.draw_bitmap_for(grapheme, width, height, face))
+}
+
+/// The outline of the letter [`bitmap_for`] draws in a cell of `cell` pixels, where it has one.
+/// The signs Xiu draws itself (lines, blocks, the Powerline arrows) have none: they are made to
+/// fill their boxes to the pixel, and their bitmaps join at every size.
+pub fn outline_for(
+    source: &mut dyn GlyphSource,
+    grapheme: &str,
+    [width, height]: [u16; 2],
+    face: Face,
+) -> Option<Outline> {
+    if builtin::character(grapheme).is_some() {
+        return None;
+    }
+    source.outline_for(grapheme, width, height, face)
 }
 
 fn mask_bitmap(data: Vec<u8>, width: u16, height: u16) -> Bitmap {

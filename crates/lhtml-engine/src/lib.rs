@@ -59,8 +59,8 @@ pub use update::{Update, UpdateError};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use lhtml_css::animation::KeyframesByName;
 pub use lhtml_css::animation::STILL;
-use lhtml_css::animation::{KeyframesByName, collect_keyframes};
 use lhtml_css::media::{ColorScheme, MediaContext};
 use lhtml_css::stylesheet::MAX_URL_BYTES;
 use lhtml_css::syntax::{ComponentValue, parse_component_values};
@@ -296,6 +296,9 @@ struct SheetEntry {
     shadow_host: Option<NodeId>,
     initiator: Arc<Url>,
     sheet: Arc<StyleSheet>,
+    /// The place of the element, then the number of each `@import` on the way. Imported sheets come
+    /// before their importer in the session's list.
+    path: Vec<usize>,
     /// All must match (the element's media, then each `@import`'s on the way).
     media: Vec<Arc<[ComponentValue]>>,
 }
@@ -349,8 +352,6 @@ pub struct DocumentSession {
     web_fonts: Arc<BTreeMap<usize, lhtml_text::WebFont>>,
     images: Images,
     svg_nodes: Vec<(NodeId, lhtml_image::svg::NaturalSize, &'static str)>,
-    /// Each inline SVG's painted elements, for pointer hit testing.
-    svg_regions: HashMap<NodeId, Vec<loading::SvgRegion>>,
     /// At most MAX_STYLE_IMAGES entries, shared by every use of a sheet image.
     inline_images: Arc<HashMap<String, usize>>,
     backgrounds: Vec<Option<ImageInfo>>,
@@ -448,7 +449,6 @@ impl DocumentSession {
             images: Images::default(),
             inline_images: Arc::default(),
             svg_nodes: Vec::new(),
-            svg_regions: HashMap::new(),
             backgrounds: Vec::new(),
             background_urls: Vec::new(),
             image_resources: HashMap::new(),
@@ -605,6 +605,24 @@ impl DocumentSession {
 
 fn applies(entry: &SheetEntry, media: &MediaContext) -> bool {
     entry.media.iter().all(|m| lhtml_css::media::evaluate(m, media))
+}
+
+/// The sheets that apply, in cascade order, and which `@import` of each loaded which of them
+/// ([`lhtml_css::SheetUse::imports`]).
+fn applied_sheets<'a>(sheets: &'a [SheetEntry], media: &MediaContext) -> Vec<(&'a SheetEntry, Vec<(usize, usize)>)> {
+    let mut loaded: HashMap<&[usize], Vec<(usize, usize)>> = HashMap::new();
+    let applied = sheets.iter().filter(|entry| applies(entry, media)).enumerate();
+    applied
+        .map(|(place, entry)| {
+            // the sheet that imports it comes later, and applies too
+            if let Some((&number, importer)) = entry.path.split_last()
+                && !importer.is_empty()
+            {
+                loaded.entry(importer).or_default().push((number, place));
+            }
+            (entry, loaded.remove(entry.path.as_slice()).unwrap_or_default())
+        })
+        .collect()
 }
 
 /// The engine: it keeps a text system (its fonts) between documents.
@@ -870,8 +888,9 @@ impl<T: TextSystem + Send> Engine<T> {
     ///
     /// `opacity`, `filter` and `backdrop-filter` move with the time. Every other property in
     /// `@keyframes` has its value from them before the start and after the end, where the fill
-    /// mode says so, and in a paused animation, and has the style's own value while the animation
-    /// runs.
+    /// mode says so, and in a paused animation. While the animation runs it has one between two
+    /// keyframes with the same value and on a step that is at a keyframe, and the style's own value
+    /// elsewhere.
     pub fn set_animation_time(&mut self, session: &mut DocumentSession, t_ms: f32) -> bool {
         if !(t_ms.is_finite() || t_ms == STILL) || session.animation_ms == t_ms {
             return false;
@@ -906,14 +925,18 @@ impl<T: TextSystem + Send> Engine<T> {
         session.animation_ms
     }
 
-    /// The `@keyframes` rules in effect, by name (later rules win, `@media` evaluated).
+    /// The `@keyframes` rules in effect, by name.
     fn keyframes(session: &DocumentSession) -> KeyframesByName<'_> {
         let media = session.viewport.media();
-        let mut keyframes = KeyframesByName::new();
-        for entry in session.sheets.iter().filter(|e| applies(e, &media)) {
-            collect_keyframes(&entry.sheet, &media, &mut keyframes);
-        }
-        keyframes
+        let sheets: Vec<_> = applied_sheets(&session.sheets, &media)
+            .into_iter()
+            .map(|(entry, imports)| lhtml_css::SheetUse {
+                sheet: &entry.sheet,
+                host: entry.shadow_host,
+                imports,
+            })
+            .collect();
+        lhtml_css::layers::keyframes_in_effect(session.document(), &sheets, &media)
     }
 
     /// The elements with an animation, on themselves or on what is generated in them, and the
@@ -962,7 +985,7 @@ impl<T: TextSystem + Send> Engine<T> {
         }
         let animated: Vec<_> = Self::animated_styles(session)
             .flat_map(|(_, styles)| styles)
-            .filter(|style| style.animations().any(|a| keyframes.contains_key(a.name)))
+            .filter(|style| style.animations().any(|a| keyframes.of(&a).is_some()))
             .collect();
         let at = |now: f32| -> Vec<_> {
             animated
@@ -1084,7 +1107,7 @@ impl<T: TextSystem + Send> Engine<T> {
                 .reference
                 .as_deref()
                 .and_then(|id| transfers.get(id));
-            if transfer.is_none() && !style.animations().any(|a| keyframes.contains_key(a.name)) {
+            if transfer.is_none() && !style.animations().any(|a| keyframes.of(&a).is_some()) {
                 return None;
             }
             let opacity = style.animated_opacity(&keyframes, now);
@@ -1148,13 +1171,13 @@ impl<T: TextSystem + Send> Engine<T> {
         let mut frame_scrolled = false;
         match event {
             Input::Wheel { x, y, dx, dy } if [x, y, dx, dy].iter().all(|v| v.is_finite()) => {
-                let chain = scroll::frames_at(&session.fragments, x, y);
+                let (chain, at) = session.frames_at(x, y);
                 let (mut dx, mut dy) = (dx, dy);
                 let given = dx != 0. || dy != 0.;
                 if let Some(inner) = chain.last() {
                     session.scroll_focus = Some(inner.node);
                     let node = inner.node;
-                    ((dx, dy), frame_scrolled) = on_engine_stack(|| self.wheel_frame(session, node, (x, y), (dx, dy)));
+                    ((dx, dy), frame_scrolled) = on_engine_stack(|| self.wheel_frame(session, node, at, (dx, dy)));
                 }
                 let (moved, (lx, ly)) = scroll::scroll_chain(&chain, &mut session.scroll_offsets, dx, dy);
                 swallow = lx == 0. && ly == 0. && given;
@@ -1162,7 +1185,7 @@ impl<T: TextSystem + Send> Engine<T> {
                 scrolled = moved;
             }
             Input::Pointer { x, y, .. } if x.is_finite() && y.is_finite() => {
-                session.scroll_focus = scroll::frames_at(&session.fragments, x, y).last().map(|f| f.node);
+                session.scroll_focus = session.frames_at(x, y).0.last().map(|f| f.node);
             }
             Input::Key(key @ (Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End))
                 if session.elements.focus.is_none() =>
@@ -1220,7 +1243,7 @@ impl<T: TextSystem + Send> Engine<T> {
             event.clone(),
         );
         if event.finite() {
-            states::track(session, &self.text, event, focus);
+            states::track(session, event, focus);
         }
         let mut changed = states::dirty(&session.document, session.state_use, &before, &session.states);
         // Only ellipsized editors need new line fragments when focus changes.
@@ -1295,8 +1318,9 @@ impl<T: TextSystem + Send> Engine<T> {
                 session.document.quirks_mode(),
             )));
         }
-        for entry in session.sheets.iter().filter(|e| applies(e, &media)) {
-            stylist.add_scoped_stylesheet(entry.sheet.clone(), entry.shadow_host);
+        // the first of the author's, so the places of the imported ones are the stylist's
+        for (entry, imports) in applied_sheets(&session.sheets, &media) {
+            stylist.add_importing_stylesheet(entry.sheet.clone(), entry.shadow_host, imports);
         }
         if !session.elements.theme_css.is_empty() {
             stylist.add_stylesheet(Arc::new(StyleSheet::parse(
@@ -1351,7 +1375,15 @@ impl<T: TextSystem + Send> Engine<T> {
                 old.push((
                     n,
                     (s.base_select(n), s.in_base_list(n), s.appearance_none(n)),
-                    [s.get(n), s.before(n), s.after(n), s.first_line(n), s.picker_icon(n)].map(|v| v.cloned()),
+                    [
+                        s.get(n),
+                        s.before(n),
+                        s.after(n),
+                        s.first_line(n),
+                        s.picker_icon(n),
+                        s.interest_button(n),
+                    ]
+                    .map(|v| v.cloned()),
                 ));
             }
         }
@@ -1380,6 +1412,7 @@ impl<T: TextSystem + Send> Engine<T> {
                 s.after(*n),
                 s.first_line(*n),
                 s.picker_icon(*n),
+                s.interest_button(*n),
             ];
             for (old, new) in before.iter().zip(after) {
                 match (old, new) {

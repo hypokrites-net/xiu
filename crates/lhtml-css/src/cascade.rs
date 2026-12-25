@@ -8,16 +8,17 @@ use std::sync::Arc;
 
 use lhtml_dom::{Document, NodeId, QuirksMode};
 
-use crate::animation::{HeldKeyframes, KeyframesByName, STILL, collect_keyframes};
+use crate::animation::{HeldKeyframes, KeyframesByName, STILL};
 use crate::hints::{HtmlPresentationalHints, PresentationalHints};
+use crate::layers::{BELOW_LAYERS, SheetLayers, SheetUse, UNLAYERED, keyframes_in_effect};
 use crate::media::MediaContext;
 use crate::properties::{
     ComputeContext, ComputedValues, CssWideKeyword, Direction, FontSize, LonghandId, MEDIUM_FONT_SIZE,
     PropertyDeclaration, ShorthandId, SubstitutionBudget,
 };
 use crate::selectors::{
-    DomElement, ElementStates, FormStates, MAX_CASCADE_STEPS, MAX_SELECTOR_STEPS, MatchState, MatchingContext,
-    Specificity, StateUse, search,
+    DomElement, Element, ElementStates, FormStates, MAX_CASCADE_STEPS, MAX_SELECTOR_STEPS, MatchState, MatchingContext,
+    PseudoClass, Specificity, StateUse, search,
 };
 use crate::stylesheet::{
     Appearance, CssRule, Importance, Origin, PaddingAxis, StyleRule, StyleSheet, parse_declaration, parse_padding_pair,
@@ -26,9 +27,13 @@ use crate::stylesheet::{
 use crate::syntax::{ComponentValue, Token};
 use crate::ua::{base_select_style, is_select_dropdown, quirks_stylesheet, ua_stylesheet};
 use crate::values::{FontUnitMetrics, LengthContext, ValueParser};
+use LonghandId as L;
 
 /// Where a declaration ranks: origin and importance first (CSS Cascade 4, 6.1).
-fn rank(origin: Origin, importance: Importance, from_inner_tree: bool) -> (u8, bool) {
+///
+/// `context` counts the tree of the rule outwards from the element: [`INNER_TREE`], [`OWN_TREE`]
+/// and on through the trees whose `::part()` rules reach it.
+fn rank(origin: Origin, importance: Importance, context: u32) -> (u8, u32) {
     let origin_rank = match (origin, importance) {
         (Origin::UserAgent, Importance::Normal) => 0,
         (Origin::User, Importance::Normal) => 1,
@@ -40,7 +45,60 @@ fn rank(origin: Origin, importance: Importance, from_inner_tree: bool) -> (u8, b
     };
     // Encapsulation breaks ties within an origin. Outer normal declarations
     // win and inner important declarations win, even against inline style.
-    (origin_rank, from_inner_tree == (importance == Importance::Important))
+    let context = match importance {
+        Importance::Normal => context,
+        Importance::Important => u32::MAX - context,
+    };
+    (origin_rank, context)
+}
+
+/// The context of the rules in the element's own shadow tree or in that of the slot it is in.
+const INNER_TREE: u32 = 0;
+/// The context of the rules in the tree the element is in, and of its style attribute.
+const OWN_TREE: u32 = 1;
+
+/// The names an element has as a part of one shadow host.
+struct Part<'a> {
+    host: NodeId,
+    /// The tree the host is in.
+    outer: Option<NodeId>,
+    names: Vec<&'a str>,
+}
+
+/// The hosts an element is a part of, inside out: that of the tree it is in, by its `part`
+/// attribute, and further ones as far as `exportparts` passes a name on (css-shadow-parts-1 §3).
+fn parts(doc: &Document, node: NodeId) -> Vec<Part<'_>> {
+    let mut parts = Vec::new();
+    let Some(mut host) = doc.shadow_host(node) else {
+        return parts;
+    };
+    let words = doc.attr(node, "part").unwrap_or_default().split_ascii_whitespace();
+    let mut names: Vec<&str> = words.collect();
+    names.sort_unstable();
+    names.dedup();
+    while !names.is_empty() {
+        let outer = doc.shadow_host(host);
+        // `a` passes a name on as it is, `a: b` as another one.
+        let mut passed: Vec<&str> = match outer {
+            None => Vec::new(),
+            Some(_) => doc
+                .attr(host, "exportparts")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|entry| {
+                    let (inner, outer) = entry.split_once(':').unwrap_or((entry, entry));
+                    names.binary_search(&inner.trim()).ok().map(|_| outer.trim())
+                })
+                .filter(|name| !name.is_empty())
+                .collect(),
+        };
+        passed.sort_unstable();
+        passed.dedup();
+        parts.push(Part { host, outer, names });
+        let Some(next) = outer else { break };
+        (host, names) = (next, passed);
+    }
+    parts
 }
 
 /// Later layers win for normal declarations; earlier layers win for `!important`
@@ -52,110 +110,8 @@ fn layer_key(importance: Importance, layer: u32) -> u32 {
     }
 }
 
-/// The layer of what is in no layer, the same in every tree.
-const UNLAYERED: u32 = u32::MAX;
-
-/// The cascade layers of one origin and one tree (the document's or a shadow root's), in the order they are first
-/// named. Trees do not share layers.
-struct LayerTree {
-    children: Vec<Vec<u32>>,
-    named: HashMap<(u32, String), u32>,
-    index: Vec<u32>,
-}
-
-impl LayerTree {
-    fn new() -> LayerTree {
-        LayerTree {
-            children: vec![Vec::new()],
-            named: HashMap::new(),
-            index: Vec::new(),
-        }
-    }
-
-    fn register(&mut self, mut parent: u32, path: &[String]) -> u32 {
-        for name in path {
-            let key = (parent, name.clone());
-            parent = if let Some(&id) = self.named.get(&key) {
-                id
-            } else {
-                let id = self.children.len() as u32;
-                self.children.push(Vec::new());
-                self.children[key.0 as usize].push(id);
-                self.named.insert(key, id);
-                id
-            };
-        }
-        parent
-    }
-
-    fn anonymous(&mut self, parent: u32) -> u32 {
-        let id = self.children.len() as u32;
-        self.children.push(Vec::new());
-        self.children[parent as usize].push(id);
-        id
-    }
-
-    /// A layer comes after the layers in it. A name may have any number of parts, so this does not recurse.
-    fn number(&mut self) {
-        self.index = vec![UNLAYERED; self.children.len()];
-        let mut n = 0;
-        let mut open = vec![(0, 0)];
-        while let Some((id, next)) = open.last_mut() {
-            if let Some(&child) = self.children[*id as usize].get(*next) {
-                *next += 1;
-                open.push((child, 0));
-            } else {
-                if *id != 0 {
-                    self.index[*id as usize] = n;
-                    n += 1;
-                }
-                open.pop();
-            }
-        }
-    }
-
-    fn numbered(&self, id: u32) -> u32 {
-        self.index[id as usize]
-    }
-}
-
-/// The rules that apply, each with its layer. What stands in a media query that does not match gives its layers no place
-/// in the order either.
-fn walk_layers<'a>(
-    rules: &'a [CssRule],
-    media: &MediaContext,
-    parent: u32,
-    tree: &mut LayerTree,
-    out: &mut Vec<(&'a StyleRule, u32)>,
-) {
-    for rule in rules {
-        match rule {
-            CssRule::Style(style) => out.push((style, parent)),
-            CssRule::Media { query, rules } => {
-                if crate::media::evaluate(query, media) {
-                    walk_layers(rules, media, parent, tree, out);
-                }
-            }
-            CssRule::Supports { rules } => walk_layers(rules, media, parent, tree, out),
-            CssRule::Layer { name, rules } => {
-                let id = match name {
-                    None => tree.anonymous(parent),
-                    Some(path) => tree.register(parent, path),
-                };
-                walk_layers(rules, media, id, tree, out);
-            }
-            CssRule::LayerStatement { names } => {
-                for name in names {
-                    tree.register(parent, name);
-                }
-            }
-            CssRule::Import { .. } | CssRule::Unsupported(_) | CssRule::Keyframes { .. } => {}
-        }
-    }
-}
-
 /// Animations rank above every normal declaration and below every important one.
-const ANIMATED: (u8, bool) = (3, false);
+const ANIMATED: (u8, u32) = (3, 0);
 
 /// The computed values of every element of a document, by node.
 #[derive(Clone, Debug, Default)]
@@ -186,6 +142,8 @@ struct StyledElement {
     scroll_marker_group: Option<Arc<ComputedValues>>,
     /// `::column::scroll-marker` (css-multicol-2 §2.1), if its `content` produces text or an image.
     column_markers: Option<Box<ColumnMarkers>>,
+    /// `::interest-button` ([`interest_invoker`]), if its `content` produces text or an image.
+    interest_button: Option<Arc<ComputedValues>>,
     /// `::scroll-button()` (css-overflow-5 §2), block-start, inline-start, inline-end,
     /// block-end, each if its `content` produces text or an image.
     scroll_buttons: Option<Box<[Option<Arc<ComputedValues>>; 4]>>,
@@ -239,7 +197,7 @@ struct LetterRules {
         Origin,
         Specificity,
         u32,
-        bool,
+        u32,
         u32,
     )>,
     media: MediaContext,
@@ -322,14 +280,14 @@ impl StyleMap {
                 styled.first_letter.as_ref()?
             };
             let mut applicable = Vec::new();
-            for (index, (block, origin, specificity, order, inner, layer)) in rules.blocks.iter().enumerate() {
+            for (index, (block, origin, specificity, order, context, layer)) in rules.blocks.iter().enumerate() {
                 for (position, (declaration, importance)) in block.declarations.iter().enumerate() {
                     applicable.push(Applicable {
                         declaration,
                         key: CascadeKey::new(
                             *origin,
                             *importance,
-                            *inner,
+                            *context,
                             false,
                             *layer,
                             *specificity,
@@ -345,6 +303,8 @@ impl StyleMap {
                 doc,
                 media: rules.media,
                 source_heights: None,
+                rules: &[],
+                tree: None,
                 held: None,
             }
             .compute(
@@ -415,14 +375,21 @@ impl StyleMap {
         self.styles.get(node.index())?.as_ref()?.scroll_marker_group.as_ref()
     }
 
-    /// The element's `::scroll-button()`s in box order (block-start, inline-start,
-    /// inline-end, block-end), those whose `content` produces text or an image.
+    /// The generated buttons whose boxes follow the element's own as its siblings, in box order:
+    /// its `::scroll-button()`s (block-start, inline-start, inline-end, block-end), then its
+    /// `::interest-button`. Only those whose `content` produces text or an image.
     pub fn scroll_buttons(&self, node: NodeId) -> impl Iterator<Item = &Arc<ComputedValues>> {
         let buttons = self
             .styles
             .get(node.index())
             .and_then(|s| s.as_ref()?.scroll_buttons.as_deref());
-        buttons.into_iter().flatten().flatten()
+        let scroll = buttons.into_iter().flatten().flatten();
+        scroll.chain(self.interest_button(node))
+    }
+
+    /// The element's `::interest-button`, if its `content` produces text or an image.
+    pub fn interest_button(&self, node: NodeId) -> Option<&Arc<ComputedValues>> {
+        self.styles.get(node.index())?.as_ref()?.interest_button.as_ref()
     }
 
     /// How many elements have computed values.
@@ -444,6 +411,8 @@ pub struct Stylist {
     user: Vec<Arc<StyleSheet>>,
     author: Vec<Arc<StyleSheet>>,
     author_hosts: Vec<Option<NodeId>>,
+    /// The sheets each of them imports ([`SheetUse::imports`]).
+    author_imports: Vec<Vec<(usize, usize)>>,
     inline_images: Arc<HashMap<String, usize>>,
     /// Whether pseudo-elements that make no box are styled too.
     absent: bool,
@@ -463,6 +432,7 @@ impl Stylist {
             user: Vec::new(),
             author: Vec::new(),
             author_hosts: Vec::new(),
+            author_imports: Vec::new(),
             inline_images: Arc::default(),
             absent: false,
             source_heights: Arc::default(),
@@ -503,14 +473,42 @@ impl Stylist {
     /// Tree scope belongs to the sheet's use, since a cached sheet may be
     /// linked from the document and from several different shadow trees.
     pub fn add_scoped_stylesheet(&mut self, sheet: Arc<StyleSheet>, host: Option<NodeId>) {
+        self.add_importing_stylesheet(sheet, host, Vec::new());
+    }
+
+    /// Adds a sheet of which `@import`s loaded others. Those are added first, and `imports` says which import loaded
+    /// which of [`Stylist::author_sheets`] ([`SheetUse::imports`]). They take their layer from the import.
+    pub fn add_importing_stylesheet(
+        &mut self,
+        sheet: Arc<StyleSheet>,
+        host: Option<NodeId>,
+        imports: Vec<(usize, usize)>,
+    ) {
         match sheet.origin {
             Origin::Author => {
                 self.author.push(sheet);
                 self.author_hosts.push(host);
+                self.author_imports.push(imports);
             }
             Origin::User => self.user.push(sheet),
             Origin::UserAgent => self.user_agent.push(sheet),
         }
+    }
+
+    /// The author's sheets, for a list with `before` others before them.
+    fn author_uses(&self, before: usize) -> impl Iterator<Item = SheetUse<'_>> {
+        let places = self.author_hosts.iter().zip(&self.author_imports);
+        self.author
+            .iter()
+            .zip(places)
+            .map(move |(sheet, (&host, imports))| SheetUse {
+                sheet,
+                host,
+                imports: imports
+                    .iter()
+                    .map(|&(number, place)| (number, before + place))
+                    .collect(),
+            })
     }
 
     /// Replaces the presentational hints (a host can turn them off so).
@@ -559,13 +557,11 @@ impl Stylist {
         used
     }
 
-    fn held_keyframes(&self) -> HeldKeyframes<'_> {
-        let mut keyframes = KeyframesByName::new();
-        if self.animation_time.is_some() {
-            for sheet in &self.author {
-                collect_keyframes(sheet, &self.media, &mut keyframes);
-            }
-        }
+    fn held_keyframes<'a>(&'a self, doc: &'a Document) -> HeldKeyframes<'a> {
+        let keyframes = match self.animation_time {
+            Some(_) => keyframes_in_effect(doc, &self.author_uses(0).collect::<Vec<_>>(), &self.media),
+            None => KeyframesByName::new(doc, HashMap::new()),
+        };
         HeldKeyframes::new(self.animation_time.unwrap_or(STILL), keyframes)
     }
 
@@ -597,71 +593,54 @@ impl Stylist {
     ) {
         let metrics = RefCell::new(metrics);
         let quirks_mode = doc.quirks_mode();
-        let mut sheets: Vec<(&StyleSheet, Origin)> = vec![(ua_stylesheet(), Origin::UserAgent)];
+        let everywhere = |sheet| SheetUse {
+            sheet,
+            host: None,
+            imports: Vec::new(),
+        };
+        let mut sheets = vec![everywhere(ua_stylesheet())];
         if quirks_mode == QuirksMode::Quirks {
-            sheets.push((quirks_stylesheet(), Origin::UserAgent));
+            sheets.push(everywhere(quirks_stylesheet()));
         }
-        sheets.extend(self.user_agent.iter().map(|s| (s.as_ref(), Origin::UserAgent)));
-        sheets.extend(self.user.iter().map(|s| (s.as_ref(), Origin::User)));
+        sheets.extend(self.user_agent.iter().chain(&self.user).map(|s| everywhere(s)));
         let hints_position = sheets.len();
-        sheets.extend(self.author.iter().map(|s| (s.as_ref(), Origin::Author)));
-        let scope = |i: usize| i.checked_sub(hints_position).and_then(|j| self.author_hosts[j]);
-        // A shared sheet can appear at many cascade positions. The last
-        // active occurrence wins every tie with itself, including on
-        // generated children. Avoid expanding all its declarations per link.
-        let last: HashMap<_, _> = sheets
-            .iter()
-            .enumerate()
-            .map(|(i, &(sheet, origin))| ((std::ptr::from_ref(sheet), origin, scope(i)), i))
-            .collect();
+        sheets.extend(self.author_uses(hints_position));
+        // Keep conditional UA rules together. Descendants know their list-box
+        // context before matching, controls need their own computed appearance.
+        let widgets = sheets.len();
+        sheets.push(everywhere(crate::ua::widget_stylesheet()));
         if root == NodeId::DOCUMENT {
             map.content_images.clear();
         }
-        let mut trees: HashMap<(Origin, Option<NodeId>), LayerTree> = HashMap::new();
+        let layers = SheetLayers::new(&sheets, &self.media);
         let mut rules = Vec::new();
-        for (i, (sheet, origin)) in sheets.iter().enumerate() {
-            if last[&(std::ptr::from_ref(*sheet), *origin, scope(i))] != i {
-                continue;
-            }
-            let mut effective = Vec::new();
-            walk_layers(
-                &sheet.rules,
-                &self.media,
-                0,
-                trees.entry((*origin, scope(i))).or_insert_with(LayerTree::new),
-                &mut effective,
-            );
+        let mut settings = Vec::new();
+        let mut widget_start = 0;
+        for (i, used) in sheets.iter().enumerate() {
             // hints come before every author sheet: their order index sits between the
             // user's sheets and the author's
-            let sheet_order = u32::try_from(if i >= hints_position { i + 1 } else { i }).unwrap_or(u32::MAX);
-            for (rule, layer) in effective {
-                for list in &rule.block.content_images {
-                    map.content_images.insert(list.items.as_ptr() as usize, list.clone());
+            let order = match i {
+                _ if i == widgets => {
+                    widget_start = rules.len();
+                    0
                 }
-                rules.push((rule, *origin, sheet_order, scope(i), layer));
-            }
-        }
-        // Keep conditional UA rules together. Descendants know their list-box
-        // context before matching, controls need their own computed appearance.
-        let widget_start = rules.len();
-        let mut widgets = Vec::new();
-        walk_layers(
-            &crate::ua::widget_stylesheet().rules,
-            &self.media,
-            0,
-            trees.entry((Origin::UserAgent, None)).or_insert_with(LayerTree::new),
-            &mut widgets,
-        );
-        rules.extend(
-            widgets
-                .into_iter()
-                .map(|(rule, layer)| (rule, Origin::UserAgent, 0, None, layer)),
-        );
-        for tree in trees.values_mut() {
-            tree.number();
-        }
-        for rule in &mut rules {
-            rule.4 = trees[&(rule.1, rule.3)].numbered(rule.4);
+                _ if i >= hints_position => i + 1,
+                _ => i,
+            };
+            let order = u32::try_from(order).unwrap_or(u32::MAX);
+            layers.rules(i, |rule, layer| {
+                if let CssRule::FontSettings(values) = rule
+                    && used.host.is_none()
+                {
+                    settings.push((rank(used.sheet.origin, Importance::Normal, OWN_TREE), layer, values));
+                }
+                if let CssRule::Style(rule) = rule {
+                    for list in &rule.block.content_images {
+                        map.content_images.insert(list.items.as_ptr() as usize, list.clone());
+                    }
+                    rules.push((rule, used.sheet.origin, order, used.host, layer));
+                }
+            });
         }
         let mut cx = Cascade {
             widget_start,
@@ -680,10 +659,15 @@ impl Stylist {
             }),
             remaining: self.selector_steps,
             truncated: false,
-            held: RefCell::new(self.held_keyframes()),
+            held: RefCell::new(self.held_keyframes(doc)),
         };
         map.styles.resize(doc.len(), None);
-        let initial = Arc::new(ComputedValues::initial());
+        let mut initial = ComputedValues::initial();
+        settings.sort_by_key(|&(origin, layer, _)| (origin, layer));
+        for (_, _, values) in settings {
+            Arc::make_mut(&mut initial.font_rules).merge(values);
+        }
+        let initial = Arc::new(initial);
         let mut root_font_size = doc
             .document_element()
             .and_then(|n| map.get(n))
@@ -739,13 +723,16 @@ impl Stylist {
     }
 }
 
+/// A rule with its origin, the order of its sheet, the host of its tree and its layer.
+type MatchedRule<'a> = (&'a StyleRule, Origin, u32, Option<NodeId>, u32);
+
 /// One cascade run's state.
 struct Cascade<'a> {
     inline_images: &'a HashMap<String, usize>,
     absent: bool,
     source_heights: &'a HashMap<String, f32>,
     doc: &'a Document,
-    rules: Vec<(&'a StyleRule, Origin, u32, Option<NodeId>, u32)>,
+    rules: Vec<MatchedRule<'a>>,
     widget_start: usize,
     hints: &'a dyn PresentationalHints,
     states: Option<&'a dyn FormStates>,
@@ -762,7 +749,7 @@ struct Cascade<'a> {
 /// order (the sheet, the rule in all the rules, the declaration in its block).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CascadeKey {
-    origin: (u8, bool),
+    origin: (u8, u32),
     inline: bool,
     layer: u32,
     specificity: Specificity,
@@ -776,7 +763,7 @@ impl CascadeKey {
     fn new(
         origin: Origin,
         importance: Importance,
-        inner: bool,
+        context: u32,
         inline: bool,
         layer: u32,
         specificity: Specificity,
@@ -785,13 +772,51 @@ impl CascadeKey {
         position: usize,
     ) -> CascadeKey {
         CascadeKey {
-            origin: rank(origin, importance, inner),
+            origin: rank(origin, importance, context),
             inline,
             layer: layer_key(importance, layer),
             specificity,
             order,
             rule,
             position,
+        }
+    }
+}
+
+/// A rollback of the cascade (css-cascade-5 §7.3.4 and §7.3.5).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rollback {
+    Origin,
+    Layer,
+}
+
+impl CascadeKey {
+    /// The normal level of this declaration's origin. The animations have their own.
+    fn normal_origin(&self) -> u8 {
+        self.origin.0.min(ANIMATED.0 * 2 - self.origin.0)
+    }
+
+    /// The normal level of this declaration's layer: origin, which tree it is of, whether it is a style
+    /// attribute's, and the layer. [`rank`] and [`layer_key`] turn the last three around for an important one.
+    fn normal_layer(&self) -> (u8, u32, bool, u32) {
+        let important = self.origin.0 > ANIMATED.0;
+        let layer = if important { u32::MAX - self.layer } else { self.layer };
+        let context = if important {
+            u32::MAX - self.origin.1
+        } else {
+            self.origin.1
+        };
+        (self.normal_origin(), context, self.inline, layer)
+    }
+
+    /// Whether a declaration below `from` in the cascade is still there once `from` is rolled back.
+    /// What is between the important and the normal level of its origin or layer is left out with it.
+    fn remains(&self, from: &CascadeKey, rollback: Rollback) -> bool {
+        match rollback {
+            Rollback::Origin => self.normal_origin() < from.normal_origin(),
+            // A style attribute is above every layer on both levels, so an important one leaves the author's important
+            // rules, and only the animations and its normal level are left out.
+            Rollback::Layer => self.normal_layer() < from.normal_layer(),
         }
     }
 }
@@ -837,10 +862,8 @@ fn resolve_appearance(
             Appearance::None => return ComputedAppearance::None,
             Appearance::BaseSelect => return ComputedAppearance::BaseSelect,
             Appearance::Inherit => return inherited,
-            Appearance::Revert => {
-                let origin = |(rank, _): (u8, bool)| rank.min(ANIMATED.0 * 2 - rank);
-                rules.retain(|candidate| origin(candidate.key.origin) < origin(rule.key.origin));
-            }
+            Appearance::Revert => rules.retain(|below| below.key.remains(&rule.key, Rollback::Origin)),
+            Appearance::RevertLayer => rules.retain(|below| below.key.remains(&rule.key, Rollback::Layer)),
             Appearance::Auto | Appearance::Variables(_) => return ComputedAppearance::Auto,
         }
     }
@@ -881,7 +904,7 @@ impl Cascade<'_> {
 
         // One selector search and one step allowance. A selector list can
         // match the element and either pseudo with different specificities.
-        let mut targets: [Vec<Applicable<'_>>; 14] = Default::default();
+        let mut targets: [Vec<Applicable<'_>>; 15] = Default::default();
         let mut appearance = Vec::new();
         let permission = self.doc.element(node).is_some_and(|e| {
             e.name.ns == lhtml_dom::Namespace::Html
@@ -890,6 +913,7 @@ impl Cascade<'_> {
                     "geolocation" | "usermedia" | "camera" | "microphone" | "install"
                 )
         });
+        let invoker = interest_invoker(element, &self.matching.context().states);
         let scroll = &self.matching.context().states.scroll;
         // css-overflow-5 §3.3: the element's own marker is the active one of its group.
         let marker_current = scroll.current_markers.contains(&node);
@@ -912,12 +936,17 @@ impl Cascade<'_> {
         } else {
             None
         };
+        let parts = parts(self.doc, node);
         'rules: for (index, (rule, origin, order, host, layer)) in self.rules.iter().enumerate() {
             if index == self.widget_start && !widget && !in_base_list {
                 break;
             }
             let slot = assigned.and_then(|(owner, slot)| (*host == Some(owner)).then_some(slot));
-            if *origin == Origin::Author && tree != *host && *host != Some(node) && slot.is_none() {
+            let reached = *origin != Origin::Author || tree == *host || *host == Some(node) || slot.is_some();
+            // css-shadow-parts-1 §4: a rule styles the parts of the hosts in its own tree, and with
+            // `:host` those of the host of its tree.
+            let part_of = |part: &&Part<'_>| part.outer == *host || Some(part.host) == *host;
+            if !reached && !parts.iter().any(|part| part_of(&part)) {
                 if self.remaining == 0 {
                     self.truncated = true;
                     break;
@@ -926,7 +955,7 @@ impl Cascade<'_> {
                 continue;
             }
             self.matching.shadow_host = host.map(NodeId::index);
-            let mut specificities = [None; 16];
+            let mut specificities = [None; 17];
             for selector in &rule.selectors {
                 if self.remaining == 0 {
                     self.truncated = true;
@@ -937,6 +966,22 @@ impl Cascade<'_> {
                 // Match the argument in the light tree, then the slot and its
                 // ancestors in the sheet's tree, sharing one selector budget.
                 let found = match (slot, selector.slotted_argument()) {
+                    _ if selector.part().is_some() => {
+                        let mut found = Some(false);
+                        for part in parts.iter().filter(part_of) {
+                            found = self
+                                .matching
+                                .match_part(selector, element, part.host, &part.names, &mut left);
+                            if found != Some(false) {
+                                break;
+                            }
+                        }
+                        found
+                    }
+                    _ if !reached => {
+                        left -= 1;
+                        Some(false)
+                    }
                     (Some(node), Some(arg)) => {
                         self.matching.shadow_host = None;
                         let matches = search(arg, element, &mut self.matching, &mut left);
@@ -980,6 +1025,7 @@ impl Cascade<'_> {
                             Some("details-content::first-letter") => 13,
                             Some("picker-icon") => 14,
                             Some("permission-icon") if permission => 15,
+                            Some("interest-button") if invoker => 16,
                             Some(name) if name.starts_with("scroll-button(") => {
                                 let (name, state) = match name.split_once(':') {
                                     Some((name, "enabled")) => (name, Some(true)),
@@ -998,12 +1044,19 @@ impl Cascade<'_> {
                 }
             }
 
-            let inner = *host == Some(node) || slot.is_some();
+            let context = if *host == Some(node) || slot.is_some() {
+                INNER_TREE
+            } else if reached {
+                OWN_TREE
+            } else {
+                let outwards = parts.iter().position(|part| part.outer == *host);
+                OWN_TREE + 1 + outwards.map_or(0, |i| i as u32)
+            };
             if let Some(specificity) = specificities[4] {
-                letter_blocks.push((rule.block.clone(), *origin, specificity, *order, inner, *layer));
+                letter_blocks.push((rule.block.clone(), *origin, specificity, *order, context, *layer));
             }
             if let Some(specificity) = specificities[13] {
-                slot_letter_blocks.push((rule.block.clone(), *origin, specificity, *order, inner, *layer));
+                slot_letter_blocks.push((rule.block.clone(), *origin, specificity, *order, context, *layer));
             }
             if let Some(specificity) = specificities[0] {
                 for (position, (declaration, importance)) in rule.block.appearance.iter().enumerate() {
@@ -1012,7 +1065,7 @@ impl Cascade<'_> {
                         key: CascadeKey::new(
                             *origin,
                             *importance,
-                            inner,
+                            context,
                             false,
                             *layer,
                             specificity,
@@ -1025,7 +1078,7 @@ impl Cascade<'_> {
                 }
             }
             // Both first-letter targets (4 and 13) keep blocks for layout above.
-            let indices = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15];
+            let indices = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16];
             for (target, i) in targets.iter_mut().zip(indices) {
                 let Some(specificity) = specificities[i] else { continue };
                 for (position, (declaration, importance)) in rule.block.declarations.iter().enumerate() {
@@ -1034,7 +1087,7 @@ impl Cascade<'_> {
                         key: CascadeKey::new(
                             *origin,
                             *importance,
-                            inner,
+                            context,
                             false,
                             *layer,
                             specificity,
@@ -1062,6 +1115,7 @@ impl Cascade<'_> {
             slot_line,
             picker,
             permission_icon,
+            interest,
         ] = targets;
         let widget_rules = if widget {
             let start = applicable.partition_point(|rule| rule.key.rule < self.widget_start);
@@ -1073,12 +1127,14 @@ impl Cascade<'_> {
             applicable.push(Applicable {
                 declaration,
                 padding_pair: None,
+                // below every rule of the author, also those of the element's own shadow tree
+                // (css-cascade-5 §6.5)
                 key: CascadeKey::new(
                     Origin::Author,
                     Importance::Normal,
+                    INNER_TREE,
                     false,
-                    false,
-                    0,
+                    BELOW_LAYERS,
                     Specificity::default(),
                     self.hints_order,
                     0,
@@ -1094,7 +1150,7 @@ impl Cascade<'_> {
                     key: CascadeKey::new(
                         Origin::Author,
                         *importance,
-                        false,
+                        OWN_TREE,
                         true,
                         UNLAYERED,
                         Specificity::default(),
@@ -1112,7 +1168,7 @@ impl Cascade<'_> {
                     key: CascadeKey::new(
                         Origin::Author,
                         *importance,
-                        false,
+                        OWN_TREE,
                         true,
                         UNLAYERED,
                         Specificity::default(),
@@ -1131,6 +1187,8 @@ impl Cascade<'_> {
             doc: self.doc,
             media: self.media,
             source_heights: Some(self.source_heights),
+            rules: &self.rules,
+            tree,
             held: Some(&self.held),
         };
         let (mut style, appearance) = computation.compute_animated(
@@ -1200,14 +1258,17 @@ impl Cascade<'_> {
             root_font_size
         };
         let absent = self.absent;
-        let mut generated = |rules: Vec<Applicable<'_>>| {
+        let mut generated_in = |around: &Arc<ComputedValues>, rules: Vec<Applicable<'_>>| {
             if !absent && !rules.iter().any(|a| a.declaration.id() == Some(LonghandId::Content)) {
                 return None;
             }
             let mut child = computation.compute(None, &style, root_font_size, metrics, substitutions, rules);
-            propagate_decoration(&style, &mut child);
+            propagate_decoration(around, &mut child);
             (absent || child.content.is_some()).then(|| Arc::new(child))
         };
+        // It inherits from the element, but stands beside it, where no line of the element reaches.
+        let interest_button = if invoker { generated_in(parent, interest) } else { None };
+        let mut generated = |rules| generated_in(&style, rules);
         let before = if permission { None } else { generated(before) };
         let after = if permission { None } else { generated(after) };
         let picker_icon = if base_select { generated(picker) } else { None };
@@ -1253,7 +1314,7 @@ impl Cascade<'_> {
                             key: CascadeKey::new(
                                 *origin,
                                 *importance,
-                                *host == Some(node),
+                                if *host == Some(node) { INNER_TREE } else { OWN_TREE },
                                 false,
                                 *layer,
                                 specificity,
@@ -1320,6 +1381,7 @@ impl Cascade<'_> {
             base_select,
             base_list,
             permission_icon,
+            interest_button,
             picker_icon,
             before,
             after,
@@ -1333,6 +1395,16 @@ impl Cascade<'_> {
             substitution_bytes: allowance - substitutions.remaining,
         }
     }
+}
+
+/// Whether the element may have an `::interest-button` (Open UI, Interest Invokers): a button that
+/// is not disabled or a link, with `interestfor`. That names the element to show; whether there is
+/// one is not looked at. The pseudo-element is for those who cannot hover over the invoker.
+fn interest_invoker(element: DomElement<'_>, states: &ElementStates) -> bool {
+    let DomElement { doc, node, .. } = element;
+    doc.attr(node, "interestfor").is_some()
+        && (element.is_link()
+            || doc.is_html_element(node, "button") && !element.has_state(&PseudoClass::Disabled, states))
 }
 
 const SCROLL_BUTTON_LOGICAL: [&str; 4] = ["block-start", "inline-start", "inline-end", "block-end"];
@@ -1397,13 +1469,11 @@ fn input_widget(doc: &Document, node: NodeId) -> Option<InputWidget> {
     (!OTHERS.iter().any(is)).then_some(InputWidget::TextField)
 }
 
-/// A check box or radio button with no size of its own is 13px each way: a block it stands
-/// in does not stretch it, only flex and grid do. One that has a ratio and one size takes
-/// the other from them.
-fn mark_size(parent: &ComputedValues, style: &mut ComputedValues) {
+/// Whether flex or grid may stretch the control: it is an item of theirs. Under `display:
+/// contents` it may be one.
+fn stretched_item(parent: &ComputedValues, style: &ComputedValues) -> bool {
     use crate::properties::Display;
-    use crate::values::{ComputedLength, ComputedLengthOrAuto};
-    let item = matches!(
+    let container = matches!(
         parent.display,
         Display::Flex
             | Display::InlineFlex
@@ -1413,7 +1483,15 @@ fn mark_size(parent: &ComputedValues, style: &mut ComputedValues) {
             | Display::InlineGridLanes
             | Display::Contents
     );
-    if item && !style.position.is_absolute() {
+    container && !style.position.is_absolute()
+}
+
+/// A check box or radio button with no size of its own is 13px each way: a block it stands
+/// in does not stretch it, only flex and grid do. One that has a ratio and one size takes
+/// the other from them.
+fn mark_size(parent: &ComputedValues, style: &mut ComputedValues) {
+    use crate::values::{ComputedLength, ComputedLengthOrAuto};
+    if stretched_item(parent, style) {
         return;
     }
     let ratio = style.aspect_ratio.map(|r| r.ratio).filter(|r| *r > 0.);
@@ -1438,8 +1516,11 @@ fn mark_size(parent: &ComputedValues, style: &mut ComputedValues) {
 /// is no item); a flex or grid `button` is that container itself. The
 /// content box is centred in the block axis while `align-content` is
 /// `normal` (or its initial `stretch`, which a block container treats alike).
+/// An inline size of `auto` is the fit-content size, also where a block would
+/// fill its container.
 fn button_style(parent: &Arc<ComputedValues>, style: &mut ComputedValues, input: bool) {
-    use crate::properties::{Alignment, Display};
+    use crate::properties::{Alignment, Display, WritingMode};
+    use crate::values::{ComputedLengthOrAuto, IntrinsicWidth};
     style.button_layout = true;
     style.display = match style.display {
         Display::Inline => {
@@ -1458,6 +1539,26 @@ fn button_style(parent: &Arc<ComputedValues>, style: &mut ComputedValues, input:
     ) && matches!(style.align_content, Alignment::Normal | Alignment::Stretch)
     {
         style.align_content = Alignment::Center;
+    }
+    let fills = match style.display {
+        Display::Block | Display::FlowRoot | Display::ListItem | Display::Flex | Display::Grid | Display::GridLanes => {
+            true
+        }
+        // A positioned one is a block, whatever it is in a line.
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineGridLanes => {
+            style.position.is_absolute()
+        }
+        _ => false,
+    };
+    if fills && !stretched_item(parent, style) {
+        let inline_size = if style.writing_mode == WritingMode::HorizontalTb {
+            &mut style.width
+        } else {
+            &mut style.height
+        };
+        if inline_size.is_auto() {
+            *inline_size = ComputedLengthOrAuto::Intrinsic(IntrinsicWidth::FitContent);
+        }
     }
 }
 
@@ -1488,18 +1589,178 @@ struct Computation<'a, 'k> {
     source_heights: Option<&'a HashMap<String, f32>>,
     doc: &'a Document,
     media: MediaContext,
+    /// The rules that [`CascadeKey::rule`] counts, and the tree of the element.
+    rules: &'a [MatchedRule<'a>],
+    tree: Option<NodeId>,
     held: Option<&'a RefCell<HeldKeyframes<'k>>>,
 }
 
-fn physical_id(id: LonghandId, direction: Direction) -> LonghandId {
-    use Direction::{Ltr, Rtl};
-    use LonghandId as L;
-    match (id, direction) {
-        (L::MarginInlineStart, Ltr) | (L::MarginInlineEnd, Rtl) => L::MarginLeft,
-        (L::MarginInlineEnd, Ltr) | (L::MarginInlineStart, Rtl) => L::MarginRight,
-        (L::PaddingInlineStart, Ltr) | (L::PaddingInlineEnd, Rtl) => L::PaddingLeft,
-        (L::PaddingInlineEnd, Ltr) | (L::PaddingInlineStart, Rtl) => L::PaddingRight,
+const LOGICAL_PROPERTIES: [LonghandId; 28] = [
+    L::InlineSize,
+    L::BlockSize,
+    L::MinInlineSize,
+    L::MinBlockSize,
+    L::MaxInlineSize,
+    L::MaxBlockSize,
+    L::ContainIntrinsicInlineSize,
+    L::ContainIntrinsicBlockSize,
+    L::MarginInlineStart,
+    L::MarginInlineEnd,
+    L::MarginBlockStart,
+    L::MarginBlockEnd,
+    L::PaddingInlineStart,
+    L::PaddingInlineEnd,
+    L::PaddingBlockStart,
+    L::PaddingBlockEnd,
+    L::BorderInlineStartWidth,
+    L::BorderInlineEndWidth,
+    L::BorderBlockStartWidth,
+    L::BorderBlockEndWidth,
+    L::BorderInlineStartStyle,
+    L::BorderInlineEndStyle,
+    L::BorderBlockStartStyle,
+    L::BorderBlockEndStyle,
+    L::BorderInlineStartColor,
+    L::BorderInlineEndColor,
+    L::BorderBlockStartColor,
+    L::BorderBlockEndColor,
+];
+
+pub(crate) fn physical_id(id: LonghandId, style: &ComputedValues) -> LonghandId {
+    use crate::properties::WritingMode as W;
+    let vertical = style.writing_mode != W::HorizontalTb;
+    let inline_reversed = (style.direction == Direction::Rtl) ^ (style.writing_mode == W::SidewaysLr);
+    let inline_start = match (vertical, inline_reversed) {
+        (false, false) => 3,
+        (false, true) => 1,
+        (true, false) => 0,
+        (true, true) => 2,
+    };
+    let block_start = match style.writing_mode {
+        W::HorizontalTb => 0,
+        W::VerticalLr | W::SidewaysLr => 3,
+        W::VerticalRl | W::SidewaysRl => 1,
+    };
+    // CSS Logical Properties §4.5 maps each border component before comparing
+    // cascade priorities, including against physical longhands.
+    let border_width = [
+        L::BorderTopWidth,
+        L::BorderRightWidth,
+        L::BorderBottomWidth,
+        L::BorderLeftWidth,
+    ];
+    let border_style = [
+        L::BorderTopStyle,
+        L::BorderRightStyle,
+        L::BorderBottomStyle,
+        L::BorderLeftStyle,
+    ];
+    let border_color = [
+        L::BorderTopColor,
+        L::BorderRightColor,
+        L::BorderBottomColor,
+        L::BorderLeftColor,
+    ];
+    let margin = [L::MarginTop, L::MarginRight, L::MarginBottom, L::MarginLeft];
+    let padding = [L::PaddingTop, L::PaddingRight, L::PaddingBottom, L::PaddingLeft];
+    match id {
+        L::InlineSize if vertical => L::Height,
+        L::BlockSize if vertical => L::Width,
+        L::MinInlineSize if vertical => L::MinHeight,
+        L::MinBlockSize if vertical => L::MinWidth,
+        L::MaxInlineSize if vertical => L::MaxHeight,
+        L::MaxBlockSize if vertical => L::MaxWidth,
+        L::InlineSize => L::Width,
+        L::BlockSize => L::Height,
+        L::MinInlineSize => L::MinWidth,
+        L::MinBlockSize => L::MinHeight,
+        L::MaxInlineSize => L::MaxWidth,
+        L::MaxBlockSize => L::MaxHeight,
+        L::ContainIntrinsicInlineSize if vertical => L::ContainIntrinsicHeight,
+        L::ContainIntrinsicBlockSize if vertical => L::ContainIntrinsicWidth,
+        L::ContainIntrinsicInlineSize => L::ContainIntrinsicWidth,
+        L::ContainIntrinsicBlockSize => L::ContainIntrinsicHeight,
+        L::MarginInlineStart => margin[inline_start],
+        L::MarginInlineEnd => margin[(inline_start + 2) % 4],
+        L::MarginBlockStart => margin[block_start],
+        L::MarginBlockEnd => margin[(block_start + 2) % 4],
+        L::BorderInlineStartWidth => border_width[inline_start],
+        L::BorderInlineEndWidth => border_width[(inline_start + 2) % 4],
+        L::BorderBlockStartWidth => border_width[block_start],
+        L::BorderBlockEndWidth => border_width[(block_start + 2) % 4],
+        L::BorderInlineStartStyle => border_style[inline_start],
+        L::BorderInlineEndStyle => border_style[(inline_start + 2) % 4],
+        L::BorderBlockStartStyle => border_style[block_start],
+        L::BorderBlockEndStyle => border_style[(block_start + 2) % 4],
+        L::BorderInlineStartColor => border_color[inline_start],
+        L::BorderInlineEndColor => border_color[(inline_start + 2) % 4],
+        L::BorderBlockStartColor => border_color[block_start],
+        L::BorderBlockEndColor => border_color[(block_start + 2) % 4],
+        // CSS Logical Properties §4.4 maps padding using the element's own axes.
+        L::PaddingBlockStart => padding[block_start],
+        L::PaddingBlockEnd => padding[(block_start + 2) % 4],
+        L::PaddingInlineStart => padding[inline_start],
+        L::PaddingInlineEnd => padding[(inline_start + 2) % 4],
         _ => id,
+    }
+}
+
+pub(crate) fn physical_declaration(id: LonghandId, declaration: PropertyDeclaration) -> PropertyDeclaration {
+    use PropertyDeclaration as D;
+    match declaration {
+        D::InlineSize(v) | D::BlockSize(v) if id == L::Width => D::Width(v),
+        D::InlineSize(v) | D::BlockSize(v) => D::Height(v),
+        D::MinInlineSize(v) | D::MinBlockSize(v) if id == L::MinWidth => D::MinWidth(v),
+        D::MinInlineSize(v) | D::MinBlockSize(v) => D::MinHeight(v),
+        D::MaxInlineSize(v) | D::MaxBlockSize(v) if id == L::MaxWidth => D::MaxWidth(v),
+        D::MaxInlineSize(v) | D::MaxBlockSize(v) => D::MaxHeight(v),
+        D::ContainIntrinsicInlineSize(v) | D::ContainIntrinsicBlockSize(v) if id == L::ContainIntrinsicWidth => {
+            D::ContainIntrinsicWidth(v)
+        }
+        D::ContainIntrinsicInlineSize(v) | D::ContainIntrinsicBlockSize(v) => D::ContainIntrinsicHeight(v),
+        D::MarginInlineStart(v) | D::MarginInlineEnd(v) | D::MarginBlockStart(v) | D::MarginBlockEnd(v) => match id {
+            L::MarginTop => D::MarginTop(v),
+            L::MarginRight => D::MarginRight(v),
+            L::MarginBottom => D::MarginBottom(v),
+            _ => D::MarginLeft(v),
+        },
+        D::BorderInlineStartWidth(v)
+        | D::BorderInlineEndWidth(v)
+        | D::BorderBlockStartWidth(v)
+        | D::BorderBlockEndWidth(v) => match id {
+            L::BorderTopWidth => D::BorderTopWidth(v),
+            L::BorderRightWidth => D::BorderRightWidth(v),
+            L::BorderBottomWidth => D::BorderBottomWidth(v),
+            _ => D::BorderLeftWidth(v),
+        },
+        D::BorderInlineStartStyle(v)
+        | D::BorderInlineEndStyle(v)
+        | D::BorderBlockStartStyle(v)
+        | D::BorderBlockEndStyle(v) => match id {
+            L::BorderTopStyle => D::BorderTopStyle(v),
+            L::BorderRightStyle => D::BorderRightStyle(v),
+            L::BorderBottomStyle => D::BorderBottomStyle(v),
+            _ => D::BorderLeftStyle(v),
+        },
+        D::BorderInlineStartColor(v)
+        | D::BorderInlineEndColor(v)
+        | D::BorderBlockStartColor(v)
+        | D::BorderBlockEndColor(v) => match id {
+            L::BorderTopColor => D::BorderTopColor(v),
+            L::BorderRightColor => D::BorderRightColor(v),
+            L::BorderBottomColor => D::BorderBottomColor(v),
+            _ => D::BorderLeftColor(v),
+        },
+        D::PaddingInlineStart(v) | D::PaddingInlineEnd(v) | D::PaddingBlockStart(v) | D::PaddingBlockEnd(v) => match id
+        {
+            L::PaddingTop => D::PaddingTop(v),
+            L::PaddingRight => D::PaddingRight(v),
+            L::PaddingBottom => D::PaddingBottom(v),
+            _ => D::PaddingLeft(v),
+        },
+        D::CssWide(_, value) => D::CssWide(id, value),
+        D::Written(declaration, value) => D::Written(Box::new(physical_declaration(id, *declaration)), value),
+        other => other,
     }
 }
 
@@ -1603,41 +1864,6 @@ fn size_functions(
         }
     }
     Some(())
-}
-
-/// Two-stop color-mix in the default space. On color itself currentColor
-/// refers to the inherited color, including its alpha.
-fn mixed_color(values: &[ComponentValue], inherited: crate::Rgba) -> Option<crate::Rgba> {
-    use crate::values::{Hue, Space};
-    let mut input = ValueParser::new(values);
-    let ComponentValue::Function { name, args } = input.next_value()? else {
-        return None;
-    };
-    if !name.eq_ignore_ascii_case("color-mix") || !input.is_exhausted() {
-        return None;
-    }
-    let mut p = ValueParser::new(args);
-    let stop = |p: &mut ValueParser<'_>| {
-        let color = p.color()?.resolve(inherited);
-        let weight = p.attempt(|p| match p.next_token()? {
-            Token::Percentage(n) if (0. ..=100.).contains(n) => Some(*n as f32 / 100.),
-            _ => None,
-        });
-        Some((color, weight))
-    };
-    let (a, wa) = stop(&mut p)?;
-    if p.next_token()? != &Token::Comma {
-        return None;
-    }
-    let (b, wb) = stop(&mut p)?;
-    let wa = wa.unwrap_or(1. - wb.unwrap_or(0.5));
-    let wb = wb.unwrap_or(1. - wa);
-    if !p.is_exhausted() || wa + wb == 0. {
-        return None;
-    }
-    let mut color = Space::Oklab.mix(Hue::Shorter, a, b, wb / (wa + wb));
-    color.a = (color.a as f32 * (wa + wb).min(1.)).round() as u8;
-    Some(color)
 }
 
 impl<'k> Computation<'_, 'k> {
@@ -1813,7 +2039,7 @@ impl<'k> Computation<'_, 'k> {
                     key: CascadeKey::new(
                         Origin::UserAgent,
                         *importance,
-                        false,
+                        OWN_TREE,
                         false,
                         UNLAYERED,
                         Specificity(0, 0, 1),
@@ -1840,6 +2066,7 @@ impl<'k> Computation<'_, 'k> {
             }
         }
         style.custom = custom;
+        style.font_rules = parent.font_rules.clone();
         // An inherited `from-font` is the parent's number, not this element's face's.
         if let crate::properties::FontSizeAdjust::FromFont(m) = style.font_size_adjust {
             style.font_size_adjust = crate::properties::FontSizeAdjust::FromFontInherited(m);
@@ -1865,7 +2092,7 @@ impl<'k> Computation<'_, 'k> {
                 font_metrics: &|| metrics(parent),
                 font_size: parent.font_size,
                 root_font_size,
-                line_height: parent.line_height_px(),
+                line_height: parent.line_unit(),
                 viewport_width: self.media.width,
                 viewport_height: self.media.height,
             },
@@ -1904,15 +2131,18 @@ impl<'k> Computation<'_, 'k> {
                                     | L::MinHeight
                                     | L::MaxWidth
                                     | L::MaxHeight
-                                    | L::Color
+                                    | L::InlineSize
+                                    | L::BlockSize
+                                    | L::MinInlineSize
+                                    | L::MinBlockSize
+                                    | L::MaxInlineSize
+                                    | L::MaxBlockSize
                             ) =>
                     {
                         let mut values = substitutions.substitute(value, &style.custom, 0)?;
                         // Preserve percentage comparisons and CSS-wide keywords after var().
                         if let Ok(mut parsed) = parse_declaration(id.name(), &values, quirks_mode) {
                             parsed.pop()?
-                        } else if *id == L::Color {
-                            PropertyDeclaration::Color(crate::Color::Rgba(mixed_color(&values, parent.color)?))
                         } else {
                             let lengths = LengthContext {
                                 font_metrics: &|| *units.get_or_init(|| metrics(style)),
@@ -1930,22 +2160,17 @@ impl<'k> Computation<'_, 'k> {
                     }
                     (other, _) => other.clone(),
                 };
-                // Substitution can itself yield a rollback. In the single unlayered
-                // group, both keywords exclude this origin, including its normal
-                // declarations when the winner was important.
-                if !matches!(
-                    resolved,
-                    PropertyDeclaration::CssWide(_, CssWideKeyword::Revert | CssWideKeyword::RevertLayer)
-                ) {
-                    return Some(resolved);
-                }
-                let origin = |(rank, _): (u8, bool)| rank.min(ANIMATED.0 * 2 - rank);
-                let current = origin(applicable[order].key.origin);
+                // Substitution can itself yield a rollback.
+                let rollback = match resolved {
+                    PropertyDeclaration::CssWide(_, CssWideKeyword::Revert) => Rollback::Origin,
+                    PropertyDeclaration::CssWide(_, CssWideKeyword::RevertLayer) => Rollback::Layer,
+                    _ => return Some(resolved),
+                };
                 *winner = applicable[..order].iter().rposition(|a| {
-                    origin(a.key.origin) < current
+                    a.key.remains(&rule.key, rollback)
                         && a.declaration
                             .id()
-                            .is_some_and(|candidate| physical_id(candidate, style.direction) == id)
+                            .is_some_and(|candidate| physical_id(candidate, style) == id)
                 });
             }
             None
@@ -1954,6 +2179,7 @@ impl<'k> Computation<'_, 'k> {
         // size; other lengths use this element's selected face at its computed size.
         let early_properties = [
             LonghandId::Direction,
+            LonghandId::WritingMode,
             LonghandId::FontSize,
             LonghandId::FontSizeAdjust,
             LonghandId::FontFamily,
@@ -1978,6 +2204,7 @@ impl<'k> Computation<'_, 'k> {
                 {
                     *size = keyword;
                 }
+                style.record_first_line_font(id, &declaration);
                 style.apply(&declaration, &cx);
                 if id == LonghandId::FontSizeAdjust
                     && let crate::properties::FontSizeAdjust::FromFont(m) = style.font_size_adjust
@@ -2020,20 +2247,14 @@ impl<'k> Computation<'_, 'k> {
         // against the parent's, then let every later length see this element's.
         let mut winner = winners[LonghandId::LineHeight.index()].take();
         if let Some(declaration) = resolve(LonghandId::LineHeight, &mut winner, &style, &cx.lengths) {
+            style.record_first_line_font(LonghandId::LineHeight, &declaration);
             style.apply(&declaration, &cx);
         }
-        cx.lengths.line_height = style.line_height_px();
-        // The element's own direction maps logical sides. Compare their
-        // cascade order before substituting variables in the winner.
-        use LonghandId as L;
-        for logical in [
-            L::MarginInlineStart,
-            L::MarginInlineEnd,
-            L::PaddingInlineStart,
-            L::PaddingInlineEnd,
-        ] {
-            let side = physical_id(logical, style.direction);
-            winners[side.index()] = winners[side.index()].max(winners[logical.index()].take());
+        cx.lengths.line_height = style.line_unit();
+        // Flow-relative properties compete with the physical property in this writing mode.
+        for logical in LOGICAL_PROPERTIES {
+            let physical = physical_id(logical, &style);
+            winners[physical.index()] = winners[physical.index()].max(winners[logical.index()].take());
         }
         for &id in LonghandId::ALL {
             let winner = &mut winners[id.index()];
@@ -2042,16 +2263,21 @@ impl<'k> Computation<'_, 'k> {
             }
             match resolve(id, winner, &style, &cx.lengths) {
                 Some(declaration) => {
-                    use PropertyDeclaration as D;
-                    let declaration = match declaration {
-                        D::MarginInlineStart(v) | D::MarginInlineEnd(v) if id == L::MarginLeft => D::MarginLeft(v),
-                        D::MarginInlineStart(v) | D::MarginInlineEnd(v) => D::MarginRight(v),
-                        D::PaddingInlineStart(v) | D::PaddingInlineEnd(v) if id == L::PaddingLeft => D::PaddingLeft(v),
-                        D::PaddingInlineStart(v) | D::PaddingInlineEnd(v) => D::PaddingRight(v),
-                        D::CssWide(_, value) => D::CssWide(id, value),
-                        other => other,
+                    let declaration = if declaration.id() == Some(id) {
+                        declaration
+                    } else {
+                        physical_declaration(id, declaration)
                     };
                     style.apply_with_metrics(&declaration, &cx, &|s| *units.get_or_init(|| metrics(s)));
+                    // An inherited name keeps the tree it was said in.
+                    if let (PropertyDeclaration::AnimationName(_), Some(order)) = (&declaration, *winner) {
+                        let key = &applicable[order].key;
+                        style.animation_tree = if key.inline {
+                            self.tree
+                        } else {
+                            self.rules.get(key.rule).and_then(|rule| rule.3)
+                        };
+                    }
                 }
                 // invalid at computed-value time: unset
                 None => {
@@ -2085,7 +2311,7 @@ impl<'k> Computation<'_, 'k> {
             }
         }
         if dropdown {
-            use crate::properties::{ComputedLineHeight, WritingMode};
+            use crate::properties::WritingMode;
             use crate::values::{ComputedLengthOrAuto, clamp_length};
             let block = if style.writing_mode == WritingMode::HorizontalTb {
                 L::MinHeight
@@ -2097,13 +2323,7 @@ impl<'k> Computation<'_, 'k> {
                 if axis != block {
                     return ComputedLengthOrAuto::AutoMin(24.);
                 }
-                let line = if style.line_height == ComputedLineHeight::Normal {
-                    metrics(&style)
-                        .normal_line_height
-                        .map_or(cx.lengths.line_height, |normal| normal * style.font_size)
-                } else {
-                    cx.lengths.line_height
-                };
+                let line = cx.lengths.line_height.to_px(|| metrics(&style));
                 ComputedLengthOrAuto::AutoMin(clamp_length(line.max(24.)))
             };
             let [width, height] = [L::MinWidth, L::MinHeight].map(|id| ua_minimum(id).then(|| minimum(id)));
@@ -2179,9 +2399,17 @@ impl<'k> Computation<'_, 'k> {
             style.query_size[i] = size.resolve(None);
         }
         use crate::properties::BackgroundSource;
-        let line = style.line_height_px();
+        let mut layers = style.background_image.0.iter().chain(style.mask_image.0.iter());
+        let line = if layers.any(|layer| matches!(layer, Some(BackgroundSource::ContextGradient(_)))) {
+            style.line_unit().to_px(|| metrics(&style))
+        } else {
+            0.
+        };
         // Inherited layers are already resolved and charged to the parent.
-        if let Some(layers) = Arc::get_mut(&mut style.background_image.0) {
+        for images in [&mut style.background_image, &mut style.mask_image] {
+            let Some(layers) = Arc::get_mut(&mut images.0) else {
+                continue;
+            };
             for layer in layers {
                 if let Some(BackgroundSource::ContextGradient(value)) = layer {
                     use crate::values::{GradientContext, ValueParser, parse_gradient, resolve_gradient_tokens};

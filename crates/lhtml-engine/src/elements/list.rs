@@ -1,9 +1,9 @@
 //! A list box's scrolling (HTML §15.5.15): the bar over its end edge, the options a page
 //! key passes and the option brought into view.
 use super::{Elements, Input, forms::Forms};
-use lhtml_css::properties::Direction;
+use lhtml_css::properties::{Direction, ScrollbarWidth};
 use lhtml_dom::{Document, NodeId};
-use lhtml_layout::{Affine, BoxFragment, Fragment, FragmentTree, Rect};
+use lhtml_layout::{BoxFragment, Fragment, FragmentTree, Rect};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -15,9 +15,8 @@ const MIN_THUMB: f32 = 16.;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Bar {
     node: NodeId,
-    /// The scrollport on the canvas, before the transforms `placed` draws it through.
+    /// The scrollport where it was laid out, before what moves the box.
     port: Rect,
-    placed: Affine,
     left: bool,
     offset: f32,
     range: f32,
@@ -32,12 +31,14 @@ pub(super) struct Press {
 }
 
 impl Bar {
-    pub(super) fn of(b: &BoxFragment, node: NodeId, x: f32, y: f32, placed: Affine) -> Option<Bar> {
+    /// The bar of a box that scrolls. One with `scrollbar-width: none` still scrolls, without a
+    /// bar (css-scrollbars-1 §4).
+    pub(super) fn of(b: &BoxFragment, node: NodeId, x: f32, y: f32) -> Option<Bar> {
         let range = b.scroll_range().height;
-        (range >= 1. && b.scrollable_overflow.is_some() && b.style.overflow_y.user_scrollable()).then(|| Bar {
+        let shown = b.style.overflow_y.user_scrollable() && b.style.scrollbar_width != ScrollbarWidth::None;
+        (range >= 1. && b.scrollable_overflow.is_some() && shown).then(|| Bar {
             node,
             port: b.padding_box().translate(x, y),
-            placed,
             left: b.style.direction == Direction::Rtl,
             offset: b.scroll_offset.1,
             range,
@@ -51,11 +52,6 @@ impl Bar {
         let along = (height - length) * self.offset / self.range;
         let x = if self.left { x } else { x + width - bar };
         Rect::new(x, y + along, bar, length)
-    }
-
-    /// The point where the bar was laid out, before its transforms.
-    fn local(&self, x: f32, y: f32) -> Option<(f32, f32)> {
-        Some(self.placed.inverse()?.apply(x, y))
     }
 
     /// How far the scroll position moves for the thumb to start at `top`.
@@ -80,7 +76,7 @@ impl Elements {
             .chain(doc.ancestors(hit))
             .find(|&n| self.forms.list_box(n))?;
         let bar = self.bar(node)?;
-        let (x, y) = bar.local(x, y)?;
+        let (x, y) = self.hits.local(node, (x, y), self.scroll)?;
         let thumb = bar.thumb();
         (x >= thumb.x && x < thumb.right()).then_some((bar, y))
     }
@@ -101,7 +97,7 @@ impl Elements {
             Input::PointerMove { x, y } => {
                 let press = self.bar_press?;
                 let bar = self.bar(press.node)?;
-                let (_, y) = bar.local(x, y)?;
+                let (_, y) = self.hits.local(press.node, (x, y), self.scroll)?;
                 return Some((press.node, bar.dragged(y - press.grab?)));
             }
             Input::PointerUp { .. } | Input::Blur => {
@@ -148,7 +144,7 @@ impl Elements {
                 match child {
                     Fragment::Box(b) => {
                         if let Some(n) = b.node.filter(|&n| forms.list_box(n) && !styles.in_base_list(n)) {
-                            let thumb = Bar::of(b, n, 0., 0., Affine::IDENTITY).map(|bar| bar.thumb());
+                            let thumb = Bar::of(b, n, 0., 0.).map(|bar| bar.thumb());
                             b.scroll_thumb = thumb.map(|t| Box::new(t.translate(-b.content.x, -b.content.y)));
                         } else if holds(&b.children, forms) {
                             walk(Arc::make_mut(&mut b.children), forms, styles);

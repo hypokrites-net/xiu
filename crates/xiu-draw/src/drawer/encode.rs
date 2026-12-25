@@ -88,6 +88,28 @@ impl Masks {
 }
 
 impl Drawer {
+    /// A mask with these values, one byte for a pixel.
+    fn coverage(&self, [width, height]: [u32; 2], values: &[u8]) -> wgpu::TextureView {
+        let mask = texture(
+            &self.device,
+            "page polygon",
+            [width, height],
+            MASK_FORMAT,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        self.queue.write_texture(
+            mask.as_image_copy(),
+            values,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width),
+                rows_per_image: Some(height),
+            },
+            mask.size(),
+        );
+        mask.create_view(&Default::default())
+    }
+
     pub(super) fn encode(
         &mut self,
         frame: &mut Frame,
@@ -161,29 +183,34 @@ impl Drawer {
                     });
                 }
                 Op::End(begin) => {
-                    let Op::Begin { opacity, .. } = frame.ops[*begin] else {
+                    let Op::Begin { opacity, cut, .. } = &frame.ops[*begin] else {
                         unreachable!()
                     };
                     let layer = stack.pop().unwrap();
                     let bounds = layer.bounds;
                     let target = stack.last().unwrap();
+                    // A polygon can make the layer around this one smaller than it.
+                    let s = bounds.intersection(target.bounds);
+                    if s.is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    let cut = cut.as_ref().map(|cut| {
+                        let coverage = cut.coverage(bounds);
+                        self.coverage([bounds.w, bounds.h], &coverage)
+                    });
                     let mut pass = pass(encoder, target.view, wgpu::LoadOp::Load);
-                    pass.set_scissor_rect(
-                        bounds.x - target.bounds.x,
-                        bounds.y - target.bounds.y,
-                        bounds.w,
-                        bounds.h,
-                    );
+                    pass.set_scissor_rect(s.x - target.bounds.x, s.y - target.bounds.y, s.w, s.h);
                     self.geometry[&target.format].draw(
                         &self.device,
                         &self.queue,
                         &mut commands,
                         &mut pass,
                         Paint {
-                            shape: &Shape::composite(bounds, opacity),
+                            shape: &Shape::composite(bounds, *opacity),
                             target: target.bounds,
                             image: Some(layer.view),
-                            mask: None,
+                            mask: cut.as_ref().map(|view| (view, bounds)),
                         },
                     );
                     frame.report.layers += 1;

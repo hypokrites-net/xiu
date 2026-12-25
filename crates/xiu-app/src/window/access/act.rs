@@ -77,7 +77,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             (Key::CloseTab(tab), Action::Press) if bars && self.has_tab(tab) => {
                 self.click_bar(MouseButton::Middle, Bar::Close(tab))
             }
-            (Key::NewTab, Action::Press) if bars => self.click_bar(MouseButton::Left, Bar::Address),
+            (Key::NewTab, Action::Press) if bars => self.click_bar(MouseButton::Left, Bar::NewTab),
+            (Key::Suggestion(at), Action::Press) if bars && self.surfaces.address.is_some() => {
+                self.click_bar(MouseButton::Left, Bar::Suggestion(at))
+            }
             (Key::Document(tab), Action::Scroll(motion))
                 if bars && tab == self.surfaces.active_id() =>
             {
@@ -152,7 +155,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     fn click_bar(&mut self, button: MouseButton, bar: Bar) -> Step {
         for state in [ElementState::Pressed, ElementState::Released] {
-            self.bar_button(state, button, Some(bar));
+            self.bar_button(state, button, Some(bar), &tabs::Launchers::native());
         }
         Step::Done
     }

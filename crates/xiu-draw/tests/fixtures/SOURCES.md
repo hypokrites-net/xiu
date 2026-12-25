@@ -16,8 +16,10 @@ by its own software painter, with tiny-skia, so the drawing on the graphics card
 
 ## The page set
 
-`pages` has 40 small HTML pages. A comment in each says what should be seen. The test in `xiu-app` loads each one as Xiu
-does, with a fixed test font, and compares
+`pages` has 50 small HTML pages. A comment in each says what should be seen. 40 show one thing each. The ten called
+`page-*` are pages as people write them: text, a table, flex, a grid, a form, lists, pictures, columns, a long page and
+one from right to left. The test in `xiu-app` loads each one as Xiu does, with a fixed test font whose letters are black
+squares, and compares
 
 - the whole display list with `NAME.json`, at the scales 1, 1.5 and 2,
 - the drawn picture with `NAME@SCALE.png`. No channel of any pixel may differ by more than 2 of 255. Without a graphics

@@ -1,4 +1,4 @@
-# copied by tools/copy_renderer.py from revision eed6a5de101b97fcc367e6f47ea45ca79a88a117
+# copied by tools/copy_backgrounds.py from revision eed6a5de101b97fcc367e6f47ea45ca79a88a117
 [package]
 name = "xiu-demos"
 description = "Background schemes for Liminal Xiu: a padded soccer ball bouncing in an invisible cube that ripples where it hits (ball), and Mystify's lines (mystify)"

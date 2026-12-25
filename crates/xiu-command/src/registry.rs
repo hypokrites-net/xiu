@@ -176,6 +176,8 @@ pub fn complete(
             ["mystify" | "times"] => choices.extend(["on", "off"]),
             ["scene"] => choices.push("reset"),
             ["row"] => choices.extend(crate::builtin::ROW_VERBS),
+            ["opacity"] => choices.extend(crate::builtin::OPACITY_VERBS),
+            ["opacity", "cells" | "blur"] => choices.extend(["on", "off"]),
             ["scheme", "set"] => {
                 choices.push("none");
                 choices.extend(values.schemes.iter().map(|(name, _)| name.as_str()));
@@ -205,6 +207,7 @@ pub fn complete(
                 "line-height",
                 "letter-spacing",
                 "padding",
+                "opacity",
             ]),
             ["profile", "set", _, field] => match *field {
                 "bell" => choices.extend(["on", "off"]),
@@ -218,7 +221,7 @@ pub fn complete(
                     choices.push("-");
                     choices.extend(values.profiles);
                 }
-                "program" | "args" | "folder" | "font" | "size" => choices.push("-"),
+                "program" | "args" | "folder" | "font" | "size" | "opacity" => choices.push("-"),
                 _ => {}
             },
             [name, rest @ ..] => {

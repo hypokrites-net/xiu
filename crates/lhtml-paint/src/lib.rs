@@ -18,8 +18,9 @@
 //!   resolved against theirs (css-position-3 §3.4).
 //! - Keeping within the display list's limits, so that every list it makes validates: text
 //!   runs split at `MAX_RUN_GLYPHS`; past `MAX_LAYERS` open layers a group is composited
-//!   opaque; past `MAX_ITEMS` items, `MAX_GLYPHS` glyphs, `MAX_FONTS` fonts or `MAX_IMAGES`
-//!   images the rest is not drawn. [`paint_noting`] says which limits a page reached.
+//!   opaque and a polygon cuts by its upright limits, as past `MAX_POINTS` points; past
+//!   `MAX_ITEMS` items, `MAX_GLYPHS` glyphs, `MAX_FONTS` fonts or `MAX_IMAGES` images the rest
+//!   is not drawn. [`paint_noting`] says which limits a page reached.
 //!
 //! # What it must not do
 //!
@@ -29,28 +30,30 @@
 //! - Fetch or decode: images are named by URL in the image table; whoever draws gets
 //!   their pixels.
 //!
-//! Not yet: scrollbars and `opacity` on ordinary inline boxes
-//! (their content is not grouped yet).
+//! Not yet: rounded clips and scrollbars.
 
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+mod hits;
 mod pattern;
 
+pub use hits::{Hits, PaintedBox, Under};
 pub use lhtml_display_list as display_list;
 
 use lhtml_css::properties::{
-    BackgroundAttachment, BackgroundClip, BackgroundSize, BackgroundSource, BorderCollapse,
-    BorderStyle as CssBorderStyle, ComputedCornerRadius, Display, Float, ObjectFit, Overflow, Position, RepeatMode,
-    TextOrientation, Visibility, VisualBox, WritingMode,
+    BackgroundAttachment, BackgroundClip, BackgroundSize, BackgroundSource, BasicShape, BorderCollapse, BorderShape,
+    BorderStyle as CssBorderStyle, ClipPath, ComputedCornerRadius, Display, FillRule, Float, GeometryBox, Overflow,
+    PointerEvents, Position, RepeatMode, ShapeRadius, TextOrientation, Visibility, VisualBox, WritingMode,
 };
+use lhtml_css::values::{ComputedLength, ComputedLengthOrAuto};
 use lhtml_css::{ComputedValues, Rgba};
 use lhtml_display_list::{
     BorderStyle, Color, DisplayItem, DisplayList, Fingerprint, FontDescriptor, FontIndex, FontSource, FontStyle,
     FontSynthesis, FontVariation, Glyph, ImageDescriptor, ImageIndex, ImageRendering, MAX_FONTS, MAX_GLYPHS,
-    MAX_IMAGES, MAX_ITEMS, MAX_LAYERS, MAX_RUN_GLYPHS, Point, Radii, Rect, Sides, Size, TextRun,
+    MAX_IMAGES, MAX_ITEMS, MAX_LAYERS, MAX_POINTS, MAX_RUN_GLYPHS, Point, Radii, Rect, Sides, Size, TextRun,
 };
 use lhtml_dom::NodeId;
 use lhtml_layout::{BoxFragment, Fragment, FragmentKind, FragmentTree, ImageInfo, Rect as LayoutRect, TextFragment};
@@ -80,8 +83,11 @@ pub enum LimitReached {
     Items,
     /// `MAX_GLYPHS`: the text after it was not drawn.
     Glyphs,
-    /// `MAX_LAYERS`: groups nested deeper were composited opaque.
+    /// `MAX_LAYERS`: groups nested deeper were composited opaque, or cut by the upright limits of
+    /// their polygon.
     Layers,
+    /// `MAX_POINTS`: what came after was cut by the upright limits of its polygon.
+    Points,
     /// `MAX_FONTS`: text in further fonts was not drawn.
     Fonts,
     /// `MAX_IMAGES`: further images were not drawn.
@@ -110,6 +116,18 @@ pub fn paint_with_backgrounds(
     overlay: Option<&BoxFragment>,
     backgrounds: &[Option<ImageInfo>],
 ) -> (DisplayList, Vec<LimitReached>) {
+    let (list, limits, _) = paint_with_hits(tree, text, overlay, backgrounds);
+    (list, limits)
+}
+
+/// [`paint_with_backgrounds`], and what was painted where. A box that a limit left out is not
+/// found either.
+pub fn paint_with_hits(
+    tree: &FragmentTree,
+    text: &dyn TextSystem,
+    overlay: Option<&BoxFragment>,
+    backgrounds: &[Option<ImageInfo>],
+) -> (DisplayList, Vec<LimitReached>, Hits) {
     let mut list = DisplayList::new(Size {
         width: px(tree.viewport.width),
         height: px(tree.viewport.height),
@@ -122,7 +140,7 @@ pub fn paint_with_backgrounds(
     list.background = color(tree.canvas_background);
     let Some(root) = &tree.root else {
         list.version = list.least_version();
-        return (list, Vec::new());
+        return (list, Vec::new(), Hits::default());
     };
     // Containment on either element stops body propagation, but the
     // root's own background still paints the canvas.
@@ -141,8 +159,10 @@ pub fn paint_with_backgrounds(
     } else {
         canvas
     };
+    let viewport = LayoutRect::new(0., 0., tree.viewport.width, tree.viewport.height);
     let mut painter = Painter {
         text,
+        recorder: hits::Recorder::new(viewport),
         list,
         backgrounds,
         background_indices: HashMap::new(),
@@ -155,12 +175,13 @@ pub fn paint_with_backgrounds(
         rounds: [None; MAX_ROUNDS + 1],
         clip_depth: 0,
         round: Rounds::default(),
+        points: 0,
         frames: RefCell::default(),
         open_frames: Vec::new(),
         frame_floor: 0,
         frame: None,
         in_fixed: false,
-        viewport: LayoutRect::new(0., 0., tree.viewport.width, tree.viewport.height),
+        viewport,
         open: 0,
         layers: 0,
         glyphs: 0,
@@ -188,7 +209,9 @@ pub fn paint_with_backgrounds(
     }
     // a page without scroll frames stays readable by 0.2 drawers
     painter.list.version = painter.list.least_version();
-    (painter.list, painter.limits)
+    let frames = painter.frames.into_inner().list;
+    let hits = painter.recorder.finish(frames.iter().map(|f| (f.node, f.parent)));
+    (painter.list, painter.limits, hits)
 }
 
 fn color(c: Rgba) -> Color {
@@ -391,9 +414,11 @@ fn makes_stacking_context(b: &BoxFragment) -> bool {
     matches!(b.style.position, Position::Fixed | Position::Sticky)
         || (positioned(b) && b.style.z_index.is_some())
         || b.is_transform_root()
+        || b.style.mask_image.is_some()
+        || !b.style.clip_path.is_none()
         || !supported_filters(b).is_empty()
         || !b.style.backdrop_filter.functions.is_empty()
-        || (b.style.opacity < 1.0 && (b.kind != FragmentKind::Inline || positioned(b)))
+        || b.style.opacity < 1.0
 }
 
 fn positioned(b: &BoxFragment) -> bool {
@@ -467,6 +492,7 @@ struct Space {
 #[derive(Clone, Copy, Debug)]
 struct FrameInfo {
     id: u32,
+    node: NodeId,
     parent: Option<usize>,
     clip: LayoutRect,
     content: (f32, f32),
@@ -499,6 +525,19 @@ impl Frames {
 }
 
 impl Space {
+    /// With everything in it cut by the shape's area and curve, whatever holds it.
+    fn cut(mut self, shape: &ShapeClip) -> Self {
+        self.clip = Some(intersect(shape.area, self.clip));
+        self.absolute = Some(intersect(shape.area, self.absolute));
+        self.fixed.clip = Some(intersect(shape.area, self.fixed.clip));
+        if let Some(round) = shape.round {
+            self.round = self.round.with(round);
+            self.absolute_round = self.absolute_round.with(round);
+            self.fixed.round = self.fixed.round.with(round);
+        }
+        self
+    }
+
     /// The canvas, scrolled under the viewport.
     fn page(scroll: (f32, f32)) -> Self {
         Self {
@@ -517,6 +556,15 @@ impl Space {
             y: self.y + self.scroll.1 - scroll.1,
             scroll,
             ..self
+        }
+    }
+
+    /// What clips and scrolls a thing in this space.
+    fn around(&self) -> hits::Around {
+        hits::Around {
+            area: self.clip,
+            rounds: self.round.0,
+            scroller: self.frame,
         }
     }
 
@@ -543,7 +591,7 @@ impl Space {
             || !b.style.backdrop_filter.functions.is_empty()
             || b.style.will_change.backdrop_root
             || b.style.blend_root
-            || b.style.clip_path_root;
+            || !b.style.clip_path.is_none();
         if !b.passes_sticky() {
             next.block = LayoutRect::new(next.x, next.y, b.content.width, b.content.height);
         }
@@ -589,6 +637,7 @@ impl Space {
                         let i = frames.list.len();
                         frames.list.push(FrameInfo {
                             id,
+                            node,
                             parent: self.frame,
                             clip: padding,
                             content: (area.width, area.height),
@@ -721,19 +770,35 @@ impl Rounds {
 /// `radii` of a box edge moved by `by` per side (positive outwards): each radius grows or
 /// shrinks by its sides' distances, never below zero, and a square corner stays square
 /// (css-backgrounds-3 §5.2 for inner edges). Outwards a radius smaller than the distance
-/// grows by less, as a spread does (§7.1.1): by `d * (1 + (r / d - 1)^3)`.
+/// grows by less, as at a corner that takes nothing of its box ([`outset_radii`]).
 fn edge_radii(radii: Radii, by: Sides<f32>) -> Radii {
-    let grow = |r: f32, d: f32| {
-        if d > 0. && r < d {
-            r + d * (1. + (r / d - 1.).powi(3))
-        } else {
-            (r + d).max(0.)
-        }
-    };
+    moved_radii(radii, by, |_| 0.)
+}
+
+/// `radii` of the edge `from` moved out by `by` per side: the outset-adjusted border radius
+/// of css-borders-4 §3, for the spread of a shadow and for `overflow-clip-margin`. A radius
+/// `r` smaller than the distance `d` grows by `d * (1 - (1 - r / d)^3 * (1 - c^3))`, where
+/// `c` is the part of the edge its two corners cover: a full ellipse (`c` of 1) keeps its
+/// shape and an almost square corner stays almost square.
+fn outset_radii(from: Rect, radii: Radii, by: Sides<f32>) -> Radii {
+    moved_radii(radii, by, |r| {
+        (2. * (r.width / from.width).min(r.height / from.height)).min(1.)
+    })
+}
+
+fn moved_radii(radii: Radii, by: Sides<f32>, coverage: impl Fn(Size) -> f32) -> Radii {
     let corner = |s: Size, dx: f32, dy: f32| {
         if s.width <= 0. || s.height <= 0. {
             return Size::default();
         }
+        let square = 1. - coverage(s).powi(3);
+        let grow = |r: f32, d: f32| {
+            if d > 0. && r < d {
+                r + d * (1. - (1. - r / d).powi(3) * square)
+            } else {
+                (r + d).max(0.)
+            }
+        };
         Size {
             width: grow(s.width, dx),
             height: grow(s.height, dy),
@@ -798,13 +863,8 @@ fn overflow_clip_round(b: &BoxFragment, x: f32, y: f32, border_box: LayoutRect) 
     let inner = edge_radii(outer, edge_offsets(border_box, padding));
     let area = rect(overflow_clip_area(b, x, y));
     // css-overflow-4 §3.2: the clip edge's corners are shaped as an outer box-shadow
-    // spread by the same offset, a full ellipse included
-    let by = edge_offsets(padding, area);
-    let radii = if by.top == by.right && by.top == by.bottom && by.top == by.left {
-        spread_radii(padding, inner, area, by.top)
-    } else {
-        edge_radii(inner, by)
-    };
+    // spread by the same offset
+    let radii = outset_radii(padding, inner, edge_offsets(padding, area));
     (!radii.is_zero()).then_some(Round { rect: area, radii })
 }
 
@@ -843,22 +903,54 @@ fn table_without_captions(b: &BoxFragment) -> Option<BoxFragment> {
     Some(grid)
 }
 
+/// A cell that a row's or column's background shows behind.
+#[derive(Clone, Copy)]
+struct Cell<'a> {
+    /// The part of the background that shows there.
+    slot: LayoutRect,
+    cell: &'a BoxFragment,
+    /// Where the cell's coordinates start.
+    x: f32,
+    y: f32,
+}
+
+impl<'a> Cell<'a> {
+    fn new(cell: &'a BoxFragment, slot: LayoutRect) -> Self {
+        Cell {
+            slot,
+            cell,
+            x: 0.,
+            y: 0.,
+        }
+    }
+
+    fn translate(self, dx: f32, dy: f32) -> Self {
+        Cell {
+            slot: self.slot.translate(dx, dy),
+            x: self.x + dx,
+            y: self.y + dy,
+            ..self
+        }
+    }
+}
+
 /// The cells a row's or row group's background shows behind, in the coordinates of the
 /// track's parent: with separated borders the spacing between them shows the
 /// table's background instead (CSS 2.2 §17.6.1). `None` for every other box.
 /// A transformed row takes its cells away, not the group's background behind them. A float
 /// or an absolutely positioned box is a block, whatever its `display` says (§9.7).
-fn track_cells(b: &BoxFragment) -> Option<Vec<LayoutRect>> {
-    fn collect(b: &BoxFragment, cells: &mut Vec<LayoutRect>) {
+fn track_cells(b: &BoxFragment) -> Option<Vec<Cell<'_>>> {
+    fn collect<'a>(b: &'a BoxFragment, cells: &mut Vec<Cell<'a>>) {
+        let (x, y) = (b.content.x, b.content.y);
         for child in b.children.iter() {
             let Fragment::Box(c) = child else { continue };
             match c.style.display {
-                Display::TableCell => cells.push(c.border_box().translate(b.content.x, b.content.y)),
+                Display::TableCell => cells.push(Cell::new(c, c.border_box()).translate(x, y)),
                 Display::TableRow => {
                     let start = cells.len();
                     collect(c, cells);
                     for cell in &mut cells[start..] {
-                        *cell = cell.translate(b.content.x, b.content.y);
+                        *cell = cell.translate(x, y);
                     }
                 }
                 _ => {}
@@ -876,6 +968,63 @@ fn track_cells(b: &BoxFragment) -> Option<Vec<LayoutRect>> {
     let mut cells = Vec::new();
     collect(b, &mut cells);
     Some(cells)
+}
+
+/// The cells that start in a column or column group track, in the coordinates
+/// of the table grid box. For collapsed borders the grid box ends in the middle
+/// of the winning borders; for separate borders it is each cell's border box.
+fn column_cells(siblings: &[Fragment], track: LayoutRect, collapsed: bool, rtl: bool) -> Vec<Cell<'_>> {
+    fn collect<'a>(
+        children: &'a [Fragment],
+        offset: (f32, f32),
+        track: LayoutRect,
+        collapsed: bool,
+        rtl: bool,
+        out: &mut Vec<Cell<'a>>,
+    ) {
+        for child in children {
+            let Fragment::Box(c) = child else { continue };
+            match c.style.display {
+                Display::TableCell => {
+                    let area = if collapsed {
+                        let p = c.padding_box();
+                        LayoutRect::new(
+                            p.x - c.border.left * 0.5,
+                            p.y - c.border.top * 0.5,
+                            p.width + c.border.horizontal() * 0.5,
+                            p.height + c.border.vertical() * 0.5,
+                        )
+                    } else {
+                        c.border_box()
+                    };
+                    let cell = Cell::new(c, area).translate(offset.0, offset.1);
+                    let slot = cell.slot;
+                    let starts_in = if rtl {
+                        slot.right() > track.x + 0.5 && slot.right() <= track.right() + 0.5
+                    } else {
+                        slot.x >= track.x - 0.5 && slot.x < track.right() - 0.5
+                    };
+                    if starts_in {
+                        out.push(cell);
+                    }
+                }
+                Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
+                    collect(
+                        &c.children,
+                        (offset.0 + c.content.x, offset.1 + c.content.y),
+                        track,
+                        collapsed,
+                        rtl,
+                        out,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut cells = Vec::new();
+    collect(siblings, (0., 0.), track, collapsed, rtl, &mut cells);
+    cells
 }
 
 fn background_shape(mut rect: Rect, r: Radii) -> Rect {
@@ -1055,29 +1204,6 @@ fn blurred_shadow(
     out
 }
 
-/// Radii of an outer shadow's shape: the border box's `radii` spread by `by` (§7.1.1); a full
-/// ellipse stays elliptical even when the spread exceeds its original radii.
-fn spread_radii(border_box: Rect, radii: Radii, shape: Rect, by: f32) -> Radii {
-    if by > 0.
-        && [radii.top_left, radii.top_right, radii.bottom_left, radii.bottom_right]
-            .iter()
-            .all(|s| s.width * 2. == border_box.width && s.height * 2. == border_box.height)
-    {
-        let corner = Size {
-            width: shape.width / 2.,
-            height: shape.height / 2.,
-        };
-        Radii {
-            top_left: corner,
-            top_right: corner,
-            bottom_left: corner,
-            bottom_right: corner,
-        }
-    } else {
-        edge_radii(radii, Sides::all(by))
-    }
-}
-
 /// The padding box's radii: `radii` (of `border_box`) moved in by the border widths.
 fn padding_radii(border_box: Rect, padding: Rect, radii: Radii) -> Radii {
     let widths = Sides {
@@ -1135,6 +1261,19 @@ fn grown(r: Rect, by: f32) -> Rect {
         r.y - by + (r.height + 2.0 * by - height) / 2.0,
         width,
         height,
+    )
+}
+
+/// The edge a shadow is made of, moved by its offset and grown by `by`, with its corners.
+fn shadow_shape(
+    edge: Rect,
+    radii: Option<Radii>,
+    layer: &lhtml_css::values::ComputedBoxShadow,
+    by: f32,
+) -> (Rect, Option<Radii>) {
+    (
+        grown(moved(edge, layer.x, layer.y), by),
+        radii.map(|r| outset_radii(edge, r, Sides::all(by))),
     )
 }
 
@@ -1251,48 +1390,65 @@ fn tile_size(image: &ImageInfo, style: &ComputedValues, i: usize, area: (f32, f3
     (x, y)
 }
 
-/// With box-decoration-break: slice, the inline casts one shadow before
-/// wrapping. Layout has already removed the borders at internal breaks.
+/// CSS Fragmentation 3 §5.4: with box-decoration-break: slice, the box
+/// casts one shadow before breaking across lines or columns. Layout has
+/// already removed the borders at internal breaks.
 #[derive(Default)]
 struct ShadowStrip {
-    width: f32,
+    extent: f32,
     painted: f32,
-    left_border: f32,
-    right_border: f32,
+    start_border: f32,
+    end_border: f32,
 }
 
 impl ShadowStrip {
     fn include(&mut self, b: &BoxFragment, space: Space) {
         let border = snapped(b.border_box().translate(space.x, space.y));
         let padding = snapped(b.padding_box().translate(space.x, space.y));
-        self.width += border.width;
-        self.left_border += padding.x - border.x;
-        self.right_border += border.right() - padding.right();
+        if b.kind == FragmentKind::Block {
+            self.extent += border.height;
+            self.start_border += padding.y - border.y;
+            self.end_border += border.bottom() - padding.bottom();
+        } else {
+            self.extent += border.width;
+            self.start_border += padding.x - border.x;
+            self.end_border += border.right() - padding.right();
+        }
     }
 
     fn slice(&mut self, b: &BoxFragment, border: &mut Rect, padding: &mut Rect, clip: &mut Option<LayoutRect>) {
-        if self.width <= border.width || self.width > lhtml_css::MAX_LENGTH {
+        let block = b.kind == FragmentKind::Block;
+        let (origin, size, inner, inner_size) = if block {
+            (&mut border.y, &mut border.height, &mut padding.y, &mut padding.height)
+        } else {
+            (&mut border.x, &mut border.width, &mut padding.x, &mut padding.width)
+        };
+        if self.extent <= *size || self.extent > lhtml_css::MAX_LENGTH {
             return;
         }
         let before = self.painted;
-        self.painted += border.width;
-        let after = self.width - self.painted;
-        let (left, right) = match b.style.direction {
-            lhtml_css::properties::Direction::Ltr => (before, after),
-            lhtml_css::properties::Direction::Rtl => (after, before),
+        self.painted += *size;
+        let after = self.extent - self.painted;
+        // RTL reverses inline pieces. Column fragments still run top to bottom.
+        let (before, after) = if !block && b.style.direction == lhtml_css::properties::Direction::Rtl {
+            (after, before)
+        } else {
+            (before, after)
         };
-        // Only cut at internal breaks. At the two ends allow the shadow
-        // to extend past the border, subject to any ancestor clip.
-        let x = if left > 0. { border.x } else { -UNBOUNDED };
-        let end = if right > 0. { border.x + border.width } else { UNBOUNDED };
-        *clip = Some(intersect(
-            LayoutRect::new(x, -UNBOUNDED, (end - x).max(0.), 2. * UNBOUNDED),
-            *clip,
-        ));
-        border.x -= left;
-        border.width = self.width;
-        padding.x = border.x + self.left_border;
-        padding.width = (self.width - self.left_border - self.right_border).max(0.);
+        // Cut only at internal breaks. Leave both outer ends free to overflow.
+        let start = if before > 0. { *origin } else { -UNBOUNDED };
+        let end = if after > 0. { *origin + *size } else { UNBOUNDED };
+        let length = (end - start).max(0.);
+        let slice = if block {
+            LayoutRect::new(-UNBOUNDED, start, 2. * UNBOUNDED, length)
+        } else {
+            LayoutRect::new(start, -UNBOUNDED, length, 2. * UNBOUNDED)
+        };
+        *clip = Some(intersect(slice, *clip));
+        *origin -= before;
+        *size = self.extent;
+        *inner = *origin + self.start_border;
+        *inner_size = (self.extent - self.start_border - self.end_border).max(0.);
     }
 }
 
@@ -1334,6 +1490,250 @@ fn clip_rect(b: &BoxFragment, space: Space) -> Space {
     }
 }
 
+fn geometry_box(b: &BoxFragment, x: f32, y: f32, geometry: GeometryBox) -> LayoutRect {
+    let r = match geometry {
+        GeometryBox::ContentBox => b.content,
+        GeometryBox::PaddingBox => b.padding_box(),
+        GeometryBox::BorderBox => b.border_box(),
+        GeometryBox::MarginBox => {
+            // Layout gives an over-constrained box the rest of the line as its margin
+            // (CSS 2.2 §10.3.3); the margin box here is the one the style asks for.
+            let asked = |v: ComputedLengthOrAuto, used: f32| match v {
+                ComputedLengthOrAuto::Length(ComputedLength::Px(px)) => px,
+                _ => used,
+            };
+            let (r, s) = (b.margin_box(), &b.style);
+            let left = asked(s.margin_left, b.margin.left);
+            let right = asked(s.margin_right, b.margin.right);
+            LayoutRect::new(
+                r.x + b.margin.left - left,
+                r.y,
+                r.width - b.margin.left - b.margin.right + left + right,
+                r.height,
+            )
+        }
+        GeometryBox::HalfBorderBox => {
+            let (r, half) = (b.border_box(), 0.5);
+            LayoutRect::new(
+                r.x + b.border.left * half,
+                r.y + b.border.top * half,
+                r.width - b.border.horizontal() * half,
+                r.height - b.border.vertical() * half,
+            )
+        }
+    };
+    r.translate(x, y)
+}
+
+fn scale_radii(mut radii: Radii, box_: &Rect) -> Radii {
+    let ratio = |length: f32, sum: f32| if sum > 0.0 { length / sum } else { f32::INFINITY };
+    let f = [
+        ratio(box_.width, radii.top_left.width + radii.top_right.width),
+        ratio(box_.width, radii.bottom_left.width + radii.bottom_right.width),
+        ratio(box_.height, radii.top_left.height + radii.bottom_left.height),
+        ratio(box_.height, radii.top_right.height + radii.bottom_right.height),
+    ]
+    .into_iter()
+    .fold(f32::INFINITY, f32::min);
+    if f < 1.0 {
+        for s in [
+            &mut radii.top_left,
+            &mut radii.top_right,
+            &mut radii.bottom_right,
+            &mut radii.bottom_left,
+        ] {
+            s.width *= f;
+            s.height *= f;
+        }
+    }
+    radii
+}
+
+/// A polygon on the canvas.
+struct Polygon {
+    points: Vec<Point>,
+    rule: lhtml_display_list::FillRule,
+}
+
+/// What a basic shape leaves of a box: `area`, cut by the rounded clip and the polygon. For a
+/// polygon `area` is its upright limits.
+struct ShapeClip {
+    area: LayoutRect,
+    round: Option<Round>,
+    polygon: Option<Polygon>,
+}
+
+/// What [`Painter::begin_cut`] started.
+enum Cut {
+    /// Nothing: a clip in the space does it.
+    Clip,
+    /// A polygon for the hits, with the one around it, and maybe a group in the list.
+    Polygon { outer: Option<u32>, group: bool },
+}
+
+impl ShapeClip {
+    fn area(area: LayoutRect) -> Self {
+        ShapeClip {
+            area,
+            round: None,
+            polygon: None,
+        }
+    }
+}
+
+fn resolve_radius(radius: ShapeRadius, closest: f32, farthest: f32, percent_basis: f32) -> f32 {
+    match radius {
+        ShapeRadius::ClosestSide => closest.max(0.),
+        ShapeRadius::FarthestSide => farthest.max(0.),
+        ShapeRadius::Length(v) => v.resolve(Some(percent_basis)).max(0.),
+    }
+}
+
+fn resolve_clip_shape(refer: LayoutRect, shape: Option<&BasicShape>) -> ShapeClip {
+    let empty = || ShapeClip::area(LayoutRect::new(refer.x, refer.y, 0., 0.));
+    let Some(shape) = shape else {
+        return ShapeClip::area(refer);
+    };
+    match shape {
+        BasicShape::Inset { edges, round } => {
+            let [top, right, bottom, left] = *edges;
+            let x = refer.x + left.resolve(Some(refer.width));
+            let y = refer.y + top.resolve(Some(refer.height));
+            let area = LayoutRect::new(
+                x,
+                y,
+                (refer.right() - right.resolve(Some(refer.width)) - x).max(0.),
+                (refer.bottom() - bottom.resolve(Some(refer.height)) - y).max(0.),
+            );
+            let round = round.and_then(|corners| {
+                let corner = |[hx, hy]: [lhtml_css::values::ComputedLength; 2]| Size {
+                    width: hx.resolve(Some(area.width)).max(0.),
+                    height: hy.resolve(Some(area.height)).max(0.),
+                };
+                let radii = Radii {
+                    top_left: corner(corners[0]),
+                    top_right: corner(corners[1]),
+                    bottom_right: corner(corners[2]),
+                    bottom_left: corner(corners[3]),
+                };
+                if radii.is_zero() {
+                    return None;
+                }
+                Some(Round {
+                    rect: rect(area),
+                    radii: scale_radii(radii, &rect(area)),
+                })
+            });
+            ShapeClip {
+                area,
+                round,
+                polygon: None,
+            }
+        }
+        BasicShape::Circle { radius, position } => {
+            let cx = refer.x + position[0].resolve(Some(refer.width));
+            let cy = refer.y + position[1].resolve(Some(refer.height));
+            let closest = (cx - refer.x)
+                .abs()
+                .min((refer.right() - cx).abs())
+                .min((cy - refer.y).abs())
+                .min((refer.bottom() - cy).abs());
+            let farthest = (cx - refer.x)
+                .abs()
+                .max((refer.right() - cx).abs())
+                .max((cy - refer.y).abs())
+                .max((refer.bottom() - cy).abs());
+            let basis = (refer.width * refer.width + refer.height * refer.height).sqrt() / std::f32::consts::SQRT_2;
+            let r = resolve_radius(*radius, closest, farthest, basis);
+            if r <= 0. {
+                return empty();
+            }
+            let area = LayoutRect::new(cx - r, cy - r, 2. * r, 2. * r);
+            let radii = Radii {
+                top_left: Size { width: r, height: r },
+                top_right: Size { width: r, height: r },
+                bottom_right: Size { width: r, height: r },
+                bottom_left: Size { width: r, height: r },
+            };
+            ShapeClip {
+                area,
+                round: Some(Round {
+                    rect: rect(area),
+                    radii,
+                }),
+                polygon: None,
+            }
+        }
+        BasicShape::Ellipse { rx, ry, position } => {
+            let cx = refer.x + position[0].resolve(Some(refer.width));
+            let cy = refer.y + position[1].resolve(Some(refer.height));
+            let closest_x = (cx - refer.x).abs().min((refer.right() - cx).abs());
+            let closest_y = (cy - refer.y).abs().min((refer.bottom() - cy).abs());
+            let farthest_x = (cx - refer.x).abs().max((refer.right() - cx).abs());
+            let farthest_y = (cy - refer.y).abs().max((refer.bottom() - cy).abs());
+            let rx = resolve_radius(*rx, closest_x, farthest_x, refer.width);
+            let ry = resolve_radius(*ry, closest_y, farthest_y, refer.height);
+            if rx <= 0. || ry <= 0. {
+                return empty();
+            }
+            let area = LayoutRect::new(cx - rx, cy - ry, 2. * rx, 2. * ry);
+            let radii = Radii {
+                top_left: Size { width: rx, height: ry },
+                top_right: Size { width: rx, height: ry },
+                bottom_right: Size { width: rx, height: ry },
+                bottom_left: Size { width: rx, height: ry },
+            };
+            ShapeClip {
+                area,
+                round: Some(Round {
+                    rect: rect(area),
+                    radii,
+                }),
+                polygon: None,
+            }
+        }
+        BasicShape::Polygon { fill, points } => {
+            let points: Vec<Point> = points
+                .iter()
+                .map(|[x, y]| Point {
+                    x: px(refer.x + x.resolve(Some(refer.width))),
+                    y: px(refer.y + y.resolve(Some(refer.height))),
+                })
+                .collect();
+            let limits = |of: fn(&Point) -> f32| {
+                points
+                    .iter()
+                    .map(of)
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
+            };
+            let ((left, right), (top, bottom)) = (limits(|p| p.x), limits(|p| p.y));
+            ShapeClip {
+                area: LayoutRect::new(left, top, right - left, bottom - top),
+                round: None,
+                polygon: Some(Polygon {
+                    points,
+                    rule: match fill {
+                        FillRule::NonZero => lhtml_display_list::FillRule::NonZero,
+                        FillRule::EvenOdd => lhtml_display_list::FillRule::EvenOdd,
+                    },
+                }),
+            }
+        }
+    }
+}
+
+/// `clip-path` on an HTML box (css-masking-1 §5): it, its decorations and its descendants
+/// (positioned ones too) are clipped to the shape against the reference box.
+fn clip_path(b: &BoxFragment, space: Space) -> Option<ShapeClip> {
+    let ClipPath::Clip { geometry, shape } = &b.style.clip_path else {
+        return None;
+    };
+    Some(resolve_clip_shape(
+        geometry_box(b, space.x, space.y, *geometry),
+        shape.as_ref(),
+    ))
+}
+
 /// CSS 2.2 Appendix E, steps 3, 8 and 9. Walk lines as well as blocks to keep tree
 /// order across their boundaries. A positioned box with auto z-index and an
 /// atomic inline both leave their positioned descendants in this context.
@@ -1348,7 +1748,7 @@ fn collect_layers<'a>(
     for child in children {
         match child {
             Fragment::Box(b) => {
-                if b.kind == FragmentKind::Inline
+                if matches!(b.kind, FragmentKind::Inline | FragmentKind::Block)
                     && !b.style.box_shadow.is_empty()
                     && !b.style.box_decoration_clone
                     && let Some(node) = b.node
@@ -1388,6 +1788,8 @@ fn collect_layers<'a>(
 
 struct Painter<'a> {
     text: &'a dyn TextSystem,
+    /// What was painted where.
+    recorder: hits::Recorder,
     list: DisplayList,
     backgrounds: &'a [Option<ImageInfo>],
     background_indices: HashMap<usize, ImageIndex>,
@@ -1405,6 +1807,8 @@ struct Painter<'a> {
     clip_depth: usize,
     /// The rounded overflow clips of the space being drawn ([`Space::round`]).
     round: Rounds,
+    /// The points of all the polygons so far.
+    points: usize,
     /// The scroll frames met, those open (outermost first), how many of them a sticky
     /// box being drawn keeps open, and the frame of what is being drawn.
     frames: RefCell<Frames>,
@@ -1416,7 +1820,7 @@ struct Painter<'a> {
     viewport: LayoutRect,
     /// Pushes waiting for their pops: room is kept for them.
     open: usize,
-    /// Groups open with an opacity below 1.
+    /// Groups open with an opacity below 1 or cut by a polygon.
     layers: usize,
     /// Glyphs in the list so far.
     glyphs: usize,
@@ -1459,12 +1863,15 @@ impl Painter<'_> {
 
     fn open_frame(&mut self, f: usize) {
         let info = self.frames.borrow().list[f];
+        // On whole pixels, as the clip of a box that does not scroll and the borders are.
+        // The content grows with it, so the range of the offsets stays.
+        let clip = snapped(info.clip);
         self.list.push(DisplayItem::PushScrollFrame {
             id: info.id,
-            clip: rect(info.clip),
+            clip: rect(clip),
             content: Size {
-                width: px(info.content.0).max(0.0),
-                height: px(info.content.1).max(0.0),
+                width: px(info.content.0 + clip.width - info.clip.width).max(0.0),
+                height: px(info.content.1 + clip.height - info.clip.height).max(0.0),
             },
             offset: Point {
                 x: px(info.offset.0),
@@ -1512,7 +1919,9 @@ impl Painter<'_> {
         self.open += 1;
         self.in_fixed = true;
         let floor = std::mem::replace(&mut self.frame_floor, self.open_frames.len());
+        let outer = self.recorder.fixed();
         self.group(b, space, false);
+        self.recorder.leave(outer);
         self.close_frames(0);
         self.frame_floor = floor;
         self.in_fixed = false;
@@ -1555,20 +1964,29 @@ impl Painter<'_> {
             return;
         }
         let px_or = |v: Option<f32>| v.map(px);
+        let insets = Sides {
+            top: px_or(insets.top),
+            right: px_or(insets.right),
+            bottom: px_or(insets.bottom),
+            left: px_or(insets.left),
+        };
         self.list.push(DisplayItem::PushSticky {
             frame: space.frame.map(|f| self.frames.borrow().list[f].id),
             rect: border,
-            insets: Sides {
-                top: px_or(insets.top),
-                right: px_or(insets.right),
-                bottom: px_or(insets.bottom),
-                left: px_or(insets.left),
-            },
+            insets,
             bounds,
         });
         self.open += 1;
         let floor = std::mem::replace(&mut self.frame_floor, self.open_frames.len());
+        // the host moves it when it scrolls the page
+        let outer = space
+            .frame
+            .is_none()
+            .then(|| self.recorder.sticky(border, insets, bounds));
         self.group(b, moved, false);
+        if let Some(outer) = outer {
+            self.recorder.leave(outer);
+        }
         self.close_frames(0);
         self.frame_floor = floor;
         self.open -= 1;
@@ -1673,13 +2091,25 @@ impl Painter<'_> {
         true
     }
 
+    fn take_space(&mut self, space: &Space) {
+        self.round = space.round;
+    }
+
     /// Reconstruct a flat backdrop inside the border box before drawing the
     /// foreground. A subsequent filter acts on both together. Decline complex
     /// sources and cap the work even for repeated overlapping backdrops.
     fn backdrop(&mut self, b: &BoxFragment, space: Space) {
         use lhtml_css::properties::FilterFunction::{Blur, DropShadow, Opacity};
         let functions = &b.style.backdrop_filter.functions;
-        if functions.is_empty() || self.list.items.len() > 1024 || self.layers > 1 {
+        // the box's own group and its own polygon
+        let own = 1 + usize::from(matches!(
+            b.style.clip_path,
+            ClipPath::Clip {
+                shape: Some(BasicShape::Polygon { .. }),
+                ..
+            }
+        ));
+        if functions.is_empty() || self.list.items.len() > 1024 || self.layers > own {
             return;
         }
         let spatial = functions.iter().any(|f| matches!(f, Blur | DropShadow));
@@ -1726,6 +2156,9 @@ impl Painter<'_> {
                 }
                 DisplayItem::Text(run)
                     if run.origin.y + run.size <= bounds.y || run.origin.y - run.size >= bounds.bottom() => {}
+                // An open one is the box's own, which cuts the backdrop with the rest of its group:
+                // a box inside another's is isolated, and a closed one ends the walk at its pop.
+                DisplayItem::PushPolygonClip { .. } => (),
                 DisplayItem::PushStackingContext { opacity: 1., .. } | DisplayItem::PopStackingContext => (),
                 _ => return,
             }
@@ -1747,9 +2180,12 @@ impl Painter<'_> {
         };
         let matrix = transform.0.map(|v| v as f32);
         // flattened to a line or a point: not rendered (css-transforms-1 §13)
-        if transform.inverse().is_none() || matrix.iter().any(|v| v.abs() > lhtml_css::MAX_LENGTH) {
+        let Some(back) = transform
+            .inverse()
+            .filter(|_| matrix.iter().all(|v| v.abs() <= lhtml_css::MAX_LENGTH))
+        else {
             return;
-        }
+        };
         if self.open + MAX_ROUNDS + 2 > MAX_TRANSFORM_DEPTH {
             self.reached(LimitReached::Items);
             return;
@@ -1773,7 +2209,10 @@ impl Painter<'_> {
             round: Rounds::default(),
             ..space
         };
+        let rounds_around = space.round.0.into_iter().flatten();
+        let outer = self.recorder.transform((transform, back), space.clip, rounds_around);
         self.context(b, inner, root);
+        self.recorder.leave(outer);
         self.close_frames(0);
         (self.clip, self.rounds, self.clip_depth) = (clip, rounds, depth);
         self.frame_floor = floor;
@@ -1782,14 +2221,72 @@ impl Painter<'_> {
         self.close_frames(0);
     }
 
-    /// A stacking context, composited as one group with its opacity (opaque past
-    /// `MAX_LAYERS` open layers).
+    /// Starts what a shape cuts: with a clip in the space it answers, or for a polygon as one group
+    /// that the polygon cuts. Past the limits of layers and points a polygon's upright limits cut
+    /// it. `None`, and nothing started, past the limit of items. The second half of the answer goes
+    /// to [`end_cut`](Self::end_cut).
+    fn begin_cut(&mut self, shape: ShapeClip, space: Space) -> Option<(Space, Cut)> {
+        let Some(Polygon { points, rule }) = shape.polygon.as_ref() else {
+            return Some((space.cut(&shape), Cut::Clip));
+        };
+        if self.points + points.len() > MAX_POINTS {
+            self.reached(LimitReached::Points);
+            return Some((space.cut(&shape), Cut::Clip));
+        }
+        let group = self.layers < MAX_LAYERS;
+        if group {
+            self.close_frames(0);
+            // Reserve the push and its pop.
+            if self.list.items.len() + self.open + 2 > MAX_ITEMS {
+                self.reached(LimitReached::Items);
+                return None;
+            }
+            // A descendant may be outside the frame around the box (its containing block is
+            // further out), so the frame is named and not opened around the group.
+            let frame = space.frame.filter(|f| !self.open_frames.contains(f));
+            let frame = frame.map(|f| self.frames.borrow().list[f].id);
+            self.list.push(DisplayItem::PushPolygonClip {
+                points: points.clone(),
+                rule: *rule,
+                frame,
+            });
+            self.open += 1;
+            self.layers += 1;
+        } else {
+            self.reached(LimitReached::Layers);
+        }
+        self.points += points.len();
+        let outer = self.recorder.enter_polygon(points.clone(), *rule);
+        let space = if group { space } else { space.cut(&shape) };
+        Some((space, Cut::Polygon { outer, group }))
+    }
+
+    fn end_cut(&mut self, cut: Cut) {
+        let Cut::Polygon { outer, group } = cut else { return };
+        self.recorder.leave_polygon(outer);
+        if group {
+            self.close_frames(0);
+            self.layers -= 1;
+            self.open -= 1;
+            self.list.push(DisplayItem::PopPolygonClip);
+        }
+    }
+
+    /// A stacking context, cut by its box's `clip-path` and composited as one group with its
+    /// opacity (opaque past `MAX_LAYERS` open layers).
     fn context(&mut self, b: &BoxFragment, space: Space, root: bool) {
+        let (space, cut) = match clip_path(b, space) {
+            None => (space, Cut::Clip),
+            Some(shape) => match self.begin_cut(shape, space) {
+                Some(started) => started,
+                None => return,
+            },
+        };
         self.close_frames(0);
         // Reserve the push and its pop.
         if self.list.items.len() + self.open + 2 > MAX_ITEMS {
             self.reached(LimitReached::Items);
-            return;
+            return self.end_cut(cut);
         }
         let mut opacity = b.style.opacity.clamp(0.0, 1.0);
         let mut filters = filter_group(supported_filters(b), &mut opacity);
@@ -1845,11 +2342,17 @@ impl Painter<'_> {
                 *opacity = b.style.opacity.clamp(0., 1.);
             }
         }
+        if let Some(BackgroundSource::Gradient(g)) = b.style.mask_image.at(0) {
+            let area = snapped(b.border_box().translate(space.x, space.y));
+            self.gradient_mask(g, b.style.color, area, first);
+        }
         self.open -= 1;
         self.list.push(DisplayItem::PopStackingContext);
+        self.end_cut(cut);
     }
 
-    /// A box and its in-flow contents. The enclosing group handles deferred descendants.
+    /// A box and its in-flow contents. The enclosing group handles deferred descendants, which
+    /// a box with a `clip-path` always is.
     fn whole(&mut self, b: &BoxFragment, space: Space, following: &[Fragment]) {
         self.decorations(b, space, following);
         self.contents(b, space.inside(b, &self.frames));
@@ -1882,6 +2385,30 @@ impl Painter<'_> {
             }
             // Atomic flex items sit directly under the container, outside a line.
             if b.kind == FragmentKind::InlineBlock {
+                continue;
+            }
+            if matches!(b.style.display, Display::TableColumn | Display::TableColumnGroup) {
+                let collapsed = b.style.border_collapse == BorderCollapse::Collapse;
+                let rtl = b.style.direction == lhtml_css::properties::Direction::Rtl;
+                let cells = column_cells(children, b.content, collapsed, rtl);
+                self.record_box(b, space);
+                self.box_decorations_in_cells(b, space, &[], Some(cells));
+                if b.style.display == Display::TableColumnGroup {
+                    let inside = space.inside(b, &self.frames);
+                    for col in b.children.iter() {
+                        let Fragment::Box(col) = col else { continue };
+                        if !paints_in_flow(col) || col.style.display != Display::TableColumn {
+                            continue;
+                        }
+                        let col_track = col.content.translate(b.content.x, b.content.y);
+                        let col_cells = column_cells(children, col_track, collapsed, rtl)
+                            .into_iter()
+                            .map(|r| r.translate(-b.content.x, -b.content.y))
+                            .collect();
+                        self.record_box(col, inside);
+                        self.box_decorations_in_cells(col, inside, &[], Some(col_cells));
+                    }
+                }
                 continue;
             }
             self.decorations(b, space, &[]);
@@ -1949,7 +2476,7 @@ impl Painter<'_> {
             && b.style.visibility == Visibility::Visible
         {
             self.frame = space.frame;
-            self.round = space.round;
+            self.take_space(&space);
             let thumb = thumb.translate(space.x + b.content.x, space.y + b.content.y);
             self.add(
                 space.clip,
@@ -2019,7 +2546,7 @@ impl Painter<'_> {
         });
         // Use ancestor clips only, outside the element's own overflow clip.
         self.frame = space.frame;
-        self.round = space.round;
+        self.take_space(&space);
         self.stroke_edges(
             space.clip,
             outer,
@@ -2030,8 +2557,26 @@ impl Painter<'_> {
         );
     }
 
+    /// Writes down where a box is, also when nothing of it shows.
+    fn record_box(&mut self, b: &BoxFragment, space: Space) {
+        let Some(node) = b.node.filter(|_| b.style.visibility == Visibility::Visible) else {
+            return;
+        };
+        let border = b.border_box().translate(space.x, space.y);
+        let shape = rect(border);
+        self.recorder.boxed(
+            node,
+            space.around(),
+            border,
+            (space.x + b.content.x, space.y + b.content.y),
+            radii(&b.style, &shape).map(|radii| Round { rect: shape, radii }),
+            b.style.pointer_events == PointerEvents::None,
+        );
+    }
+
     /// A box's background and border.
     fn decorations(&mut self, b: &BoxFragment, space: Space, following: &[Fragment]) {
+        self.record_box(b, space);
         match table_without_captions(b) {
             Some(grid) => self.box_decorations(&grid, space, following),
             None => self.box_decorations(b, space, following),
@@ -2039,8 +2584,18 @@ impl Painter<'_> {
     }
 
     fn box_decorations(&mut self, b: &BoxFragment, space: Space, following: &[Fragment]) {
+        self.box_decorations_in_cells(b, space, following, None);
+    }
+
+    fn box_decorations_in_cells(
+        &mut self,
+        b: &BoxFragment,
+        space: Space,
+        following: &[Fragment],
+        track_override: Option<Vec<Cell<'_>>>,
+    ) {
         self.frame = space.frame;
-        self.round = space.round;
+        self.take_space(&space);
         let style = &b.style;
         if style.visibility != Visibility::Visible {
             return;
@@ -2061,7 +2616,9 @@ impl Painter<'_> {
             r
         };
         let border_box = rect(snapped(drawn(b.border_box().translate(space.x, space.y))));
-        let radii = radii(style, &border_box);
+        // css-borders-4: `border-shape` takes the place of the rounded corners
+        let border_shape = style.border_shape.as_deref();
+        let radii = radii(style, &border_box).filter(|_| border_shape.is_none());
         let background = style.resolve_color(style.background_color);
         // the element whose background became the canvas's does not draw it again
         let is_canvas = b.node.is_some() && b.node == self.canvas_node;
@@ -2072,7 +2629,7 @@ impl Painter<'_> {
             let mut border = border_box;
             let mut padding = rect(snapped(b.padding_box().translate(space.x, space.y)));
             let mut clip = space.clip;
-            if b.kind == FragmentKind::Inline
+            if matches!(b.kind, FragmentKind::Inline | FragmentKind::Block)
                 && let Some(strip) = b.node.and_then(|node| self.shadow_strips.get_mut(&node))
             {
                 strip.slice(b, &mut border, &mut padding, &mut clip);
@@ -2094,7 +2651,7 @@ impl Painter<'_> {
         if !is_canvas && decorated && (background.a > 0 || style.background_image.is_some()) {
             let area = |edge| drawn(pattern::visual_box(b, edge).translate(space.x, space.y));
 
-            let cells = track_cells(b);
+            let cells = track_override.or_else(|| track_cells(b));
             let layers = style.background_image.indices();
             let bottom = layers.end - 1;
             for i in layers.rev() {
@@ -2103,12 +2660,21 @@ impl Painter<'_> {
                 if fill.is_none() && !image {
                     continue;
                 }
-                let origin = area(*style.background_origin.at(i));
+                let local = b
+                    .scrollable_overflow
+                    .filter(|_| *style.background_attachment.at(i) == BackgroundAttachment::Local);
+                let layer_area = |edge| {
+                    let rect = area(edge);
+                    local.map_or(rect, |overflow| {
+                        pattern::local_area(rect, b.padding_box(), overflow, b.scroll_offset)
+                    })
+                };
+                let origin = layer_area(*style.background_origin.at(i));
                 let mut edge = match *style.background_clip.at(i) {
                     BackgroundClip::Box(edge) => edge,
                     BackgroundClip::Text => {
                         let image = image.then_some((style.as_ref(), i, origin));
-                        if b.kind == FragmentKind::Inline && b.style.position == Position::Static {
+                        if b.kind == FragmentKind::Inline && !b.nests_inline_content() {
                             // Ordinary inline pieces precede their contents on the line.
                             // Those fragments still use line-relative coordinates.
                             let end = following
@@ -2126,7 +2692,7 @@ impl Painter<'_> {
                             self.background_text(&b.children, space.inside(b, &self.frames), fill, image);
                         }
                         self.frame = space.frame;
-                        self.round = space.round;
+                        self.take_space(&space);
                         continue;
                     }
                     BackgroundClip::BorderArea => {
@@ -2187,7 +2753,18 @@ impl Painter<'_> {
                 {
                     edge = VisualBox::PaddingBox;
                 }
-                let clip = snapped(area(edge));
+                // A local painting area scrolls within the padding-edge
+                // scrollport. §3.5 allows border-box to act as padding-box here.
+                let clip = snapped(if local.is_some() {
+                    let port = area(VisualBox::PaddingBox);
+                    if edge == VisualBox::ContentBox {
+                        intersect(layer_area(edge), Some(port))
+                    } else {
+                        port
+                    }
+                } else {
+                    area(edge)
+                });
                 let painted = rect(clip);
                 let corners = radii
                     .map(|r| {
@@ -2204,17 +2781,42 @@ impl Painter<'_> {
                     .filter(|r| !r.is_zero());
                 if let Some(cells) = &cells {
                     for cell in cells {
-                        let cell = snapped(cell.translate(space.x, space.y));
+                        let cell = cell.translate(space.x, space.y);
+                        self.shaped_background(
+                            cell.cell.style.border_shape.as_deref().map(|s| (cell.cell, s)),
+                            Space {
+                                x: cell.x,
+                                y: cell.y,
+                                ..space
+                            },
+                            |painter, clip| {
+                                let cell = snapped(cell.slot);
+                                if let Some(ink) = fill {
+                                    let item = DisplayItem::Rect {
+                                        rect: rect(cell),
+                                        color: ink,
+                                        radii: None,
+                                    };
+                                    painter.add(clip, item);
+                                }
+                                painter.background_image(style, i, origin, intersect(cell, clip), None);
+                            },
+                        );
+                    }
+                    continue;
+                }
+                if let Some(shape) = border_shape {
+                    self.shaped_background(Some((b, shape)), space, |painter, area| {
                         if let Some(ink) = fill {
                             let item = DisplayItem::Rect {
-                                rect: rect(cell),
+                                rect: painted,
                                 color: ink,
                                 radii: None,
                             };
-                            self.add(space.clip, item);
+                            painter.add(area, item);
                         }
-                        self.background_image(style, i, origin, intersect(cell, space.clip), None);
-                    }
+                        painter.background_image(style, i, origin, intersect(clip, area), None);
+                    });
                     continue;
                 }
                 let shape = corners.map_or(painted, |r| background_shape(painted, r));
@@ -2271,6 +2873,27 @@ impl Painter<'_> {
         }
     }
 
+    /// Draws a background, or the part of a row's or column's in a cell, cut by the box's
+    /// `border-shape`. `draw` gets the clip to draw it in; `space` places the box.
+    fn shaped_background(
+        &mut self,
+        shaped: Option<(&BoxFragment, &BorderShape)>,
+        space: Space,
+        draw: impl FnOnce(&mut Self, Option<LayoutRect>),
+    ) {
+        let Some((b, border)) = shaped else {
+            return draw(self, space.clip);
+        };
+        let refer = geometry_box(b, space.x, space.y, border.geometry);
+        let shape = resolve_clip_shape(refer, Some(&border.shape));
+        if let Some((inside, cut)) = self.begin_cut(shape, space) {
+            let outer = std::mem::replace(&mut self.round, inside.round);
+            draw(self, inside.clip);
+            self.round = outer;
+            self.end_cut(cut);
+        }
+    }
+
     /// `box-shadow` (css-backgrounds-3 §7.1): outer layers (`inset` is `None`) below the
     /// background, outside the border box; inset layers (`inset` is the padding box) above
     /// it, inside the padding box. The last layer is drawn first. A blurred layer is a
@@ -2295,33 +2918,22 @@ impl Painter<'_> {
                 self.blurred_box_shadow(layer, shade, border_box, radii, clip, inset);
                 continue;
             }
-            let pieces = match (inset, radii) {
-                (None, Some(radii)) => {
-                    let shape = grown(moved(border_box, layer.x, layer.y), layer.spread);
-                    let shape_radii = spread_radii(border_box, radii, shape, layer.spread);
-                    self.shadow_ring(clip, (shape, shape_radii), (border_box, radii), color(shade));
+            let (area, hole) = match inset {
+                None => (
+                    shadow_shape(border_box, radii, layer, layer.spread),
+                    (border_box, radii),
+                ),
+                Some(padding) => {
+                    let inner = radii.map(|r| padding_radii(border_box, padding, r));
+                    ((padding, inner), shadow_shape(padding, inner, layer, -layer.spread))
+                }
+            };
+            let pieces = match (area, hole) {
+                ((area, Some(r)), (hole, Some(s))) => {
+                    self.shadow_ring(clip, (area, r), (hole, s), color(shade));
                     continue;
                 }
-                (None, None) => {
-                    let shape = grown(moved(border_box, layer.x, layer.y), layer.spread);
-                    outside(shape, border_box)
-                }
-                (Some(padding), Some(radii)) => {
-                    let inner = padding_radii(border_box, padding, radii);
-                    let by = -layer.spread;
-                    let hole = grown(moved(padding, layer.x, layer.y), by);
-                    self.shadow_ring(
-                        clip,
-                        (padding, inner),
-                        (hole, edge_radii(inner, Sides::all(by))),
-                        color(shade),
-                    );
-                    continue;
-                }
-                (Some(padding), None) => {
-                    let hole = grown(moved(padding, layer.x, layer.y), -layer.spread);
-                    outside(padding, hole)
-                }
+                ((area, _), (hole, _)) => outside(area, hole),
             };
             for piece in pieces {
                 self.add(
@@ -2355,8 +2967,7 @@ impl Painter<'_> {
         };
         match inset {
             None => {
-                let shape = grown(moved(border_box, layer.x, layer.y), layer.spread);
-                let shape_radii = radii.map(|r| spread_radii(border_box, r, shape, layer.spread));
+                let (shape, shape_radii) = shadow_shape(border_box, radii, layer, layer.spread);
                 let region = grown(shape, 1.5 * layer.blur);
                 for (cell, a) in blurred_shadow(shape, shape_radii, layer.blur, region, false, shade.a) {
                     for piece in outside(cell, border_box) {
@@ -2387,10 +2998,8 @@ impl Painter<'_> {
                 let inner = radii
                     .map(|r| padding_radii(border_box, padding, r))
                     .filter(|r| !r.is_zero());
-                let hole = grown(moved(padding, layer.x, layer.y), -layer.spread);
-                let hole_radii = inner
-                    .map(|r| edge_radii(r, Sides::all(-layer.spread)))
-                    .filter(|r| !r.is_zero());
+                let (hole, hole_radii) = shadow_shape(padding, inner, layer, -layer.spread);
+                let hole_radii = hole_radii.filter(|r| !r.is_zero());
                 let round = inner.map(|radii| Round { rect: padding, radii });
                 for (cell, a) in blurred_shadow(hole, hole_radii, layer.blur, padding, true, shade.a) {
                     let item = DisplayItem::Rect {
@@ -2590,7 +3199,7 @@ impl Painter<'_> {
                     }
                     if let Some((style, i, area)) = image {
                         self.frame = space.frame;
-                        self.round = space.round;
+                        self.take_space(&space);
                         let origin = text_origin(t, space);
                         if let Some(BackgroundSource::Gradient(g)) = style.background_image.at(i) {
                             // Row text is laid out in cell content boxes. Row
@@ -2637,21 +3246,22 @@ impl Painter<'_> {
                             let size = self.text.glyph_size(g.font, glyph_font_size(t, g));
                             if let Some((w, h, top)) = lhtml_text::FixedTextSystem::ink_box(face, g.glyph_id, size) {
                                 let (dx, dy) = glyph_offset(origin.vertical, g);
-                                let ink = LayoutRect::new(
-                                    (origin.point.x + dx).floor(),
-                                    (origin.point.y + dy).round() - top as f32,
-                                    w as f32,
-                                    h as f32,
-                                );
+                                let x = (origin.point.x + dx).floor();
+                                let y = (origin.point.y + dy).round() - top as f32;
                                 let shear = if origin.vertical {
                                     t.vertical_oblique_slope(face)
                                 } else {
                                     0.
                                 };
                                 if let Some(shear) = t.vertical_oblique_transform(shear, origin.point.x) {
+                                    let ink = LayoutRect::new(x, y, w as f32, h as f32);
                                     self.background_image_in_glyph((style, i), area, space, ink, shear);
                                 } else {
-                                    self.background_image(style, i, area, intersect(ink, space.clip), None);
+                                    for part in lhtml_text::FixedTextSystem::ink_rects(face, g.glyph_id, size) {
+                                        let [left, top, w, h] = part.map(|v| v as f32);
+                                        let ink = LayoutRect::new(x + left, y + top, w, h);
+                                        self.background_image(style, i, area, intersect(ink, space.clip), None);
+                                    }
                                 }
                             }
                         }
@@ -2822,34 +3432,27 @@ impl Painter<'_> {
         if b.style.visibility != Visibility::Visible {
             return;
         }
+        if let Some(node) = b.node {
+            // the box itself does not move with what it scrolls
+            let (x, y) = (inside.x + b.scroll_offset.0, inside.y + b.scroll_offset.1);
+            let content = LayoutRect::new(x, y, b.content.width, b.content.height);
+            let transparent = b.style.pointer_events == PointerEvents::None;
+            self.recorder.content(node, inside.around(), content, transparent);
+        }
         let Some(image) = &b.image else {
             return;
         };
-        let area = (b.content.width, b.content.height);
-        let natural = image.svg.map_or((image.width, image.height), |s| s.resolve(area));
-        let (w, h) = match b.style.object_fit {
-            ObjectFit::Fill => area,
-            ObjectFit::Contain => fitted(image, area, false),
-            ObjectFit::Cover => fitted(image, area, true),
-            ObjectFit::None => natural,
-            ObjectFit::ScaleDown => {
-                let (x, y) = fitted(image, area, false);
-                (x.min(natural.0), y.min(natural.1))
-            }
+        let Some(painted) = b.object_paint_rect() else {
+            return;
         };
-        let [x, y] = b.style.object_position;
-        let dx = x.resolve(Some(area.0 - w));
-        let dy = y.resolve(Some(area.1 - h));
+        let area = (b.content.width, b.content.height);
+        let (dx, dy, w, h) = (painted.x, painted.y, painted.width, painted.height);
         // the content draws past the content box only as far as the box's overflow lets it
-        self.round = inside.round;
+        self.take_space(&inside);
         let overflow = self.svg_overflow(b, image, inside, LayoutRect::new(inside.x + dx, inside.y + dy, w, h));
+        let overflows_content = dx < 0. || dy < 0. || dx + w > area.0 || dy + h > area.1;
         let clip = if overflow != [0; 4]
-            || b.style.overflow_not_visible()
-                && (b.style.overflow_clip_margin.margin < 0.
-                    || dx < 0.
-                    || dy < 0.
-                    || dx + w > area.0
-                    || dy + h > area.1)
+            || b.style.overflow_not_visible() && (b.style.overflow_clip_margin.margin < 0. || overflows_content)
         {
             let (ox, oy) = (inside.x - b.content.x, inside.y - b.content.y);
             if let Some(round) = overflow_clip_round(b, ox, oy, b.border_box().translate(ox, oy)) {
@@ -3041,7 +3644,7 @@ impl Painter<'_> {
     /// A text fragment as runs, one per font its glyphs use in a row, none longer than
     /// `MAX_RUN_GLYPHS`.
     fn text_lines(&mut self, t: &TextFragment, space: Space, strike: bool, mask: Option<Color>) {
-        self.round = space.round;
+        self.take_space(&space);
         use lhtml_css::properties::SkipSpaces;
         if t.style.text_decorations.is_empty() {
             return;
@@ -3100,18 +3703,16 @@ impl Painter<'_> {
                                 .and_then(|s| s.chars().next())
                                 .is_some_and(char::is_whitespace));
                     if gap {
-                        if g.x > start {
-                            self.decoration_span(t, space, d, ink, (strike, underline, y, h), start..g.x.min(width));
+                        // css-text-decor-4 §5.4: ink is skipped with a small distance on either side.
+                        let margin = if collision { h } else { 0. };
+                        let end = (g.x - margin).min(width);
+                        if end > start {
+                            self.decoration_span(t, space, d, ink, (strike, underline, y, h), start..end);
                         }
-                        start = (g.x + g.advance).max(start);
+                        start = (g.x + g.advance + margin).max(start);
                     }
                 }
-                let spacing = if skip == SkipSpaces::All && t.style.decoration_end && t.style.decoration_trim == 0. {
-                    t.style.letter_spacing.max(0.)
-                } else {
-                    0.
-                };
-                self.decoration_span(t, space, d, ink, (strike, underline, y, h), start..width - spacing);
+                self.decoration_span(t, space, d, ink, (strike, underline, y, h), start..width);
             }
         }
     }
@@ -3131,7 +3732,7 @@ impl Painter<'_> {
         if advance <= 0. {
             return;
         }
-        let [left, right] = if strike { [0.; 2] } else { d.trim };
+        let [left, right] = d.trim;
         let right_edge = t.rect.width - t.style.decoration_trim;
         let end = if start + advance >= right_edge {
             right_edge - right
@@ -3218,14 +3819,7 @@ impl Painter<'_> {
                                 .and_then(|s| s.split('-').next())
                                 .is_some_and(|lang| ["ja", "ko", "mn"].iter().any(|l| lang.eq_ignore_ascii_case(l))),
                         };
-                // Rotation swaps the axes. In RTL, keep the inline end of
-                // the rotated block anchored to the same physical corner.
-                let shift = if d.rtl {
-                    space.block.width - space.block.height
-                } else {
-                    0.
-                };
-                let along = t.rect.x - shift;
+                let along = t.rect.x;
                 let cross = if strike {
                     (t.font_size - h) * 0.5
                 } else if underline {
@@ -3241,7 +3835,9 @@ impl Painter<'_> {
                 } else {
                     along + start + x
                 };
-                LayoutRect::new(space.x + shift + cross + dy, space.y + inline, h, w)
+                // The em box stands in the middle of the text's part of the column.
+                let em_box = t.rect.y + (t.rect.height - t.font_size) * 0.5;
+                LayoutRect::new(space.x + em_box + cross + dy, space.y + inline, h, w)
             };
             self.add(
                 space.clip,
@@ -3257,9 +3853,21 @@ impl Painter<'_> {
     /// A solid background clipped to text uses the same glyphs, emphasis and
     /// decoration geometry as foreground text, without its shadows or colors.
     fn text_fragment(&mut self, t: &TextFragment, space: Space, mask: Option<Color>) {
-        self.round = space.round;
+        self.take_space(&space);
         self.frame = space.frame;
-        if t.style.visibility != Visibility::Visible || t.glyphs.is_empty() {
+        if t.style.visibility != Visibility::Visible {
+            return;
+        }
+        if mask.is_none()
+            && t.style.pointer_events != PointerEvents::None
+            && let Some(node) = t.node
+        {
+            let at = (space.x, space.y);
+            for (cell, shear) in t.hit_regions(self.text, at) {
+                self.recorder.text(node, space.around(), cell, shear, at);
+            }
+        }
+        if t.glyphs.is_empty() {
             return;
         }
         let origin = text_origin(t, space);
@@ -3289,11 +3897,11 @@ impl Painter<'_> {
                 ..space
             };
             self.text_lines(t, shifted, false, Some(color(shade)));
-            if !self.text_runs(t, space, at, color(shade)) {
+            if !self.text_runs(t, space, at, color(shade), true) {
                 return;
             }
             if let Some(marks) = &t.emphasis
-                && !self.text_runs(marks, space, emphasis_origin(marks, at), color(shade))
+                && !self.text_runs(marks, space, emphasis_origin(marks, at), color(shade), true)
             {
                 return;
             }
@@ -3301,13 +3909,13 @@ impl Painter<'_> {
         }
         self.text_lines(t, space, false, mask);
         let fill = mask.unwrap_or_else(|| color(t.style.resolve_color(t.style.text_fill_color)));
-        if fill.a != 0 && !self.text_runs(t, space, origin, fill) {
+        if fill.a != 0 && !self.text_runs(t, space, origin, fill, mask.is_some()) {
             return;
         }
         if let Some(marks) = &t.emphasis {
             let ink = mask.unwrap_or_else(|| color(t.style.resolve_color(t.style.text_emphasis_color)));
             let at = emphasis_origin(marks, origin);
-            if ink.a != 0 && !self.text_runs(marks, space, at, ink) {
+            if ink.a != 0 && !self.text_runs(marks, space, at, ink, mask.is_some()) {
                 return;
             }
         }
@@ -3316,7 +3924,7 @@ impl Painter<'_> {
 
     /// The glyphs of `t` drawn at `origin` in `ink`, one run per font; `false` once the
     /// glyph budget is spent.
-    fn text_runs(&mut self, t: &TextFragment, space: Space, origin: TextOrigin, ink: Color) -> bool {
+    fn text_runs(&mut self, t: &TextFragment, space: Space, origin: TextOrigin, ink: Color, mask: bool) -> bool {
         let mut start = 0;
         while start < t.glyphs.len() {
             let font = t.glyphs[start].font;
@@ -3337,8 +3945,8 @@ impl Painter<'_> {
                 .filter(|_| origin.vertical)
                 .and_then(|face| t.vertical_oblique_transform(t.vertical_oblique_slope(face), origin.point.x))
                 .map(|transform| transform.0.map(|v| v as f32));
-            // Xiu reserves a 512 x 256 atlas region for page glyphs. The built-in
-            // fixed face has solid rectangular ink, so larger masks can be drawn
+            // Xiu reserves a 512 x 256 atlas region for page glyphs. The ink of the
+            // built-in fixed face is rectangles, so larger masks can be drawn
             // directly, with the same pixel placement and no bitmap allocation.
             const PAGE_GLYPH_HEIGHT: f32 = 256.;
             let oversized = face.filter(|_| size.round() > PAGE_GLYPH_HEIGHT);
@@ -3347,15 +3955,19 @@ impl Painter<'_> {
             {
                 self.glyphs += glyphs.len();
                 for g in glyphs {
-                    if let Some((width, height, top)) = lhtml_text::FixedTextSystem::ink_box(face, g.glyph_id, size) {
-                        let (dx, dy) = glyph_offset(origin.vertical, g);
-                        let x = (origin.point.x + dx).floor();
-                        let y = (origin.point.y + dy).round() - top as f32;
+                    let Some((_, _, top)) = lhtml_text::FixedTextSystem::ink_box(face, g.glyph_id, size) else {
+                        continue;
+                    };
+                    let (dx, dy) = glyph_offset(origin.vertical, g);
+                    let x = (origin.point.x + dx).floor();
+                    let y = (origin.point.y + dy).round() - top as f32;
+                    for part in lhtml_text::FixedTextSystem::ink_rects(face, g.glyph_id, size) {
+                        let [left, top, width, height] = part.map(|v| v as f32);
                         self.draw_in(
                             space.clip,
                             space.round.and(None),
                             DisplayItem::Rect {
-                                rect: Rect::new(px(x), px(y), width as f32, height as f32),
+                                rect: Rect::new(px(x + left), px(y + top), width, height),
                                 color: ink,
                                 radii: None,
                             },
@@ -3374,30 +3986,193 @@ impl Painter<'_> {
                     _ => (t.text.clone(), 0),
                 };
                 self.glyphs += glyphs.len();
-                self.draw_in(
-                    space.clip,
-                    space.round.and(None),
-                    DisplayItem::Text(TextRun {
-                        font: index,
-                        size,
-                        color: ink,
-                        origin: origin.point,
-                        glyphs: glyphs
-                            .iter()
-                            .map(|g| {
-                                let (x, y) = glyph_offset(origin.vertical, g);
-                                Glyph { id: g.glyph_id, x, y }
-                            })
-                            .collect(),
-                        text,
-                        clusters: glyphs.iter().map(|g| g.cluster - base).collect(),
-                    }),
-                    transform,
-                );
+                let run = TextRun {
+                    font: index,
+                    size,
+                    color: ink,
+                    origin: origin.point,
+                    glyphs: glyphs
+                        .iter()
+                        .map(|g| {
+                            let (x, y) = glyph_offset(origin.vertical, g);
+                            Glyph { id: g.glyph_id, x, y }
+                        })
+                        .collect(),
+                    text,
+                    clusters: glyphs.iter().map(|g| g.cluster - base).collect(),
+                };
+                if let Some(face) = self.text.face(font)
+                    && let Some(colors) = &face.color
+                {
+                    let family = colors.family.as_deref().unwrap_or(&face.family);
+                    let palette = GlyphPalette::new(colors, family, &t.style, &t.style.font_palette);
+                    if !self.color_run(run, space, transform, colors, palette, mask) {
+                        return false;
+                    }
+                } else {
+                    self.draw_in(space.clip, space.round.and(None), DisplayItem::Text(run), transform);
+                }
             }
             start = end;
         }
         true
+    }
+
+    // CSS Fonts 4, Color Font Support: paint COLR outlines in order at
+    // the same origin. Composite the glyph before applying text alpha,
+    // including when a layer uses the foreground (palette index 0xffff).
+    fn color_run(
+        &mut self,
+        run: TextRun,
+        space: Space,
+        transform: Option<[f32; 6]>,
+        font: &lhtml_text::ColorFont,
+        palette: GlyphPalette<'_>,
+        mask: bool,
+    ) -> bool {
+        let mut ink = run.color;
+        let opacity = f32::from(ink.a) / 255.;
+        ink.a = 255;
+        // Each logical cluster belongs to its first painted outline.
+        // Visual order may differ from the order of the UTF-8 offsets.
+        let mut offsets = run.clusters.clone();
+        offsets.sort_unstable();
+        offsets.dedup();
+        let mut emitted = vec![false; offsets.len()];
+        for (glyph, cluster) in run.glyphs.iter().zip(&run.clusters) {
+            let at = offsets.binary_search(cluster).expect("cluster from this run");
+            let end = offsets.get(at + 1).map_or(run.text.len(), |v| *v as usize);
+            let layers = font.layers(glyph.id);
+            let count = layers.map_or(1, <[_]>::len);
+            if self.glyphs + count - 1 > MAX_GLYPHS {
+                self.reached(LimitReached::Glyphs);
+                return false;
+            }
+            self.glyphs += count - 1;
+            let group = count > 1 && opacity < 1.;
+            if group && self.layers >= MAX_LAYERS {
+                self.reached(LimitReached::Layers);
+            }
+            let group = group && self.layers < MAX_LAYERS;
+            if !self.open_clip(
+                space.clip,
+                space.round.and(None),
+                count * (1 + 2 * usize::from(transform.is_some())) + 2 * usize::from(group),
+            ) {
+                return false;
+            }
+            if group {
+                self.list.push(DisplayItem::PushStackingContext { z_index: 0, opacity });
+                self.open += 1;
+            }
+            for i in 0..count {
+                let (id, mut color) = match layers {
+                    Some(layers) => (u32::from(layers[i].0), palette.color(layers[i].1, ink)),
+                    None => (glyph.id, ink),
+                };
+                if mask {
+                    color = Color { a: color.a, ..ink };
+                }
+                if !group {
+                    color.a = (f32::from(color.a) * opacity).round() as u8;
+                }
+                // Preserve the logical text once, regardless of layer count.
+                let text = if std::mem::replace(&mut emitted[at], true) {
+                    String::new()
+                } else {
+                    run.text.get(*cluster as usize..end).unwrap_or_default().to_owned()
+                };
+                self.draw_in(
+                    space.clip,
+                    space.round.and(None),
+                    DisplayItem::Text(TextRun {
+                        font: run.font,
+                        size: run.size,
+                        origin: run.origin,
+                        color,
+                        glyphs: vec![Glyph { id, ..*glyph }],
+                        text,
+                        clusters: vec![0],
+                    }),
+                    transform,
+                );
+            }
+            if group {
+                self.list.push(DisplayItem::PopStackingContext);
+                self.open -= 1;
+            }
+        }
+        true
+    }
+}
+
+enum GlyphPalette<'a> {
+    Base(&'a [[u8; 4]], Option<&'a lhtml_css::properties::PaletteValues>),
+    Mix(Box<[Self; 2]>, [f32; 2]),
+}
+
+impl<'a> GlyphPalette<'a> {
+    fn new(
+        font: &'a lhtml_text::ColorFont,
+        family: &str,
+        style: &'a ComputedValues,
+        palette: &lhtml_css::properties::FontPalette,
+    ) -> Self {
+        use lhtml_css::properties::{FontPalette, PaletteBase};
+        let name = match palette {
+            FontPalette::Name(n) => n,
+            FontPalette::Mix(m) => {
+                return Self::Mix(
+                    Box::new([
+                        Self::new(font, family, style, &m.left),
+                        Self::new(font, family, style, &m.right),
+                    ]),
+                    m.weights,
+                );
+            }
+        };
+        let values = style.font_rules.palette(name, family);
+        let base = match name.as_ref() {
+            "light" => PaletteBase::Light,
+            "dark" => PaletteBase::Dark,
+            _ => values.map_or(PaletteBase::Index(0), |v| v.base),
+        };
+        let index = match base {
+            PaletteBase::Light => font.background_palette(false),
+            PaletteBase::Dark => font.background_palette(true),
+            PaletteBase::Index(n) => n as usize,
+        };
+        Self::Base(font.palette(index), values)
+    }
+
+    fn color(&self, index: u16, ink: Color) -> Color {
+        if index == u16::MAX {
+            return ink;
+        }
+        match self {
+            Self::Base(base, values) => {
+                let Some(&[r, g, b, a]) = base.get(usize::from(index)) else {
+                    return ink;
+                };
+                values
+                    .and_then(|v| v.colors.get(&index))
+                    .copied()
+                    .map_or(Color::rgba(r, g, b, a), color)
+            }
+            Self::Mix(pair, [a, b]) => {
+                // CSS Fonts 4 palette-mix interpolates corresponding entries
+                // with the color-mix percentage and premultiplication rules.
+                let rgba = |p: &Self| {
+                    let c = p.color(index, ink);
+                    Rgba::new(c.r, c.g, c.b, c.a)
+                };
+                let sum = a + b;
+                let mut c =
+                    lhtml_css::values::Space::Srgb.mix(Default::default(), rgba(&pair[0]), rgba(&pair[1]), b / sum);
+                c.a = (f32::from(c.a) * (sum / 100.).min(1.)).round() as u8;
+                color(c)
+            }
+        }
     }
 }
 

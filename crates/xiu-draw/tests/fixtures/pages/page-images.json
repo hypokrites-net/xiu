@@ -1,0 +1,404 @@
+{
+  "version": {
+    "major": 0,
+    "minor": 5
+  },
+  "viewport": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "size": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "background": {
+    "r": 0,
+    "g": 0,
+    "b": 0,
+    "a": 0
+  },
+  "fonts": [
+    {
+      "family": "Liminal Fixed",
+      "postscript_name": "LiminalFixed",
+      "weight": 400,
+      "style": "Normal",
+      "stretch": 100.0,
+      "face_index": 0,
+      "fingerprint": "777703b8f71c3da1329e44aa395365d4ac94ae6831b6a51dde5e935b28eaec14",
+      "source": {
+        "Builtin": "fixed"
+      },
+      "variations": [],
+      "synthesis": {
+        "bold": false,
+        "oblique_degrees": 0.0
+      }
+    }
+  ],
+  "images": [
+    {
+      "url": "quadrants.png",
+      "media_type": "image/png",
+      "width": 2,
+      "height": 2,
+      "fingerprint": "efcfb7ebfdf99141da946ee7cfe79ec8d7e602fe27349d1700811c7400eef40c"
+    },
+    {
+      "url": "urn:sha256:9ff7ba71b1db570d308cad6e6b3c4fd7d1035e2eb6dc7fbc22a7929078d1cf46",
+      "media_type": "image/svg+xml",
+      "width": 32,
+      "height": 32,
+      "fingerprint": "9ff7ba71b1db570d308cad6e6b3c4fd7d1035e2eb6dc7fbc22a7929078d1cf46"
+    }
+  ],
+  "items": [
+    {
+      "PushStackingContext": {
+        "z_index": 0,
+        "opacity": 1.0
+      }
+    },
+    {
+      "Border": {
+        "rect": {
+          "x": 6.0,
+          "y": 52.0,
+          "width": 148.0,
+          "height": 26.0
+        },
+        "widths": {
+          "top": 1.0,
+          "right": 1.0,
+          "bottom": 1.0,
+          "left": 1.0
+        },
+        "styles": {
+          "top": "Solid",
+          "right": "Solid",
+          "bottom": "Solid",
+          "left": "Solid"
+        },
+        "colors": {
+          "top": {
+            "r": 128,
+            "g": 128,
+            "b": 128,
+            "a": 255
+          },
+          "right": {
+            "r": 128,
+            "g": 128,
+            "b": 128,
+            "a": 255
+          },
+          "bottom": {
+            "r": 128,
+            "g": 128,
+            "b": 128,
+            "a": 255
+          },
+          "left": {
+            "r": 128,
+            "g": 128,
+            "b": 128,
+            "a": 255
+          }
+        },
+        "radii": null
+      }
+    },
+    {
+      "Image": {
+        "image": 0,
+        "rect": {
+          "x": 6.0,
+          "y": 6.0,
+          "width": 40.0,
+          "height": 40.0
+        },
+        "rendering": "Auto"
+      }
+    },
+    {
+      "PushClip": {
+        "rect": {
+          "x": 54.0,
+          "y": 6.0,
+          "width": 40.0,
+          "height": 40.0
+        },
+        "radii": {
+          "top_left": {
+            "width": 20.0,
+            "height": 20.0
+          },
+          "top_right": {
+            "width": 20.0,
+            "height": 20.0
+          },
+          "bottom_right": {
+            "width": 20.0,
+            "height": 20.0
+          },
+          "bottom_left": {
+            "width": 20.0,
+            "height": 20.0
+          }
+        }
+      }
+    },
+    {
+      "Image": {
+        "image": 0,
+        "rect": {
+          "x": 54.0,
+          "y": 6.0,
+          "width": 40.0,
+          "height": 40.0
+        },
+        "rendering": "Auto"
+      }
+    },
+    "PopClip",
+    {
+      "Text": {
+        "font": 0,
+        "size": 8.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 142.0,
+          "y": 13.4
+        },
+        "glyphs": [
+          {
+            "id": 32,
+            "x": 0.0,
+            "y": 0.0
+          }
+        ],
+        "text": " ",
+        "clusters": [
+          0
+        ]
+      }
+    },
+    {
+      "Image": {
+        "image": 0,
+        "rect": {
+          "x": 68.0,
+          "y": 53.0,
+          "width": 24.0,
+          "height": 24.0
+        },
+        "rendering": "Auto"
+      }
+    },
+    {
+      "Image": {
+        "image": 1,
+        "rect": {
+          "x": 6.0,
+          "y": 84.0,
+          "width": 32.0,
+          "height": 32.0
+        },
+        "rendering": "Auto"
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 8.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 38.0,
+          "y": 91.4
+        },
+        "glyphs": [
+          {
+            "id": 32,
+            "x": 0.0,
+            "y": 0.0
+          }
+        ],
+        "text": " ",
+        "clusters": [
+          0
+        ]
+      }
+    },
+    {
+      "PushClip": {
+        "rect": {
+          "x": 46.0,
+          "y": 84.0,
+          "width": 80.0,
+          "height": 10.0
+        },
+        "radii": null
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 8.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 46.0,
+          "y": 91.4
+        },
+        "glyphs": [
+          {
+            "id": 110,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 111,
+            "x": 8.0,
+            "y": 0.0
+          },
+          {
+            "id": 32,
+            "x": 16.0,
+            "y": 0.0
+          },
+          {
+            "id": 112,
+            "x": 24.0,
+            "y": 0.0
+          },
+          {
+            "id": 105,
+            "x": 32.0,
+            "y": 0.0
+          },
+          {
+            "id": 99,
+            "x": 40.0,
+            "y": 0.0
+          },
+          {
+            "id": 116,
+            "x": 48.0,
+            "y": 0.0
+          },
+          {
+            "id": 117,
+            "x": 56.0,
+            "y": 0.0
+          },
+          {
+            "id": 114,
+            "x": 64.0,
+            "y": 0.0
+          },
+          {
+            "id": 101,
+            "x": 72.0,
+            "y": 0.0
+          }
+        ],
+        "text": "no picture",
+        "clusters": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ]
+      }
+    },
+    "PopClip",
+    {
+      "Text": {
+        "font": 0,
+        "size": 8.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 126.0,
+          "y": 91.4
+        },
+        "glyphs": [
+          {
+            "id": 32,
+            "x": 0.0,
+            "y": 0.0
+          }
+        ],
+        "text": " ",
+        "clusters": [
+          0
+        ]
+      }
+    },
+    {
+      "PushPolygonClip": {
+        "points": [
+          {
+            "x": 122.0,
+            "y": 6.0
+          },
+          {
+            "x": 142.0,
+            "y": 46.0
+          },
+          {
+            "x": 102.0,
+            "y": 46.0
+          }
+        ],
+        "rule": "NonZero",
+        "frame": null
+      }
+    },
+    {
+      "PushStackingContext": {
+        "z_index": 0,
+        "opacity": 1.0
+      }
+    },
+    {
+      "Image": {
+        "image": 0,
+        "rect": {
+          "x": 102.0,
+          "y": 6.0,
+          "width": 40.0,
+          "height": 40.0
+        },
+        "rendering": "Auto"
+      }
+    },
+    "PopStackingContext",
+    "PopPolygonClip",
+    "PopStackingContext"
+  ]
+}

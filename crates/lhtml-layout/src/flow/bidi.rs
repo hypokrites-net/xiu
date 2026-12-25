@@ -31,7 +31,7 @@ pub(super) fn place_inlines(tree: &BoxTree, id: BoxId, lines: &mut [LineFragment
         }
         if crossed {
             let parents = parents.get_or_insert_with(|| inline_parents(tree, id));
-            place_line(children, parents, budget);
+            place_line(children, parents, budget, tree.get(id).style.letter_spacing);
         }
     }
 }
@@ -61,6 +61,7 @@ struct Cluster {
     child: usize,
     glyphs: Range<usize>,
     space: bool,
+    cursive: bool,
 }
 
 #[derive(Default)]
@@ -74,6 +75,7 @@ fn place_line(
     children: &mut Vec<Fragment>,
     parents: &HashMap<NodeId, Option<NodeId>>,
     budget: &mut Budget,
+    spacing: f32,
 ) -> Option<()> {
     let mut owners = Vec::new();
     let mut boxes = HashMap::new();
@@ -88,10 +90,15 @@ fn place_line(
                 if b.margin.left < 0. || b.margin.right < 0. {
                     return None;
                 }
-                origin.get_or_insert(b.margin_box().x - prefix);
+                let gap = if clusters.last().is_some_and(|c: &Cluster| !c.cursive) {
+                    spacing
+                } else {
+                    0.
+                };
+                origin.get_or_insert(b.margin_box().x - prefix - gap);
                 b.node?
             }
-            Fragment::Text(t) if t.emphasis.is_none() && !t.style.text_autospace => {
+            Fragment::Text(t) if t.emphasis.is_none() && t.style.text_autospace == Default::default() => {
                 prefix += t.rect.width;
                 let mut start = 0;
                 for group in t.glyphs.chunk_by(|a, b| a.cluster == b.cluster) {
@@ -109,13 +116,25 @@ fn place_line(
                             advance,
                             child: i,
                             glyphs: start..end,
+                            cursive: t
+                                .text
+                                .get(g.cluster as usize..)
+                                .is_some_and(|s| s.starts_with(lhtml_text::unicode::cursive_letter)),
                             space: collapses_spaces(t.style.white_space)
                                 && t.text.as_bytes().get(g.cluster as usize) == Some(&b' '),
                         });
                     }
                     start = end;
                 }
-                t.node?
+                match t.node {
+                    Some(node) => node,
+                    // the marker of a clamp stands after all inline boxes
+                    None if i + 1 == children.len() => {
+                        owners.push(None);
+                        continue;
+                    }
+                    None => return None,
+                }
             }
             // Positioned subtrees and atomic inlines have independent origins.
             _ => return None,
@@ -137,7 +156,7 @@ fn place_line(
     let last = clusters.iter().rposition(|c| !c.space)?;
     let clusters = &clusters[first..=last];
     let mut pieces = visual_pieces(children, &owners, clusters, budget)?;
-    let edges = place_clusters(children, clusters, &mut pieces, origin?);
+    let edges = place_clusters(children, clusters, &mut pieces, origin?, spacing);
     emit_pieces(children, pieces, &edges);
     Some(())
 }
@@ -190,12 +209,19 @@ fn place_clusters(
     clusters: &[Cluster],
     pieces: &mut [Vec<Piece>],
     mut x: f32,
+    spacing: f32,
 ) -> Vec<(f32, f32)> {
     // Reserve each edge once. At a shared boundary outer boxes come
     // first, so the stored offsets include only their enclosing edges.
     let mut edges = vec![(0., 0.); clusters.len()];
+    // Spacing sits outside the side edges. Each nested visual slice
+    // owns only the gaps strictly inside it.
+    let mut gaps = vec![spacing; clusters.len()];
     for (child, spans) in children.iter().zip(pieces) {
         if let Fragment::Box(b) = child {
+            for span in spans.iter() {
+                gaps[span.clusters.start + 1..span.clusters.end].fill(b.style.letter_spacing);
+            }
             let first = spans.first_mut().unwrap();
             let left = &mut edges[first.clusters.start].0;
             *left += b.margin.left + b.border.left + b.padding.left;
@@ -215,7 +241,10 @@ fn place_clusters(
 
     // Turn the edge advances into physical bounds as the pen moves.
     let mut lefts = vec![f32::INFINITY; children.len()];
-    for (cluster, edge) in clusters.iter().zip(&mut edges) {
+    for (index, (cluster, edge)) in clusters.iter().zip(&mut edges).enumerate() {
+        if index != 0 && !clusters[index - 1].cursive {
+            x += gaps[index];
+        }
         let i = cluster.child;
         let Fragment::Text(t) = &mut children[i] else {
             unreachable!()

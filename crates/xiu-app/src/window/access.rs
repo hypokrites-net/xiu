@@ -59,8 +59,14 @@ pub(crate) enum Key {
     /// Root's line.
     Input,
     Address,
+    /// What the line of an address can be completed to.
+    Suggestions,
+    /// A profile, by its number among all of them.
+    Suggestion(usize),
     NewTab,
     Notice,
+    /// The name of a page that stands in place of a tab.
+    PageName,
     /// A menu, one of its panels, or a question. Never the same for two questions.
     Panel(Panel),
     Words(Panel),

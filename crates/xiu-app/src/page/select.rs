@@ -3,7 +3,7 @@
 //! painting order. It does not tell the end of a run's last glyph, the height of a line, which
 //! runs belong to one paragraph, or that a run is a shadow; what is done instead is said below.
 use lhtml_engine::display_list::{
-    Color, DisplayItem, DisplayList, FontDescriptor, MAX_ITEMS, Rect, TextRun,
+    Color, DisplayItem, DisplayList, FontDescriptor, MAX_ITEMS, Point, Rect, TextRun,
 };
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -57,6 +57,18 @@ fn back([a, b, c, d, e, f]: Matrix, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
     let (x, y) = (x - e, y - f);
     let at = [(d * x - c * y) / area, (a * y - b * x) / area];
     at.iter().all(|v| v.is_finite()).then_some(at)
+}
+
+/// The smallest box with the points in it: text beside a polygon cannot be pointed at, but text in
+/// a corner that the polygon leaves out can.
+fn around(points: &[Point]) -> Rect {
+    let [mut left, mut top] = [f32::INFINITY; 2];
+    let [mut right, mut bottom] = [f32::NEG_INFINITY; 2];
+    for p in points {
+        (left, right) = (left.min(p.x), right.max(p.x));
+        (top, bottom) = (top.min(p.y), bottom.max(p.y));
+    }
+    Rect::new(left, top, right - left, bottom - top)
 }
 
 /// The glyphs of one cluster: where they are from the run's origin, and their text.
@@ -246,7 +258,10 @@ fn lines<'a>(list: &'a DisplayList, widths: &Widths, moved: &[Stuck]) -> Vec<Lin
             }
             DisplayItem::PushClip { rect, .. } => clips.push((matrix, *rect)),
             DisplayItem::PushScrollFrame { clip, .. } => clips.push((matrix, *clip)),
-            DisplayItem::PopClip | DisplayItem::PopScrollFrame => drop(clips.pop()),
+            DisplayItem::PushPolygonClip { points, .. } => clips.push((matrix, around(points))),
+            DisplayItem::PopClip | DisplayItem::PopScrollFrame | DisplayItem::PopPolygonClip => {
+                clips.pop();
+            }
             DisplayItem::Text(run) => {
                 let down = |g: &lhtml_engine::display_list::Glyph| g.y.abs() > run.size;
                 if run.text.is_empty() || run.glyphs.is_empty() || run.glyphs.iter().any(down) {
@@ -489,6 +504,15 @@ mod tests {
         // What a clip hides cannot be pointed at.
         let cut = "<div style='width:60px;height:40px;overflow:hidden'>abcdef</div><p style='margin:0'>under</p>";
         let cut = list(cut);
+        assert_eq!(drawn(&cut, [1., 20.], [59., 20.]).unwrap(), "abc");
+        assert_eq!(drawn(&cut, [61., 20.], [1., 60.]).unwrap(), "und");
+        // Nor what is beside a polygon.
+        let cut =
+            "<div style='height:40px;clip-path:polygon(0 0,60px 0,60px 100%,0 90%)'>abcdef</div>
+            <p style='margin:0'>under</p>";
+        let cut = list(cut);
+        let polygon = |i: &DisplayItem| matches!(i, DisplayItem::PushPolygonClip { .. });
+        assert!(cut.items.iter().any(polygon));
         assert_eq!(drawn(&cut, [1., 20.], [59., 20.]).unwrap(), "abc");
         assert_eq!(drawn(&cut, [61., 20.], [1., 60.]).unwrap(), "und");
     }

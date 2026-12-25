@@ -1,6 +1,8 @@
 //! Fixed metrics without font files. The default face draws a 1em square
-//! with 0.8em ascent and 0.2em descent. Spaces are blank. A test can use smaller cells for generic
-//! families without relying on host fonts.
+//! with 0.8em ascent and 0.2em descent. Spaces are blank. A test can use
+//! smaller cells for generic families without relying on host fonts. Their
+//! boxes have the character's code point cut into them: another letter
+//! looks different, though it reads as none. Marks on a letter are not drawn.
 
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
@@ -92,6 +94,8 @@ pub struct FixedTextSystem {
     substitutes: std::collections::HashMap<String, String>,
     /// The document's web fonts, drawn from their own data.
     web: WebLayer,
+    /// The faces [`install_fonts`](Self::install_fonts) added, under every family name of theirs.
+    installed: Vec<WebFont>,
 }
 
 impl FixedTextSystem {
@@ -102,7 +106,10 @@ impl FixedTextSystem {
             generics: Vec::new(),
             substitutes: Default::default(),
             web: WebLayer::default(),
+            installed: Vec::new(),
             face: FaceInfo {
+                color: None,
+                overrides: Default::default(),
                 id: FontId(0),
                 family: Self::FAMILY.to_string(),
                 postscript_name: "LiminalFixed".to_string(),
@@ -130,13 +137,17 @@ impl FixedTextSystem {
 
     /// Deterministic substitutes for the generic families. At 16px the cells are 8px for
     /// serif (4px word spaces) and 10px for monospace. Sans-serif uses a
-    /// 10px cell with half-width narrow letters and punctuation. The
+    /// 10px cell with half-width narrow letters and punctuation, and stands
+    /// on the line like serif: the usual faces of both kinds have an ascent
+    /// near 0.9em and round to the same 14px. The
     /// built-in fixed face and Ahem stay square.
     pub fn with_generic_metrics() -> Self {
         let mut fixed = Self::with_serif_advance(0.5);
         fixed.add_generic(
             Family::SansSerif,
             FontMetrics {
+                ascent: 14. / 16.,
+                descent: 4. / 16.,
                 zero_advance: Some(10. / 16.),
                 ..METRICS
             },
@@ -148,7 +159,7 @@ impl FixedTextSystem {
                 ..METRICS
             },
         );
-        // The drawer uses solid boxes. Represent a heavier cut by one
+        // The ink fills its box. Represent a heavier cut by one
         // extra pixel of ink and advance at the default 16px size.
         for (name, width) in [
             ("ui-serif", 9.),
@@ -208,6 +219,24 @@ impl FixedTextSystem {
                 fixed.generics.push(local);
             }
         }
+        // Last-resort fallback for missing named families has a bold cut
+        // with the same advances as regular. Keep its own face identity so
+        // disabling synthetic weight never changes that cut on replay.
+        for slanted in [false, true] {
+            let mut fallback = fixed.generics[0].clone();
+            let face = &mut fallback.face;
+            face.weight = 700;
+            face.face_index = 1 + fixed.generics.len() as u32;
+            face.id = FontId(face.face_index);
+            face.family.push_str(" Fallback Bold");
+            face.postscript_name.push_str("FallbackBold");
+            if slanted {
+                face.synthesis.oblique_degrees = FontSynthesis::OBLIQUE_DEGREES;
+                face.family.push_str(" Oblique");
+                face.postscript_name.push_str("Oblique");
+            }
+            fixed.generics.push(fallback);
+        }
         fixed
     }
 
@@ -265,7 +294,8 @@ impl FixedTextSystem {
     }
 
     fn select_face(&mut self, query: &FontQuery, skip_ahem: bool, locale: Option<UiFace>) -> FontId {
-        for family in query.families.iter().chain([&Family::Serif]) {
+        for (index, family) in query.families.iter().chain([&Family::Serif]).enumerate() {
+            let last_resort = index == query.families.len() && index != 0;
             let family = match family {
                 Family::SystemUi if locale.is_none() => &Family::SansSerif,
                 Family::Cursive | Family::Fantasy => &Family::Serif,
@@ -295,12 +325,12 @@ impl FixedTextSystem {
             };
             // With real 400 and 700 cuts CSS searches upward first above
             // 500. Synthetic bold instead uses the backend's 600 threshold.
-            let bold = if named.is_some() {
+            let bold = if named.is_some() || last_resort {
                 query.weight > 500
             } else {
-                query.weight >= 600
+                query.synthesis.weight && query.weight >= 600
             };
-            let slant = query.style != FontStyle::Normal;
+            let slant = query.synthesis.style && query.style != FontStyle::Normal;
             let mut regular = None;
             for g in &self.generics {
                 let matches = if let Some(name) = named {
@@ -313,6 +343,11 @@ impl FixedTextSystem {
                     family == &g.family && (*family != Family::SystemUi || g.locale == locale)
                 };
                 if matches {
+                    // Explicit serif has synthetic bold. The last-resort
+                    // family has its own bold cut at the regular advance.
+                    if g.family == Family::Serif && g.face.weight == 700 && g.face.synthesis.bold == last_resort {
+                        continue;
+                    }
                     if (g.face.weight == 700) == bold && (g.face.synthesis.oblique_degrees != 0.) == slant {
                         return g.face.id;
                     }
@@ -328,7 +363,7 @@ impl FixedTextSystem {
     // Use the same two widths for shaping and rasterization, independently
     // of the host's installed fonts. Keep the vertical metrics unchanged.
     fn cell_width(face: &FaceInfo, c: char, cell: f32) -> f32 {
-        if !face.monospaced && " ijlrtI.,:;!|'\u{a0}-".contains(c) {
+        if !face.monospaced && " ijlrtI.,:;!|'\u{a0}-\u{2010}\u{2011}".contains(c) {
             cell * 0.5
         } else {
             cell
@@ -359,12 +394,39 @@ impl FixedTextSystem {
     /// Outer ink bounds (width, height, ascent in pixels), without allocating a mask.
     pub fn ink_box(face: &FaceInfo, glyph_id: u32, size: f32) -> Option<(u32, u32, i32)> {
         let c = char::from_u32(glyph_id)?;
-        if is_blank(c) || is_zero_width(c) || !size.is_finite() {
+        if is_blank(c) || crate::unicode::zero_width_control(c) || !size.is_finite() {
             return None;
         }
         let height = size.round() as u32;
         let width = Self::cell_width(face, c, size).round() as u32;
         (width > 0 && height > 0).then_some((width, height, (METRICS.ascent * size).round() as i32))
+    }
+
+    /// The ink itself as rectangles (x, y, width, height) from the top left of its [`ink_box`](Self::ink_box):
+    /// the whole box in the square face, which stands for Ahem, whose letters are all alike.
+    pub fn ink_rects(face: &FaceInfo, glyph_id: u32, size: f32) -> Vec<[u32; 4]> {
+        match Self::ink_box(face, glyph_id, size) {
+            None => Vec::new(),
+            Some((width, height, _)) if face.face_index == 0 => vec![[0, 0, width, height]],
+            Some((width, height, _)) => engraved(
+                width,
+                height,
+                match glyph_id {
+                    // Text fonts draw the three hyphens alike.
+                    0x2010 | 0x2011 => u32::from('-'),
+                    _ => glyph_id,
+                },
+            ),
+        }
+    }
+
+    /// Adds font files as if they were installed on the machine: documents reach their faces by
+    /// family name, without a rule of their own.
+    #[cfg(feature = "cosmic")]
+    pub fn install_fonts(&mut self, files: impl IntoIterator<Item = Vec<u8>>) {
+        self.installed
+            .extend(files.into_iter().flat_map(crate::cosmic::installed_faces));
+        self.set_web_fonts(&[]);
     }
 
     fn face_metrics(&self, font: FontId) -> Option<FontMetrics> {
@@ -411,13 +473,77 @@ fn fixed_glyph(c: char) -> u32 {
     }
 }
 
-/// White-space processing handles tab, LF and CR.
-fn is_zero_width(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r')
-        || matches!(
-            c,
-            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
-        )
+/// The character that stands for `c` in text from right to left (UAX #9 L4), of the common mirrored pairs.
+fn mirrored(c: char) -> char {
+    const PAIRS: &str = "()<>[]{}«»‹›≤≥≪≫⁅⁆⁽⁾₍₎⟨⟩⟪⟫〈〉《》「」『』【】〔〕（）＜＞［］｛｝｢｣";
+    let at = PAIRS.chars().position(|p| p == c);
+    at.and_then(|at| PAIRS.chars().nth(at ^ 1)).unwrap_or(c)
+}
+
+/// Parts of a run, in the order of its text, laid end to end in visual order.
+fn end_to_end(mut parts: Vec<ShapedRun>, direction: Direction) -> ShapedRun {
+    if direction == Direction::Rtl {
+        parts.reverse();
+    }
+    let mut run = ShapedRun {
+        direction,
+        ..ShapedRun::default()
+    };
+    for part in parts {
+        let x = run.width;
+        run.glyphs.extend(part.glyphs.into_iter().map(|mut g| {
+            g.x += x;
+            g
+        }));
+        run.width += part.width;
+        run.ascent = run.ascent.max(part.ascent);
+        run.descent = run.descent.max(part.descent);
+    }
+    run
+}
+
+/// The box of a character as rectangles (x, y, width, height), with its code point cut into it, so that
+/// letters differ to the eye. The outermost pixels stay, and with them the ink bounds. The 21 bits of
+/// a code point stand in 5 rows of 5, or 7 rows of 3 in a narrow box; a box too small for either folds
+/// them into the cells it has.
+fn engraved(width: u32, height: u32, code: u32) -> Vec<[u32; 4]> {
+    let (across, down) = (width.saturating_sub(2), height.saturating_sub(2));
+    let (columns, rows) = [(5, 5), (3, 7)]
+        .into_iter()
+        .find(|&(columns, rows)| columns <= across && rows <= down)
+        .unwrap_or((across.min(5), down.min(5)));
+    let cells = columns * rows;
+    if cells == 0 {
+        return vec![[0, 0, width, height]];
+    }
+    let cut = (0..21)
+        .filter(|bit| code >> bit & 1 != 0)
+        .fold(0u32, |cut, bit| cut ^ 1 << (bit % cells));
+    let side = (across / columns).min(down / rows);
+    let (left, top) = ((width - columns * side) / 2, (height - rows * side) / 2);
+    // the holes of each row of cells between two whole rows, then what is left between them
+    let mut bands = vec![(0, Vec::new())];
+    for row in 0..rows {
+        let holes: Vec<_> = (0..columns)
+            .filter(|column| cut >> (row * columns + column) & 1 != 0)
+            .map(|column| (left + column * side, left + (column + 1) * side))
+            .collect();
+        bands.push((top + row * side, holes));
+    }
+    bands.push((top + rows * side, Vec::new()));
+    bands.dedup_by(|next, band| next.1 == band.1);
+    let mut rects = Vec::new();
+    for (i, (y, holes)) in bands.iter().enumerate() {
+        let bottom = bands.get(i + 1).map_or(height, |next| next.0);
+        let mut x = 0;
+        for &(start, end) in holes.iter().chain([&(width, width)]) {
+            if start > x {
+                rects.push([x, *y, start - x, bottom - y]);
+            }
+            x = end;
+        }
+    }
+    rects
 }
 
 impl TextSystem for FixedTextSystem {
@@ -452,7 +578,14 @@ impl TextSystem for FixedTextSystem {
     }
 
     fn set_web_fonts(&mut self, fonts: &[WebFont]) {
-        self.web.set(fonts);
+        if self.installed.is_empty() {
+            return self.web.set(fonts);
+        }
+        // a rule of the document hides the installed family of its name (css-fonts-4 §4.2)
+        let hidden = |face: &&WebFont| fonts.iter().any(|f| f.family == face.family);
+        let installed = self.installed.iter().filter(|face| !hidden(face));
+        let all: Vec<_> = fonts.iter().chain(installed).cloned().collect();
+        self.web.set(&all);
     }
 
     fn face_by_fingerprint(&mut self, fingerprint: &[u8; 32], face_index: u32) -> Option<FontId> {
@@ -465,7 +598,8 @@ impl TextSystem for FixedTextSystem {
         }
         let c = char::from_u32(glyph_id)?;
         let scale = self.glyph_size(font, 1.);
-        (!is_blank(c) && !is_zero_width(c)).then_some((-METRICS.ascent * scale, METRICS.descent * scale))
+        (!is_blank(c) && !crate::unicode::zero_width_control(c))
+            .then_some((-METRICS.ascent * scale, METRICS.descent * scale))
     }
 
     fn match_font(&mut self, query: &FontQuery) -> Option<FontId> {
@@ -501,7 +635,8 @@ impl TextSystem for FixedTextSystem {
         // Use the same em fraction as Cosmic's outline emboldening.
         // Snap the expansion to whole pixels so subpixel growth cannot
         // shift the rounded baseline of an otherwise unchanged square.
-        let extra = if generic.face.synthesis.bold {
+        // The fallback serif bold cut also retains the regular advance.
+        let extra = if generic.face.synthesis.bold || generic.family == Family::Serif && generic.face.weight == 700 {
             (size / 48.).round()
         } else {
             0.
@@ -510,17 +645,12 @@ impl TextSystem for FixedTextSystem {
     }
 
     fn shape(&mut self, request: &ShapeRequest<'_>) -> ShapedRun {
-        if self.web.is_active()
-            && request
-                .font
-                .families
-                .iter()
-                .any(|f| matches!(f, Family::Named(n) if self.web.has_family(n)))
-        {
-            return self.shape_mixed(request);
+        let turns = request.direction == Direction::Rtl || !request.text.is_ascii();
+        if turns && request.text.contains(|c| mirrored(c) != c) {
+            self.shape_mirrored(request)
+        } else {
+            self.shape_run(request)
         }
-        let font = self.select(request.font);
-        self.shape_fixed(request, font)
     }
 
     fn add_font_data(&mut self, _data: Vec<u8>) -> Vec<FontId> {
@@ -537,6 +667,55 @@ impl TextSystem for FixedTextSystem {
 }
 
 impl FixedTextSystem {
+    /// Shapes each mirrored character apart, in the direction of its level (UAX #9 L4). The level
+    /// comes from the whole run, which later goes to several fonts in pieces.
+    fn shape_mirrored(&mut self, request: &ShapeRequest<'_>) -> ShapedRun {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for run in crate::unicode::bidi_runs(request.text, Some(request.direction)) {
+            let direction = run.direction();
+            for (offset, cluster) in request.text[run.range.clone()].grapheme_indices(true) {
+                if !cluster.starts_with(|c| mirrored(c) != c) {
+                    continue;
+                }
+                let at = run.range.start + offset;
+                if start < at {
+                    ranges.push((start..at, request.direction));
+                }
+                start = at + cluster.len();
+                ranges.push((at..start, direction));
+            }
+        }
+        if start < request.text.len() {
+            ranges.push((start..request.text.len(), request.direction));
+        }
+        let shape = |(range, direction): (std::ops::Range<usize>, Direction)| {
+            let start = range.start as u32;
+            let mut part = self.shape_run(&ShapeRequest {
+                direction,
+                ..request.part(range)
+            });
+            part.glyphs.iter_mut().for_each(|g| g.cluster += start);
+            part
+        };
+        let parts = ranges.into_iter().map(shape).collect();
+        end_to_end(parts, request.direction)
+    }
+
+    fn shape_run(&mut self, request: &ShapeRequest<'_>) -> ShapedRun {
+        if self.web.is_active()
+            && request
+                .font
+                .families
+                .iter()
+                .any(|f| matches!(f, Family::Named(n) if self.web.has_family(n)))
+        {
+            return self.shape_mixed(request);
+        }
+        let font = self.select(request.font);
+        self.shape_fixed_variants(request, font)
+    }
+
     /// Shapes a run naming a web family: each cluster goes to the first family that has a
     /// glyph for it (a web face whose `unicode-range` and character map take it in), and each
     /// stretch of clusters on one choice is shaped on its own, then laid end to end in visual
@@ -544,7 +723,7 @@ impl FixedTextSystem {
     fn shape_mixed(&mut self, request: &ShapeRequest<'_>) -> ShapedRun {
         #[derive(Clone, Copy, PartialEq)]
         enum Pick {
-            Web(FontId),
+            Web((FontId, usize)),
             Fixed(usize),
         }
         let families = &request.font.families;
@@ -553,11 +732,20 @@ impl FixedTextSystem {
             let Some(c) = cluster.chars().next() else {
                 continue;
             };
+            let selector = cluster.chars().nth(1).filter(|c| matches!(c, '\u{fe0e}' | '\u{fe0f}'));
+            let mut fallback = None;
             let mut pick = Pick::Fixed(families.len());
             for (i, family) in families.iter().enumerate() {
                 match family {
                     Family::Named(name) if self.web.has_family(name) => {
                         if let Some(font) = self.web.char_font(name, request.font, c) {
+                            if let Some(selector) = selector
+                                && !self.web.supports_presentation(font.1, c, selector)
+                            {
+                                fallback.get_or_insert(Pick::Web(font));
+                                continue;
+                            }
+                            fallback = None;
                             pick = Pick::Web(font);
                             break;
                         }
@@ -569,6 +757,7 @@ impl FixedTextSystem {
                     }
                 }
             }
+            let pick = fallback.unwrap_or(pick);
             match segments.last_mut() {
                 Some((last, _, end)) if *last == pick => *end = offset + cluster.len(),
                 _ => segments.push((pick, offset, offset + cluster.len())),
@@ -583,11 +772,11 @@ impl FixedTextSystem {
         };
         let mut parts = Vec::with_capacity(segments.len());
         for (pick, start, end) in segments {
-            let text = &request.text[start..end];
+            let piece = request.part(start..end);
             let mut part = match pick {
-                Pick::Web(font) => {
+                Pick::Web((font, index)) => {
                     let size = segment_size(self, font);
-                    self.web.shape(font, &ShapeRequest { text, size, ..*request })
+                    self.web.shape(font, index, &ShapeRequest { size, ..piece })
                 }
                 Pick::Fixed(i) => {
                     // later web families are not the fixed squares' to draw
@@ -601,12 +790,11 @@ impl FixedTextSystem {
                     };
                     let font = self.select(&query);
                     let size = segment_size(self, font);
-                    self.shape_fixed(
+                    self.shape_fixed_variants(
                         &ShapeRequest {
-                            text,
                             font: &query,
                             size,
-                            ..*request
+                            ..piece
                         },
                         font,
                     )
@@ -617,23 +805,7 @@ impl FixedTextSystem {
             }
             parts.push(part);
         }
-        if request.direction == Direction::Rtl {
-            parts.reverse();
-        }
-        let mut run = ShapedRun {
-            direction: request.direction,
-            ..ShapedRun::default()
-        };
-        for part in parts {
-            let x = run.width;
-            run.glyphs.extend(part.glyphs.into_iter().map(|mut g| {
-                g.x += x;
-                g
-            }));
-            run.width += part.width;
-            run.ascent = run.ascent.max(part.ascent);
-            run.descent = run.descent.max(part.descent);
-        }
+        let mut run = end_to_end(parts, request.direction);
         // As in shape_fixed, the first available face controls the run's
         // line metrics. Fallback glyphs can overhang that line. In particular,
         // half-size ruby and emphasis use the same strut when a mark falls back.
@@ -661,6 +833,10 @@ impl FixedTextSystem {
                 target.eq_ignore_ascii_case(&g.face.family)
                     || matches!(&g.family, Family::Named(n) if target.eq_ignore_ascii_case(n))
             })
+    }
+
+    fn shape_fixed_variants(&mut self, request: &ShapeRequest<'_>, font: FontId) -> ShapedRun {
+        crate::variants::shape(request, |_| false, |r| self.shape_fixed(r, font))
     }
 
     fn shape_fixed(&mut self, request: &ShapeRequest<'_>, font: FontId) -> ShapedRun {
@@ -705,7 +881,7 @@ impl FixedTextSystem {
                 Some(adjust) if font != primary => self.metrics(font).map_or(size, |m| adjust.size_for(&m)),
                 _ => size,
             };
-            let advance = if is_zero_width(first) {
+            let advance = if crate::unicode::zero_width_control(first) {
                 0.0
             } else {
                 // Only a different cut changes cell metrics. Splitting a
@@ -721,7 +897,11 @@ impl FixedTextSystem {
             };
             glyphs.push(ShapedGlyph {
                 font,
-                glyph_id: fixed_glyph(first),
+                glyph_id: fixed_glyph(match request.direction {
+                    // shape_mirrored gave it the direction of its level
+                    Direction::Rtl => mirrored(first),
+                    Direction::Ltr => first,
+                }),
                 cluster: offset as u32,
                 x,
                 y: 0.0,
@@ -767,25 +947,23 @@ impl GlyphRasterizer for FixedTextSystem {
         if is_web(font) {
             return self.web.rasterize(font, glyph_id, size, subpixel);
         }
-        let (width, height, top) = Self::ink_box(self.face(font)?, glyph_id, size)?;
+        let face = self.face(font)?;
+        let (width, height, top) = Self::ink_box(face, glyph_id, size)?;
         // a mask past u32's pixel count is not drawn (the multiply would overflow)
         let pixels = width.checked_mul(height)?;
-        let mut mask = vec![255; pixels as usize];
-        // Give generic Unicode fallback boxes a code point signature. Keep
-        // the border solid so ink bounds and advances stay unchanged. The
-        // named square face (including Ahem) and ASCII stay solid throughout.
-        if font != self.face.id && glyph_id > 0x7f && width >= 7 && height >= 7 {
-            // A centered 5x5 grid fits all 21 bits of a Unicode scalar.
-            let start = (height - 5) / 2 * width + (width - 5) / 2;
-            for bit in 0..21 {
-                if glyph_id & (1 << bit) != 0 {
-                    mask[(start + bit / 5 * width + bit % 5) as usize] = 0;
-                }
+        let mut mask = vec![0; pixels as usize];
+        for [x, y, across, down] in Self::ink_rects(face, glyph_id, size) {
+            for row in mask
+                .chunks_exact_mut(width as usize)
+                .skip(y as usize)
+                .take(down as usize)
+            {
+                row[x as usize..(x + across) as usize].fill(255);
             }
         }
         let mut left = 0;
         let mut stride = width;
-        let angle = self.face(font)?.synthesis.oblique_degrees;
+        let angle = face.synthesis.oblique_degrees;
         if angle != 0. {
             // Shift each scanline about the baseline without changing advances.
             let slope = angle.to_radians().tan();

@@ -125,6 +125,7 @@ impl Profiles {
             "line-height" => p.style.line_height.to_string(),
             "letter-spacing" => p.style.letter_spacing.to_string(),
             "padding" => p.style.padding.to_string(),
+            "opacity" => or_none(&p.opacity.map(|n| n.to_string()).unwrap_or_default()),
             "default" => self.default.clone(),
             "startup" => or_none(&self.startup.join(",")),
             _ => return None,

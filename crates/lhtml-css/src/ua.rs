@@ -5,8 +5,9 @@
 //! The user agent style sheet: the HTML standard's Rendering section (15), as far as the
 //! registry's properties reach.
 //!
-//! The standard writes it with logical properties (`margin-block`, `padding-inline-start`);
-//! they are written here as the physical properties they are in horizontal, left-to-right text.
+//! The standard writes it with logical properties (`margin-block`, `padding-inline-start`), and
+//! so do the rules here. Rules for properties the registry does not have yet
+//! (lists' markers, form controls, ruby) are added with those properties.
 
 use std::sync::OnceLock;
 
@@ -46,7 +47,8 @@ pub(crate) fn base_select_style() -> &'static DeclarationBlock {
     static STYLE: OnceLock<DeclarationBlock> = OnceLock::new();
     STYLE.get_or_init(|| {
         parse_style_attribute(
-            "background-color: transparent; border-color: currentColor; border-radius: 0.5em;
+            "color: inherit; line-height: inherit; white-space: normal; text-indent: inherit;
+             background-color: transparent; border-color: currentColor; border-radius: 0.5em;
              padding-block: 0.25em; padding-inline: 0.5em; min-width: 24px; min-height: 24px;
              display: inline-flex; gap: 0.5em",
             QuirksMode::NoQuirks,
@@ -60,7 +62,12 @@ pub const UA_STYLESHEET: &str = r#"
 @namespace svg url(http://www.w3.org/2000/svg);
 svg|style, svg|script, svg|title, svg|desc, svg|metadata { display: none; }
 
-bdi, [dir=rtl i], [dir=ltr i], [dir=auto i] { unicode-bidi: isolate; }
+address, blockquote, center, dialog, div, figure, figcaption, footer, form,
+header, hr, legend, listing, main, p, plaintext, pre, search, xmp, article,
+aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section, table, caption,
+colgroup, col, thead, tbody, tfoot, tr, td, th, dir, dd, dl, dt, menu,
+ol, ul, li, bdi, output, [dir=rtl i], [dir=ltr i], [dir=auto i] { unicode-bidi: isolate; }
+bdo, bdo[dir] { unicode-bidi: isolate-override; }
 [dir=rtl i] { direction: rtl; }
 [dir=ltr i], [dir=auto i]:dir(ltr), bdi:dir(ltr) { direction: ltr; }
 [dir=auto i]:dir(rtl), bdi:dir(rtl) { direction: rtl; }
@@ -86,9 +93,9 @@ header, hr, legend, listing, main, p, plaintext, pre, search, xmp {
   display: block;
 }
 blockquote, figure, listing, p, plaintext, pre, xmp {
-  margin-top: 1em; margin-bottom: 1em;
+  margin-block: 1em;
 }
-blockquote, figure { margin-left: 40px; margin-right: 40px; }
+blockquote, figure { margin-inline: 40px; }
 address { font-style: italic; }
 listing, plaintext, pre, xmp {
   font-family: monospace; white-space: pre;
@@ -98,14 +105,20 @@ dialog {
   border-style: solid; border-width: 1px; padding: 1em;
   background-color: white; color: black;
 }
+[popover]:not(:popover-open):not(dialog[open]) { display: none; }
+[popover] {
+  position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto;
+  border: solid; padding: 0.25em; overflow: auto; color: black; background-color: white;
+}
 center { text-align: center; }
+marquee { display: inline-block; overflow: hidden; }
 
 /* 15.4.1 Embedded content: replaced elements clip their content at the content box */
 img, video, canvas, iframe, embed, object {
   overflow: clip; overflow-clip-margin: content-box;
 }
 /* SVG 2 §5.2 user agent style: an svg element in the document clips at its viewport */
-svg|svg:not(:root) { overflow: clip; overflow-clip-margin: content-box; }
+svg|svg:not(:root) { overflow: hidden; overflow-clip-margin: content-box; }
 /* css-transforms-1 §5: elements inside an SVG transform about its origin, not their center */
 svg|*:not(svg|svg), svg|*:not(svg|foreignObject) > svg|svg { transform-origin: 0 0; }
 
@@ -136,22 +149,22 @@ wbr { display: inline; }
 article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section {
   display: block;
 }
-h1 { margin-top: 0.67em; margin-bottom: 0.67em; font-size: 2.00em; font-weight: bold; }
-h2 { margin-top: 0.83em; margin-bottom: 0.83em; font-size: 1.50em; font-weight: bold; }
-h3 { margin-top: 1.00em; margin-bottom: 1.00em; font-size: 1.17em; font-weight: bold; }
-h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-size: 1.00em; font-weight: bold; }
-h5 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; font-weight: bold; }
-h6 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; font-weight: bold; }
+h1 { margin-block: 0.67em; font-size: 2.00em; font-weight: bold; }
+h2 { margin-block: 0.83em; font-size: 1.50em; font-weight: bold; }
+h3 { margin-block: 1.00em; font-size: 1.17em; font-weight: bold; }
+h4 { margin-block: 1.33em; font-size: 1.00em; font-weight: bold; }
+h5 { margin-block: 1.67em; font-size: 0.83em; font-weight: bold; }
+h6 { margin-block: 2.33em; font-size: 0.67em; font-weight: bold; }
 
 /* 15.3.7 Lists */
 dir, dd, dl, dt, menu, ol, ul { display: block; }
 li { display: list-item; text-align: match-parent; }
 ol, ul, menu, dir { list-style-type: disc; }
 ol { list-style-type: decimal; }
-dir, dl, menu, ol, ul { margin-top: 1em; margin-bottom: 1em; }
-:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-top: 0; margin-bottom: 0; }
-dd { margin-left: 40px; }
-dir, menu, ol, ul { padding-left: 40px; }
+dir, dl, menu, ol, ul { margin-block: 1em; }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-block: 0; }
+dd { margin-inline-start: 40px; }
+dir, menu, ol, ul { padding-inline-start: 40px; }
 
 /* 15.3.8 Tables */
 table { display: table; }
@@ -192,14 +205,18 @@ table[rules=all i] > :is(thead, tbody, tfoot) > tr > :is(td, th) {
 }
 
 /* 15.3.10 Form controls; 15.5 their widgets (the inside is the engine's text) */
-input, select, button, textarea { display: inline-block; }
+input, select, button, textarea {
+  display: inline-block;
+  letter-spacing: initial; word-spacing: initial; text-transform: initial; text-shadow: initial;
+}
 [tabindex]:focus-visible:not(input, select, button, textarea) { outline: 1px solid #3778d2 }
 input, select, textarea { white-space: pre; color: black; background-color: white; border: 2px inset #767676; padding: 1px 2px; text-indent: initial; }
 input { overflow-x: clip; }
 input[type=range i] { overflow: visible; }
 input[type=image i], input[type=submit i], input[type=reset i], input[type=button i] { overflow: clip; }
 input[type=image i] { border: none; padding: 0; background-color: transparent; white-space: normal; }
-textarea { white-space: pre-wrap; overflow-wrap: break-word; }
+textarea { white-space: pre-wrap; overflow-wrap: break-word; overflow: auto; }
+textarea[wrap=off i] { white-space: pre; }
 select { border: 1px solid #767676; padding: 0; box-sizing: border-box; line-height: normal; }
 select::picker-icon { content: "\25be"; display: block; margin-inline-start: auto; }
 /* 15.5.15 A list box shows its options' boxes, one row each (a drop-down box shows text only) */
@@ -226,24 +243,34 @@ button, input[type=submit i], input[type=reset i], input[type=button i] { box-si
 /* css-overflow-5 §2: scroll buttons look like buttons */
 *::scroll-button(*) { display: inline-block; box-sizing: border-box; border: 2px outset #767676; background-color: #efefef; color: black; padding: 1px 6px; text-align: center; text-indent: initial; align-content: center; }
 
+/* Open UI, Interest Invokers. There is no such button until the author gives it `content`. */
+[interestfor]::interest-button {
+  display: inline-block; box-sizing: border-box; vertical-align: middle;
+  min-inline-size: 24px; min-block-size: max(24px, 1lh); padding-inline: 0.25em;
+  border: 1px solid color-mix(currentColor 50%, transparent); border-radius: 4px;
+  color: ButtonText; background-color: ButtonFace; cursor: help;
+  line-height: normal; text-indent: initial; text-transform: initial;
+  text-align: center; align-content: center;
+}
+
 /* 15.3.11 The hr element */
 hr[color], hr[noshade] { border-style: solid; }
 hr {
   color: gray;
   border-style: inset;
   border-width: 1px;
-  margin: 0.5em auto;
+  margin-block: 0.5em; margin-inline: auto;
   overflow: hidden;
 }
 
 /* 15.3.12 The fieldset and legend elements */
 fieldset {
   display: block;
-  margin-left: 2px; margin-right: 2px;
+  margin-inline: 2px;
   border: groove 2px ThreeDFace;
   padding: 0.35em 0.75em 0.625em;
 }
-legend { padding-left: 2px; padding-right: 2px; }
+legend { padding-inline: 2px; }
 
 /* 15.3.13 The details and summary elements */
 details, summary { display: block; }
@@ -273,7 +300,7 @@ body { margin: 8px; }
 
 /// The rules the standard adds in quirks mode (15.3.3, 15.3.8).
 pub const QUIRKS_STYLESHEET: &str = r#"
-form { margin-bottom: 1em; }
+form { margin-block-end: 1em; }
 li:not(ol li, ul li, menu li, dir li) { list-style-position: inside; }
 table {
   font-weight: initial;

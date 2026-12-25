@@ -1,4 +1,4 @@
-"""Tests of remove_marks.py, check_public_tree.py and the comments of copy_renderer.py.
+"""Tests of remove_marks.py and check_public_tree.py.
 
     python -m unittest discover -s tools
 
@@ -6,7 +6,6 @@ What the tools look for is put together here from parts, so that this file has n
 """
 
 import io
-import json
 import pathlib
 import shutil
 import subprocess
@@ -21,7 +20,6 @@ TOOLS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 
 import check_public_tree  # noqa: E402
-import copy_renderer  # noqa: E402
 import remove_marks  # noqa: E402
 
 TASK = "T" + "1234"
@@ -307,48 +305,6 @@ class PublicTree(Folder):
         self.put("target/debug/a.log", TASK)
         self.put("tools/__pycache__/a.pyc", TASK)
         self.assertEqual(self.found(), [])
-
-
-class CopiedComments(unittest.TestCase):
-    """The comments of the copied crates that are written anew here."""
-
-    THEIRS = '// One.\n// Two (of a plan).\nfn a() -> &\'static str {\n    "x" // three\n}\n'
-    OURS = '// One.\n// Two,\n// in more words.\nfn a() -> &\'static str {\n    "x" // four\n}\n'
-
-    def test_what_is_recorded_makes_the_same_file(self):
-        changes = copy_renderer.changed_comments(self.THEIRS, self.OURS, "a.rs")
-        self.assertEqual([c["line"] for c in changes], [2, 4])
-        self.assertNotIn("of a plan", json.dumps(changes))
-        self.assertEqual(copy_renderer.with_our_comments(self.THEIRS, changes, "a.rs"), self.OURS)
-
-    def test_another_comment_is_not_replaced(self):
-        changes = copy_renderer.changed_comments(self.THEIRS, self.OURS, "a.rs")
-        with self.assertRaisesRegex(copy_renderer.Unknown, "a.rs:2: not the comment"):
-            copy_renderer.with_our_comments(self.THEIRS.replace("Two", "Three"), changes, "a.rs")
-
-    def test_program_text_is_never_changed(self):
-        ours = self.OURS.replace('"x"', '"y"')
-        with self.assertRaisesRegex(copy_renderer.Unknown, "more than its comments"):
-            copy_renderer.changed_comments(self.THEIRS, ours, "a.rs")
-        change = {"line": 4, "lines": 1, "was": copy_renderer.mark(['    "x" // three']), "now": ['    "y"']}
-        with self.assertRaisesRegex(copy_renderer.Unknown, "changes more than comments"):
-            copy_renderer.with_our_comments(self.THEIRS, [change], "a.rs")
-
-    def test_what_an_older_rust_does_not_know_is_replaced_once(self):
-        for place, theirs, ours in copy_renderer.OLDER_RUST:
-            with self.subTest(place):
-                self.assertEqual(copy_renderer.for_older_rust(f"a\n{theirs}b\n", theirs, ours, place), f"a\n{ours}b\n")
-                kept = (copy_renderer.CRATES / place).read_text("utf-8")
-                self.assertTrue(ours in kept and theirs not in kept)
-                for text in ["a\n", theirs * 2]:
-                    with self.assertRaisesRegex(copy_renderer.Unknown, "not there once"):
-                        copy_renderer.for_older_rust(text, theirs, ours, place)
-
-    def test_the_renderers_own_name_is_replaced(self):
-        own = "a-b-" + "html"
-        self.assertEqual(copy_renderer.with_our_name(f'name("{own} engine")'), 'name("page renderer engine")')
-        self.assertEqual(copy_renderer.with_our_name(f"{own}'s layout"), "The page renderer's layout")
-        self.assertEqual(copy_renderer.with_our_name("shade" + "_0_1_2(x)"), "plain_shade(x)")
 
 
 if __name__ == "__main__":

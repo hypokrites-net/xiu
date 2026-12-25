@@ -1,6 +1,7 @@
 //! What a page says to a screen reader. The engine has two lists: the regions of what can be used,
 //! and the text, links and fields in reading order. This is one list of both, each thing once.
 use super::input::Interactive;
+use super::places::in_menu;
 use super::*;
 use lhtml_engine::{ReadingKind, display_list::Rect};
 use std::collections::HashSet;
@@ -204,9 +205,11 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
             .collect();
         let rank = |node: u32| order.get(&node).copied().unwrap_or(usize::MAX);
         let mut seen = HashSet::new();
-        let mut regions = self
-            .regions()
-            .iter()
+        // Where one covers another the engine lists them as they are painted. An open menu is last.
+        let mut regions: Vec<_> = self.regions().iter().collect();
+        regions.sort_by_key(|r| (in_menu(r), rank(r.node)));
+        let mut regions = regions
+            .into_iter()
             .map(|r| r.node)
             .filter(|&n| seen.insert(n))
             .peekable();

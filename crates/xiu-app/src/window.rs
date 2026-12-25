@@ -94,6 +94,7 @@ mod programs;
 mod ring;
 mod row;
 mod scene_input;
+mod see_through;
 mod tabs;
 mod viewer;
 mod visuals;
@@ -124,6 +125,8 @@ pub(crate) struct Surfaces {
     message: Option<String>,
     page_name: Option<String>,
     page_notice: Option<String>,
+    /// What a key just changed, and until when that stands in the bottom line.
+    sign: Option<(String, u64)>,
     address: Option<address::Address>,
     pub(crate) front: Front,
     /// The tab a frame is being prepared from; still set afterwards when that panicked.
@@ -349,6 +352,7 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     unopened: viewer::Unopened,
     html: html::Html,
     renderer: Option<Renderer>,
+    ground: see_through::Ground,
     scene: Scene,
     motion: SceneMotion,
     file_drop: file_drop::FileDrop,
@@ -453,6 +457,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             unopened: Default::default(),
             html: html::Html::default(),
             renderer: None,
+            ground: Default::default(),
             scene: Scene::default(),
             motion: SceneMotion::default(),
             file_drop: file_drop::FileDrop::default(),
@@ -692,6 +697,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     renderer.set_schemes(crate::schemes::compiled());
                     renderer.scheme_refresh(self.refresh.seconds());
                     renderer.set_tab_bars(true);
+                    if let Some(shell) = &self.shell {
+                        renderer.set_row_at(shell.row_at());
+                    }
                     renderer
                 })
         });
@@ -742,6 +750,17 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .with_min_inner_size(LogicalSize::new(min_w, min_h));
         #[cfg(target_os = "linux")]
         let attributes = os::linux::identify(attributes, self.backend);
+        // An X window is made with alpha only when something kept asks for it; it cannot get it
+        // later, and is told so then.
+        #[cfg(target_os = "linux")]
+        let attributes = if self.backend == Backend::X11 {
+            let kept = self.store.load_opacity().ok().flatten();
+            let profiles = self.profiles.load().map(|(profiles, _)| profiles);
+            let alpha = see_through::asked_at_start(kept.as_deref(), profiles.as_ref());
+            attributes.with_transparent(alpha)
+        } else {
+            attributes
+        };
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -885,9 +904,18 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     None
                 });
                 shell.set_row(&row::names(), &row::COLOURS.map(|c| c.0), kept.as_deref());
+                shell.set_row_at(self.store.load_tabs().map_or_else(
+                    |e| {
+                        log::warn!("cannot read the place of the row of tabs: {e}");
+                        controls::RowAt::default()
+                    },
+                    Option::unwrap_or_default,
+                ));
                 renderer.set_schemes(schemes);
                 renderer.set_tab_bars(true);
+                renderer.set_row_at(shell.row_at());
                 self.shell = Some(shell);
+                self.restore_opacity();
                 self.restore_profiles();
                 log::info!(
                     "the first frame at {}x{} (maximised {})",
@@ -1001,6 +1029,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
         if !self.shown() || self.surfaces.owner().is_some() || self.keyboard.page.active() {
             self.cancel_pointer();
+            self.widget_pointer.over_block(None, now);
         }
         let shown = self.ime_enabled(layout, exclusive);
         if !shown {
@@ -1080,12 +1109,17 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             self.keyboard.root_notice(&[notice.into()]);
         }
         self.keep_row();
+        self.keep_opacity();
         self.keep_profiles();
         let Some(renderer) = &mut self.renderer else {
             return;
         };
+        let moved = self
+            .shell
+            .as_ref()
+            .is_some_and(|shell| renderer.set_row_at(shell.row_at()));
         let default = Console::default();
-        if renderer.set_console(self.surfaces.console().unwrap_or(&default)) {
+        if renderer.set_console(self.surfaces.console().unwrap_or(&default)) || moved {
             self.reflow(self.size());
         }
     }
@@ -1095,6 +1129,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     fn reflow(&mut self, size: Option<io::GridSize>) {
         self.presented_tab = None;
         self.bar_press = None;
+        self.close_tab_menu();
         self.cancel_pointer();
         self.motion.refresh = true;
         self.resize_tab(size);
@@ -1320,6 +1355,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return;
         }
         self.size_root();
+        self.set_ground();
         let Some(shell) = &self.shell else { return };
         let view = self
             .keyboard
@@ -1414,6 +1450,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let now = self.started.elapsed().as_millis() as u64;
         let visuals = self.frame_visuals(now);
         let tube = self.tube_level(now);
+        self.set_ground();
         let mut animation = visuals.animation;
         let chrome = self
             .pointer
@@ -1901,6 +1938,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         | TabKey::Paste
                         | TabKey::ResetScene
                         | TabKey::Font(_)
+                        | TabKey::Opacity { .. }
                         | TabKey::Find
                         | TabKey::Address
                         | TabKey::NewTab
@@ -1940,7 +1978,16 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// Whether the keys that close mean the tab. The question about a program came by itself, and is no menu of the
     /// window.
     fn closes_tab(&self) -> bool {
-        self.asks_program() || !matches!(self.surfaces.owner(), Some(Owner::Window | Owner::Menu))
+        let of_tab = self
+            .surfaces
+            .menu
+            .as_ref()
+            .is_some_and(|m| m.of_tab.is_some());
+        match self.surfaces.owner() {
+            Some(Owner::Window) => self.asks_program(),
+            Some(Owner::Menu) => self.asks_program() || of_tab,
+            _ => true,
+        }
     }
 
     fn switch_surface(&mut self) {
@@ -2026,8 +2073,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 if self.surfaces.menu.as_ref().is_some_and(|m| m.at.is_some()) =>
             {
                 self.widget_pointer.layout = None;
-                self.surfaces.menu = None;
-                self.terminal_choice(now, choice);
+                match self.surfaces.menu.take().and_then(|m| m.of_tab) {
+                    Some(tab) => self.tab_choice(tab, choice),
+                    None => self.terminal_choice(now, choice),
+                }
             }
             (Some(Owner::Window | Owner::Tab), MenuOutcome::Activate(action)) => {
                 let question = match action {
@@ -2076,10 +2125,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             self.pointer.focus = controls::Focus::default();
             self.redraw_scene();
         }
+        self.rest_on_row(event, now as u64);
         if self.html_pointer(event, now as u64) {
             return Pointed::Page;
         }
-        if !self.captures_pointer() && self.bar_event(event) {
+        if !self.captures_pointer() && self.bar_event(event, &tabs::Launchers::native()) {
             return Pointed::Taken;
         }
         if let Some(outcome) =
@@ -2141,7 +2191,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .keyboard
             .stroke_for_layout(&event, self.modifiers, layout);
         if stroke.pressed {
-            self.surfaces.message = None;
+            self.message_read();
             self.clear_html_error();
         }
         if !exclusive
@@ -2159,6 +2209,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             TabKey::ResetScene => self.reset_scene_key(),
             TabKey::Font(key) => {
                 self.surfaces.zoom(key);
+                self.after(event_loop, Effect::Redraw);
+            }
+            TabKey::Opacity { more } => {
+                self.step_opacity(more, now);
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::Toggle => self.toggle_overlay(event_loop),
@@ -2389,6 +2443,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 .into_iter()
                 .flatten()
                 .min();
+            redraw |= self.surfaces.end_sign(now);
             redraw |= self.tell_unopened(now);
             self.sync_row();
             redraw |= self.poll_html(now, &mut deadline);
@@ -2402,6 +2457,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
             redraw |= self.tick_selection(now);
             deadline = deadline
                 .into_iter()
+                .chain(self.surfaces.sign_deadline())
                 .chain(self.motion.scroll_deadline())
                 .chain(self.widget_pointer.rest_deadline())
                 .min();
@@ -2449,6 +2505,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                         r.resize((now.width, now.height));
                     });
                 }
+                self.close_tab_menu();
                 self.resize_tab(self.size());
                 // the border follows the edges; maximised, there is none
                 if let Some(window) = self.window.clone() {
@@ -2521,6 +2578,9 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     desktop.focused();
                 }
                 self.focused = true;
+                // a compositing manager may have been started or ended meanwhile
+                #[cfg(target_os = "linux")]
+                self.ask_ground();
                 self.follow_overlay();
                 if self.surfaces.front == Front::Tab
                     && let Some(tab) = self.surfaces.tabs.as_mut()

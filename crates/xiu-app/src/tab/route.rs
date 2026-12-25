@@ -42,6 +42,10 @@ pub enum TabKey {
     Program,
     ResetScene,
     Font(FontKey),
+    /// One step more of the window's ground, or one less.
+    Opacity {
+        more: bool,
+    },
     Toggle,
     Switch,
     Select(usize),
@@ -202,6 +206,18 @@ const OWN_KEYS: &[(ModifiersState, Position, TabKey, Scope)] = &[
     (CTRL, Logical("="), TabKey::Font(FontKey::Larger), Always),
     (CTRL, Logical("-"), TabKey::Font(FontKey::Smaller), Always),
     (CTRL, Logical("0"), TabKey::Font(FontKey::Reset), Always),
+    (
+        BOTH,
+        Logical("PageUp"),
+        TabKey::Opacity { more: true },
+        Always,
+    ),
+    (
+        BOTH,
+        Logical("PageDown"),
+        TabKey::Opacity { more: false },
+        Always,
+    ),
     // The four symbols at the top left, from left to right.
     (NONE, Alone("F13"), TabKey::Control(Symbol::Circle), Always),
     (
@@ -265,8 +281,11 @@ pub fn route_tab_key(key: &Stroke, ctx: KeyContext, has_selection: impl Fn() -> 
     if ctx.confirm_close && !ctx.exclusive && own == Some(Close) {
         return once(Close);
     }
-    if !ctx.exclusive && own == Some(TabKey::ResetScene) {
-        return once(TabKey::ResetScene);
+    // The window's own, in Root as in a tab.
+    if !ctx.exclusive
+        && let Some(action @ (TabKey::ResetScene | TabKey::Opacity { .. })) = own
+    {
+        return once(action);
     }
     if !ctx.tab_front {
         return TabKey::Root;
@@ -317,6 +336,7 @@ mod tests {
             let name = match key {
                 TabKey::ResetScene => "scene",
                 TabKey::Font(_) => "zoom",
+                TabKey::Opacity { .. } => "opacity",
                 Toggle | TabKey::Control(Symbol::Circle) => "overlay",
                 // The other three are the buttons of a window, as a frame of the system has them.
                 TabKey::Control(_) => continue,
@@ -507,6 +527,60 @@ mod tests {
             reset.repeat = false;
             reset.pressed = false;
             assert_eq!(route(&reset, ctx), Consumed);
+        }
+    }
+
+    #[test]
+    fn the_keys_of_the_opacity_act_once_in_root_and_in_any_tab() {
+        let tab = tab(Platform::native());
+        let route = |k: &Stroke, ctx| route_tab_key(k, ctx, || false);
+        for (name, more) in [("PageUp", true), ("PageDown", false)] {
+            let mut k = key(name, name, BOTH);
+            let root = KeyContext {
+                tab_front: false,
+                ..tab
+            };
+            let full_screen = KeyContext {
+                alternate: true,
+                ..tab
+            };
+            for ctx in [tab, root, full_screen] {
+                assert_eq!(route(&k, ctx), TabKey::Opacity { more }, "{name}");
+            }
+            for (ctx, theirs) in [
+                (KeyContext { page: true, ..tab }, TabKey::Page),
+                (
+                    KeyContext {
+                        exclusive: true,
+                        ..tab
+                    },
+                    TabKey::Program,
+                ),
+                (
+                    KeyContext {
+                        exclusive: true,
+                        ..root
+                    },
+                    TabKey::Root,
+                ),
+                (
+                    KeyContext {
+                        shown: false,
+                        ..tab
+                    },
+                    Consumed,
+                ),
+            ] {
+                assert_eq!(route(&k, ctx), theirs, "{name}");
+            }
+            k.repeat = true;
+            assert_eq!(route(&k, tab), Consumed);
+            // With Shift alone it scrolls, as ever, and with Ctrl alone it is the program's.
+            assert!(matches!(
+                route(&key(name, name, SHIFT), tab),
+                TabKey::Scroll(_)
+            ));
+            assert_eq!(route(&key(name, name, CTRL), tab), TabKey::Program);
         }
     }
 

@@ -1,5 +1,6 @@
 //! Where things are seen and where the engine has them. The page's scroll position is Xiu's, so
-//! the engine has the boxes that do not scroll with the page where they are at its start.
+//! the display list and the regions have the boxes that do not scroll with the page where they are
+//! at its start. The engine knows how far Xiu scrolled, and finds what is under a point itself.
 use super::input::{Interactive, contains};
 use super::*;
 use lhtml_engine::display_list::{AccessibleRegion, DisplayItem, MAX_ITEMS, Rect};
@@ -12,32 +13,17 @@ pub(super) struct Places {
     fixed: HashSet<u32>,
     /// The boxes that the window holds and those that scrolling moved, in painting order.
     pub(super) moved: Vec<Stuck>,
-    /// What the mouse is over in a fixed box, where the engine finds something else.
-    pub(super) pointed: Option<u32>,
-}
-
-/// The box that something is in: whether the window holds it, and how far it was moved.
-type Holder = Option<(bool, [f32; 2])>;
-
-/// What is seen at a point.
-pub(super) struct Place {
-    /// Where the engine has it.
-    pub at: [f32; 2],
-    inside: Holder,
-    /// The engine has a box here too, which is seen elsewhere.
-    pub behind: bool,
-}
-
-impl Place {
-    pub(super) fn is_fixed(&self) -> bool {
-        self.inside.is_some_and(|(fixed, _)| fixed)
-    }
 }
 
 /// An open menu is painted over the page, in the part of it that is seen.
-fn in_menu(region: &AccessibleRegion) -> bool {
+pub(super) fn in_menu(region: &AccessibleRegion) -> bool {
     matches!(region.role.as_str(), "menu" | "menuitem")
 }
+
+/// What a label can be for.
+const FIELDS: [&str; 7] = [
+    "button", "input", "meter", "output", "progress", "select", "textarea",
+];
 
 impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
     /// After each drawing. The list tells the boxes and not whose they are.
@@ -94,7 +80,8 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
             })
     }
 
-    fn holder(&self, node: u32, place: Rect) -> Holder {
+    /// How far the box that something is in was moved.
+    fn moved_by(&self, node: u32, place: Rect) -> Option<[f32; 2]> {
         if self.places.moved.is_empty() {
             return None;
         }
@@ -104,80 +91,47 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
             return None;
         }
         if self.is_fixed(node) {
-            return Some((true, self.origin));
+            return Some(self.origin);
         }
         let middle = [place.x + place.width / 2., place.y + place.height / 2.];
         let sticks = |s: &&Stuck| !s.fixed && contains(s.written, middle);
-        let found = self.places.moved.iter().rev().find(sticks);
-        found.map(|s| (false, s.by))
+        self.places.moved.iter().rev().find(sticks).map(|s| s.by)
     }
 
     pub(super) fn seen(&self, node: u32, mut place: Rect) -> Rect {
-        if let Some((_, [x, y])) = self.holder(node, place) {
+        if let Some([x, y]) = self.moved_by(node, place) {
             place.x += x;
             place.y += y;
         }
         place
     }
 
-    pub(super) fn place(&self, at: [f32; 2]) -> Place {
-        let moved = &self.places.moved;
-        let menu = |r: &AccessibleRegion| in_menu(r) && contains(r.bounds, at);
-        if self.session.open_menu().is_some() && self.regions().iter().any(menu) {
-            return Place {
-                at,
-                inside: None,
-                behind: false,
-            };
-        }
-        for s in moved.iter().rev() {
-            let written = [at[0] - s.by[0], at[1] - s.by[1]];
-            if contains(s.written, written) {
-                return Place {
-                    at: written,
-                    inside: Some((s.fixed, s.by)),
-                    behind: false,
-                };
-            }
-        }
-        Place {
-            at,
-            inside: None,
-            behind: moved
-                .iter()
-                .any(|s| s.by != [0.; 2] && contains(s.written, at)),
-        }
-    }
-
+    /// The region of what is painted topmost at a point where it is seen. A page may paint a field's
+    /// label over the field, to give it another look: there it is the field.
     pub(super) fn region_at(&self, at: [f32; 2]) -> Option<u32> {
-        let place = self.place(at);
-        let here = |r: &&AccessibleRegion| {
-            contains(r.bounds, place.at) && self.holder(r.node, r.bounds) == place.inside
-        };
-        self.regions().iter().rev().find(here).map(|r| r.node)
-    }
-
-    /// What is seen at a point of a fixed box. The engine looks in the order of the document, and
-    /// finds what comes after the box and lies under it.
-    pub(super) fn fixed_at(&self, place: &Place) -> Option<u32> {
         let doc = self.session.document();
-        let mut found = None;
-        for index in 0..doc.len() {
-            let Some(node) = doc.node_id(index) else {
-                continue;
-            };
-            if self.is_fixed(index as u32) {
-                let boxes = self.session.node_boxes(node);
-                let here = |b: &lhtml_engine::NodeBox| {
-                    let b = b.seen;
-                    contains(Rect::new(b.x, b.y, b.width, b.height), place.at)
-                };
-                if boxes.iter().any(here) {
-                    found = Some(index as u32);
-                }
-            }
+        let node = self.session.element_at(at[0], at[1])?;
+        let around = || std::iter::once(node).chain(doc.ancestors(node));
+        let region = |index: usize| self.regions().iter().find(|r| r.node as usize == index);
+        if let Some(own) = around().find_map(|n| region(n.index())) {
+            return Some(own.node);
         }
-        found
+        let label = around().find(|&n| doc.is_html_element(n, "label"))?;
+        // the element that its `for` names, or else its first field
+        let field = if let Some(id) = doc.attr(label, "for") {
+            let page = doc.ancestors(label).last()?;
+            doc.descendants(page)
+                .find(|&n| doc.attr(n, "id") == Some(id))
+        } else {
+            doc.descendants(label).find(|&n| {
+                let kind = doc.attr(n, "type").unwrap_or_default();
+                FIELDS.iter().any(|f| doc.is_html_element(n, f))
+                    && !kind.trim().eq_ignore_ascii_case("hidden")
+            })
+        };
+        region(field?.index())
+            .filter(|r| contains(self.seen(r.node, r.bounds), at))
+            .map(|r| r.node)
     }
 
     /// The engine paints the outline of what has the focus, and the caret before it, over the

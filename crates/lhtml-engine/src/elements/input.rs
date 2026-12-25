@@ -38,20 +38,26 @@ impl Input {
 }
 
 impl Elements {
+    /// The node that is painted topmost at a point: a text, a box, or an element of an inline
+    /// SVG.
     pub(crate) fn hit(&self, x: f32, y: f32) -> Option<NodeId> {
-        let inside = |b: &lhtml_layout::Rect, x, y| x >= b.x && x < b.right() && y >= b.y && y < b.bottom();
-        self.hits
-            .iter()
-            .rev()
-            .find(|(_, b, clip)| {
-                inside(b, x, y)
-                    && clip.bounds.as_ref().is_none_or(|clip| inside(clip, x, y))
-                    && clip.shape.is_none_or(|(back, bounds)| {
-                        let (x, y) = back.apply(x, y);
-                        inside(&bounds, x, y)
-                    })
-            })
-            .map(|(n, ..)| *n)
+        self.meant(x, y).map(|(n, _)| n)
+    }
+
+    /// The box or text that a point means.
+    pub(crate) fn under(&self, x: f32, y: f32) -> Option<lhtml_paint::Under> {
+        self.meant(x, y).map(|(_, under)| under)
+    }
+
+    fn meant(&self, x: f32, y: f32) -> Option<(NodeId, lhtml_paint::Under)> {
+        self.hits.find((x, y), self.scroll, |under| {
+            let painted = self
+                .svg_regions
+                .get(&under.node)
+                .and_then(|regions| crate::loading::svg_hit(regions, under.at.0, under.at.1));
+            let node = painted.or((!under.transparent).then_some(under.node))?;
+            Some((node, under))
+        })
     }
 
     /// Whether a part takes focus: buttons, links, menu items, tabs and enabled form
@@ -175,11 +181,7 @@ impl Elements {
                 if self.open.as_ref().is_some_and(|m| m.owner == owner) {
                     self.close(doc, change);
                 } else {
-                    let (x, y) = self
-                        .hits
-                        .iter()
-                        .find(|(h, ..)| *h == n)
-                        .map_or((0., 0.), |(_, r, _)| (r.x, r.bottom()));
+                    let (x, y) = self.below(n).unwrap_or_default();
                     self.open_menu_at(doc, owner, Some(n), x, y, false, change)
                 }
             }
@@ -192,6 +194,12 @@ impl Elements {
             Action::Form => self.form_activate(doc, n, change),
             _ => {}
         }
+    }
+
+    /// Where a menu opens under a part.
+    fn below(&self, n: NodeId) -> Option<(f32, f32)> {
+        let r = self.hits.first_box(n, self.scroll)?;
+        Some((r.x, r.bottom()))
     }
 
     /// The context menu for `target`: the lm-menu `for` it (its `id` or an ancestor's), or
@@ -240,7 +248,12 @@ impl Elements {
     fn cycle(&mut self, doc: &Document, regions: &[AccessibleRegion], back: bool) {
         let mut order = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        // the regions may be in painting order
+        let mut first = HashMap::new();
         for r in regions {
+            first.entry(r.node).or_insert(r);
+        }
+        for r in self.stops.iter().filter_map(|n| first.get(&(n.index() as u32))) {
             let stop = match r.role.as_str() {
                 _ if doc
                     .node_id(r.node as usize)
@@ -290,7 +303,7 @@ impl Elements {
         let Some(r) = regions.iter().find(|r| r.node as usize == n.index()) else {
             return;
         };
-        let (x, y) = (r.bounds.x, r.bounds.y + r.bounds.height);
+        let (x, y) = self.below(n).unwrap_or((r.bounds.x, r.bounds.y + r.bounds.height));
         let Some(p) = self.parts.get(&n) else { return };
         // Space does not follow a link
         if key == Key::Enter || (key == Key::Space && p.role != "link") {

@@ -108,7 +108,7 @@ fn session_preferences_share_the_presented_profile_rows_and_focus() {
     let menu = &prefs.menu;
     let mut scene = TestConsole::new(&gpu, &term(84, 40), 1., 5 * 512 * 512);
     scene.painter.set_tab_bars(true);
-    let mut grid = term(84, 38);
+    let mut grid = term(84, 39);
     grid.advance(b"\x1b[?25l");
     let cell = scene.painter.cell();
     let layout = menu_layout(menu, scene.size, cell, 1.);
@@ -144,9 +144,7 @@ fn session_preferences_share_the_presented_profile_rows_and_focus() {
                     place: crate::Place::Here,
                 }],
                 active: 7,
-                message: None,
-                focus: None,
-                right: &[],
+                ..Default::default()
             }),
             menu: Some((menu, &layout)),
             ..Default::default()

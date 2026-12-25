@@ -26,6 +26,8 @@ pub(super) struct Slot {
     // two tabs were opened from the same profile.
     binding: Option<ConsoleId>,
     console: Console,
+    /// The profile's own opacity, as live as its font.
+    pub(super) opacity: Option<u8>,
     base_size: u16,
     fallback: &'static str,
     rename: Option<String>,
@@ -162,12 +164,21 @@ impl Slot {
         }
     }
 
+    /// The state as the row shows it: a tab that waits for an answer says so, whichever tab is in front.
+    pub(super) fn shown_state(&self) -> &'static str {
+        let asks = self.pty.as_ref().is_some_and(|t| t.widget.is_some());
+        match self.state() {
+            "running" if asks => "asks",
+            state => state,
+        }
+    }
+
     pub(super) fn label(&self) -> xiu_render::TabLabel<'_> {
         xiu_render::TabLabel {
             id: self.id,
             title: self.name(),
             url: &self.url,
-            state: self.state(),
+            state: self.shown_state(),
             place: self.place(),
         }
     }
@@ -226,7 +237,7 @@ impl Surfaces {
     /// Takes what the row's looks found, and tells them which tabs stand in the row as it was drawn last and how
     /// much room they leave at its right. A tab that is not looked at keeps the program that was found last.
     pub(super) fn sync_row(&mut self, bars: &xiu_render::TabHits, seen: bool) {
-        let shown = |slot: &Slot| bars.button(slot.id).is_some();
+        let shown = |slot: &Slot| bars.holds(slot.id);
         let tabs = self.tabs.order.iter().filter(|slot| shown(slot));
         let tabs = tabs.filter_map(Slot::watch).collect();
         let front = self.tabs.current().filter(|_| self.front == Front::Tab);
@@ -238,6 +249,13 @@ impl Surfaces {
                 slot.set_program(program.as_deref());
             }
         }
+    }
+
+    /// A tab's state and its full address, for the hint of its block and for its menu. The state is first: a long
+    /// address does not push it out.
+    pub(super) fn tab_lines(&self, id: u64) -> Option<Vec<String>> {
+        let slot = self.tabs.order.iter().find(|slot| slot.id == id)?;
+        Some(vec![slot.shown_state().into(), slot.url.clone()])
     }
 
     /// The right side of the row for a frame.
@@ -266,6 +284,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         {
             log::warn!("cannot save the setting of the row of tabs: {e}");
             let notice = "Could not save the setting of the row of tabs";
+            self.keyboard.root_notice(&[notice.into()]);
+        }
+        if let Some(at) = shell.take_row_at_change()
+            && let Err(e) = self.store.save_tabs(at)
+        {
+            log::warn!("cannot save the place of the row of tabs: {e}");
+            let notice = "Could not save the place of the row of tabs";
             self.keyboard.root_notice(&[notice.into()]);
         }
         // A shell that was not told what this Xiu has for the row has no setting of it.
@@ -318,6 +343,7 @@ impl Tabs {
             profile: None,
             binding: None,
             console: Console::default(),
+            opacity: None,
             base_size: DEFAULT_SIZE,
             fallback,
             rename: None,
@@ -471,6 +497,7 @@ impl Surfaces {
             if let Some(id) = slot.binding {
                 if let Some(console) = shell.console(id) {
                     slot.refresh_console(console);
+                    slot.opacity = shell.profile_opacity(id);
                 } else {
                     // Deleting and recreating a profile cannot retarget an open tab.
                     slot.binding = None;
@@ -651,6 +678,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             self.leave_surface();
         }
         self.surfaces.remove_tab(id);
+        if self.surfaces.menu.as_ref().and_then(|menu| menu.of_tab) == Some(id) {
+            self.close_tab_menu();
+        }
         if current {
             self.select_id(self.surfaces.tabs.selected);
         }
@@ -659,10 +689,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     // Process the X one child at a time. A Cancel or a failed close
     // naturally stops the sequence. No sibling can consume an answer.
     pub(super) fn request_next_close(&mut self, target: CloseTarget) -> bool {
-        self.surfaces.menu = None;
+        // From the menu of a tab, that tab. λ does not close.
+        let of_tab = self.surfaces.menu.take().and_then(|menu| menu.of_tab);
         self.surfaces.address = None;
         if target == CloseTarget::Tab {
-            self.close_child(self.surfaces.tabs.selected);
+            self.close_child(of_tab.unwrap_or(self.surfaces.tabs.selected));
             return false;
         }
         let now = self.started.elapsed().as_millis() as u64;
@@ -960,6 +991,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 slot.profile = Some(p.clone());
                 slot.binding = self.shell.as_mut().and_then(|s| s.bind_console(&p.name));
                 slot.refresh_console(p.console());
+                slot.opacity = p.opacity;
             }
             self.surfaces.front = Front::Tab;
         }

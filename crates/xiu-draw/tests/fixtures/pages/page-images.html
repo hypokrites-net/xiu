@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<!-- See: a square picture of four colours that run into each other, the same picture as a circle, and the same picture cut to a
+     triangle that stands on its base; below them a wide frame in which the whole picture keeps its shape in the middle;
+     then a drawing of a green circle on a blue square, and beside it the words for a picture that is not there. -->
+<html lang=en>
+<meta charset=utf-8>
+<title>page: images</title>
+<style>
+body { margin: 6px; font-size: 8px; line-height: 10px }
+img { vertical-align: top }
+.big { width: 40px; height: 40px; margin-right: 8px }
+.round { border-radius: 50% }
+.cut { clip-path: polygon(50% 0, 100% 100%, 0 100%); margin: 0 }
+.wide { display: block; width: 146px; height: 24px; margin: 6px 0; object-fit: contain; border: 1px solid #808080 }
+svg { width: 32px; height: 32px; vertical-align: top }
+</style>
+<img class=big src=quadrants.png alt=""><img class="big round" src=quadrants.png alt=""><img class="big cut" src=quadrants.png alt="">
+<img class=wide src=quadrants.png alt="">
+<svg viewBox="0 0 8 8"><rect width=8 height=8 fill="#0000c0"/><circle cx=4 cy=4 r=3 fill="#00c000"/></svg>
+<img src=missing.png alt="no picture">

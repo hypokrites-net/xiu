@@ -18,6 +18,7 @@ const LIMIT: usize = 64;
 /// Named columns. An older Xiu keeps them, says that it ignores them and starts the usual shell.
 const PROGRAM: &str = "program";
 const PROGRAM_ARGS: &str = "program-args";
+const OPACITY: &str = "opacity";
 const UNKNOWN: &str = "Profile unknown";
 const TOO_LARGE: &str = "Too many or too long profiles to keep";
 
@@ -52,6 +53,9 @@ pub struct Profile {
     pub font: Option<String>,
     pub size: Option<u16>,
     pub style: ConsoleStyle,
+    /// The window's ground in percent while a tab of this profile is shown. None follows the
+    /// window's own value.
+    pub opacity: Option<u8>,
 }
 
 impl Default for Profile {
@@ -69,6 +73,7 @@ impl Default for Profile {
             font: None,
             size: None,
             style: ConsoleStyle::default(),
+            opacity: None,
         }
     }
 }
@@ -171,6 +176,12 @@ fn size(value: &str) -> Option<u16> {
     number(value).filter(|n| (MIN_SIZE..=MAX_SIZE).contains(n))
 }
 
+fn opacity(value: &str) -> Option<u8> {
+    number(value)
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|n| xiu_command::Opacity::in_range(*n))
+}
+
 fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
@@ -263,7 +274,7 @@ impl Profiles {
     pub(crate) fn show(&self, name: &str) -> Result<String, &'static str> {
         let p = self.get(name).ok_or(UNKNOWN)?;
         Ok(format!(
-            "name {}\nurl {}\nprogram {}\nargs {}\nfolder {}\nlayout {}\nscheme {}\nscrollback {}\nbell {}\ndefault {}\nstartup {}\nfont {}\nsize {}\nline-height {}\nletter-spacing {}\npadding {}",
+            "name {}\nurl {}\nprogram {}\nargs {}\nfolder {}\nlayout {}\nscheme {}\nscrollback {}\nbell {}\ndefault {}\nstartup {}\nfont {}\nsize {}\nline-height {}\nletter-spacing {}\npadding {}\nopacity {}",
             p.name,
             p.url,
             if p.program.is_empty() {
@@ -288,6 +299,7 @@ impl Profiles {
             p.style.line_height,
             p.style.letter_spacing,
             p.style.padding,
+            p.opacity.map_or_else(|| "-".into(), |n| n.to_string()),
         ))
     }
 
@@ -449,6 +461,10 @@ impl Profiles {
                 p.style.letter_spacing = number(value).ok_or("Letter spacing must be 0 to 16 px")?
             }
             "padding" => p.style.padding = number(value).ok_or("Padding must be 0 to 64 px")?,
+            "opacity" if value == "-" => p.opacity = None,
+            "opacity" => {
+                p.opacity = Some(opacity(value).ok_or("Opacity must be 30 to 100 percent")?)
+            }
             "default" if value == "on" => self.default = name.into(),
             "default" => return Err("Use default on to select the default profile"),
             "startup" if value == "-" => self.startup.clear(),
@@ -576,6 +592,9 @@ impl Profiles {
                     write!(value, "\t{PROGRAM_ARGS}={}", p.args_text()).unwrap();
                 }
             }
+            if let Some(percent) = p.opacity {
+                write!(value, "\t{OPACITY}={percent}").unwrap();
+            }
             if let Some((_, extra)) = self.extras.iter().find(|(n, _)| *n == p.name) {
                 for column in extra {
                     write!(value, "\t{column}").unwrap();
@@ -657,6 +676,7 @@ impl Profiles {
                 font: None,
                 size: None,
                 style: ConsoleStyle::default(),
+                opacity: None,
             };
             if style {
                 let font = fields.next()?;
@@ -702,6 +722,12 @@ impl Profiles {
                         profile.size = profile.size.or_else(|| size(value));
                         if profile.size.is_none() {
                             ignored("font-size");
+                        }
+                    }
+                    OPACITY => {
+                        profile.opacity = opacity(value);
+                        if profile.opacity.is_none() {
+                            ignored(OPACITY);
                         }
                     }
                     PROGRAM => program = Some(value),

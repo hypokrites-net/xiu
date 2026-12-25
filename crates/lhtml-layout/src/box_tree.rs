@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use lhtml_css::properties::{
-    Alignment, BorderStyle, ComputedLineHeight, ContentVisibility, Direction, Display, Float, GridLine, GridTrack,
-    GridTracks, ListStylePosition, ListStyleType, Overflow, Position, TrackBreadth, WhiteSpace, WritingMode,
+    Alignment, BorderStyle, Clear, ComputedLineHeight, ContentVisibility, Direction, Display, Float, GridLine,
+    GridTrack, GridTracks, ListStylePosition, ListStyleType, Overflow, Position, TrackBreadth, WhiteSpace, WritingMode,
 };
 use lhtml_css::values::{Color, ComputedLength, ComputedLengthOrAuto, FontUnitMetrics, IntrinsicWidth};
 use lhtml_css::{ComputedValues, LonghandId, StyleMap};
@@ -14,6 +14,7 @@ use lhtml_dom::{Document, NodeData, NodeId};
 
 use crate::{MAX_FRAGMENTS, MAX_FRAGMENTS_PER_NODE, MAX_LAYOUT_TEXT_BYTES};
 
+mod case;
 mod hyphenation;
 
 /// A box's index in its [`BoxTree`].
@@ -82,8 +83,8 @@ pub struct ControlContent {
     pub text: String,
     /// An inert image before the label and its inline-end gap in CSS pixels.
     pub icon: Option<(ImageInfo, f32)>,
-    /// The closed drop-down's label for base appearance, which supplies its own icon.
-    pub base_select_label: Option<String>,
+    /// A closed drop-down. Its text is the selected label, before any indicator.
+    pub closed_select: bool,
     /// The text's colour instead of the control's (a colour input's swatch).
     pub color: Option<lhtml_css::values::Rgba>,
     /// A checkbox's or radio button's mark: the text sits in a frame of its own that fills
@@ -351,13 +352,8 @@ impl LayoutBox {
         self.node.is_none() && self.style.position == Position::Absolute && self.style.content.is_none()
     }
 
-    /// Vertical writing modes have no grid layout yet: such a grid is a block. No track list falls
-    /// back, here or anywhere else. One that parses has a layout, and the parser refuses only a list
-    /// of more than `MAX_GRID_TRACKS` tracks.
     pub(crate) fn uses_grid_layout(&self) -> bool {
-        matches!(self.style.display, Display::Grid | Display::InlineGrid)
-            && !self.style.text_field
-            && self.style.writing_mode == lhtml_css::properties::WritingMode::HorizontalTb
+        matches!(self.style.display, Display::Grid | Display::InlineGrid) && !self.style.text_field
     }
 
     pub(crate) fn inline_ends(&self) -> (bool, bool) {
@@ -738,11 +734,11 @@ impl BoxTree {
             if line.is_none() && !letter {
                 continue;
             }
-            // Descend to the first formatting context, then walk its inline
-            // leaves in order. Keep the block and inline color paths separate:
-            // inline barriers only affect their own descendants.
+            // CSS Pseudo 4 §2.1. A block's first formatted line can occur in
+            // its first in-flow block child. The line pseudo styles that line
+            // inside the child. An inline's own color still applies to its descendants.
             let mut block = id;
-            let mut through_blocks = true;
+            let mut line_font = line.cloned();
             let mut scan = vec![(id, 0, depth, true)];
             let mut started = false;
             let mut selection = FirstLetter::default();
@@ -764,8 +760,11 @@ impl BoxTree {
                         if started || matches!(b.style.display, Display::Grid | Display::Flex | Display::Table) {
                             break;
                         }
-                        if b.kind == BoxKind::Block {
-                            through_blocks &= b.style.inherits_color;
+                        if let Some(first) = &mut line_font {
+                            *first = b
+                                .style
+                                .with_first_line_font(&self.get(block).style, first, b.kind == BoxKind::Block)
+                                .map_or_else(|| b.style.clone(), Arc::new);
                         }
                         block = child;
                         scan.clear();
@@ -775,10 +774,15 @@ impl BoxTree {
                         scan.push((child, 0, d + 1, inherits && b.style.inherits_color));
                     }
                     _ => {
-                        if !started && let Some(line) = line {
-                            let mut style = line.clone();
-                            if !through_blocks {
-                                Arc::make_mut(&mut style).inherits_color = true;
+                        if !started && let Some(mut style) = line_font.take() {
+                            if block != id
+                                && let Some(line) = line
+                            {
+                                let style = Arc::make_mut(&mut style);
+                                style.color = line.color;
+                                style.background_color = line.background_color;
+                                style.vertical_align = line.vertical_align;
+                                style.inherits_color = line.inherits_color;
                             }
                             self.first_lines.insert(block, style);
                         }
@@ -1079,6 +1083,10 @@ pub fn build_box_tree_with_metrics(
     tree
 }
 
+fn is_disclosure(kind: ListStyleType) -> bool {
+    matches!(kind, ListStyleType::DisclosureClosed | ListStyleType::DisclosureOpen)
+}
+
 struct LetterPiece {
     parent: BoxId,
     index: usize,
@@ -1121,6 +1129,8 @@ enum Slot {
 #[derive(Clone, Copy)]
 struct SpaceState {
     after_space: bool,
+    /// The next letter begins a word, though it may follow punctuation.
+    word_start: bool,
     left: Option<char>,
     separator: Option<BoxId>,
     pending_break: bool,
@@ -1130,6 +1140,7 @@ impl SpaceState {
     fn new(after_space: bool) -> Self {
         Self {
             after_space,
+            word_start: after_space,
             left: None,
             separator: None,
             pending_break: false,
@@ -1628,6 +1639,20 @@ impl Builder<'_> {
     /// can split around its (temporarily block-level) table parts.
     fn wrap_table_parts(&mut self, mut children: Vec<BoxId>, element: NodeId, parent: &ComputedValues) -> Vec<BoxId> {
         let doc = self.doc;
+        let styles = self.styles;
+        let direct_child = |node: NodeId| {
+            let mut cursor = doc.parent(node);
+            while let Some(parent) = cursor {
+                if parent == element {
+                    return true;
+                }
+                if !styles.get(parent).is_some_and(|s| s.display == Display::Contents) {
+                    return false;
+                }
+                cursor = doc.parent(parent);
+            }
+            false
+        };
         for wrapper in [
             Display::TableCell,
             Display::TableRow,
@@ -1636,15 +1661,21 @@ impl Builder<'_> {
         ] {
             let needs = |b: &LayoutBox| {
                 // Splitting an inline promotes its blocks into this sibling list.
-                // Only a block generated by a direct child needs an anonymous cell.
+                // Only a block generated by a direct child (skipping display:contents)
+                // needs an anonymous cell.
                 b.missing_table_parent(parent.display) == Some(wrapper)
                     && (wrapper != Display::TableCell
-                        || b.node.and_then(|node| doc.parent(node)) == Some(element)
+                        || b.node.is_some_and(direct_child)
                         || (b.node.is_none() && b.style.content.is_some()))
             };
             if !children.iter().any(|id| needs(&self.boxes[id.index()])) {
                 continue;
             }
+            // §17.2.1: one anonymous cell holds a block together with the inline content beside
+            // it, for neither is a proper child of the table or row.
+            let shares = |b: &LayoutBox| {
+                wrapper == Display::TableCell && !b.block_level && !b.is_float() && !b.style.position.is_absolute()
+            };
             let mut style = anonymous_style(parent);
             let atomic = wrapper == Display::Table && parent.display == Display::Inline;
             style.display = if atomic { Display::InlineTable } else { wrapper };
@@ -1652,9 +1683,17 @@ impl Builder<'_> {
             let mut out = Vec::new();
             let mut i = 0;
             while i < children.len() {
-                if !needs(&self.boxes[children[i].index()]) {
-                    out.push(children[i]);
-                    i += 1;
+                let beside = children[i..]
+                    .iter()
+                    .take_while(|id| shares(&self.boxes[id.index()]))
+                    .count();
+                if !children
+                    .get(i + beside)
+                    .is_some_and(|id| needs(&self.boxes[id.index()]))
+                {
+                    let end = (i + beside.max(1)).min(children.len());
+                    out.extend_from_slice(&children[i..end]);
+                    i = end;
                     continue;
                 }
                 if self.boxes.len() + self.depth >= MAX_FRAGMENTS {
@@ -1666,7 +1705,7 @@ impl Builder<'_> {
                 let mut end = i;
                 while let Some(id) = children.get(end) {
                     let b = &self.boxes[id.index()];
-                    if needs(b) {
+                    if needs(b) || shares(b) {
                         parts.push(*id);
                         i = end + 1;
                     } else if !matches!(&b.kind, BoxKind::Text(t) if t.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r')))
@@ -1675,6 +1714,9 @@ impl Builder<'_> {
                     }
                     // Discard whitespace only between members of this run.
                     end += 1;
+                }
+                if parts.iter().any(|id| !self.boxes[id.index()].block_level) {
+                    parts = self.wrap_inline_runs(parts, &style);
                 }
 
                 out.push(self.push(LayoutBox {
@@ -1712,12 +1754,10 @@ impl Builder<'_> {
             self.generated(element, before, items, &mut generated_left, &mut out);
         }
         let mut first = self.doc.composed_first_child(element);
-        // HTML's optional break participates in the same transformation as
-        // U+200B, using the wbr's style (including an explicit override).
-        if self.doc.is_html_element(element, "wbr") && style.word_space_transform().separator.is_some() {
-            let start = out.len();
-            self.text(element, "\u{200b}", &style, &mut out, generated_left);
-            generated_left -= out.len() - start;
+        // HTML's phrasing-content rendering rules give wbr the same soft
+        // wrap opportunity as U+200B, including CSS word-space transformation.
+        if self.doc.is_html_element(element, "wbr") {
+            generated_left -= self.word_break(element, &style, &mut out, generated_left);
         }
         // HTML §4.10.10, §15.5.15: in a select, a non-empty `label` is shown instead of
         // the option's contents, and an option group shows its label.
@@ -1924,16 +1964,13 @@ impl Builder<'_> {
             if default == 1 && count == 1 {
                 return;
             }
-            // A list box's rows are its options, each a line of its font and at least 1lh.
-            let mut line = style.line_height_px();
-            if self.styles.in_base_list(node) && attr == "size" {
-                line = line.max(24.);
-            } else if attr == "size"
-                && style.line_height == ComputedLineHeight::Normal
-                && let Some(normal) = (self.metrics)(style).normal_line_height
-            {
-                line = line.max(normal * style.font_size);
-            }
+            // A list box's rows are its options, each a line of its font (1lh).
+            let line = if attr == "size" {
+                let line = style.line_unit().to_px(|| (self.metrics)(style));
+                line.max(if self.styles.in_base_list(node) { 24. } else { 0. })
+            } else {
+                style.line_height_px()
+            };
             let mut height = line * count as f32;
             if style.box_sizing == lhtml_css::properties::BoxSizing::BorderBox {
                 height += crate::flow::border(style).vertical() + crate::flow::padding(style, 0.).vertical();
@@ -1947,6 +1984,21 @@ impl Builder<'_> {
     #[inline(never)]
     fn control_children(&mut self, node: NodeId, style: &Arc<ComputedValues>, content: ControlContent) -> Vec<BoxId> {
         let mut content = content;
+        if content.closed_select {
+            // CSS UI's appearance:none suppresses the native indicator. Its
+            // width counts in both the displayed label and the option sizers
+            // only when appearance uses the native presentation.
+            if self.styles.appearance_none(node) {
+                if content.text.is_empty() {
+                    content.text.push('\u{a0}');
+                }
+            } else {
+                content.text.push_str(" \u{25be}");
+                for (_, text) in &mut content.sizers {
+                    text.push_str(" \u{25be}");
+                }
+            }
+        }
         let hidden = |n: NodeId| self.styles.get(n).is_some_and(|s| s.display == Display::None);
         content.sizers.retain(|(n, _)| !hidden(*n));
         if !content.lines.is_empty() && content.lines.iter().any(|&n| hidden(n)) {
@@ -2063,12 +2115,22 @@ impl Builder<'_> {
                 .is_some_and(|ty| ty.eq_ignore_ascii_case("range"))
             && let Some((before, after)) = content.text.split_once('\u{25cf}')
         {
-            // Keep the thumb at full contrast and let bidi place both track
-            // segments on the appropriate sides for the control's direction.
+            // HTML's Range state lets the UA mark datalist suggestions on
+            // the track. Give ticks their own contrast so they remain visible
+            // even when the font uses the same fallback shape for both glyphs.
             let mut track = text_style.clone();
             Arc::make_mut(&mut track).color.a /= 2;
+            let mut tick = text_style.clone();
+            Arc::make_mut(&mut tick).color.a -= text_style.color.a / 4;
             for (part, style) in [(before, &track), ("\u{25cf}", &text_style), (after, &track)] {
-                self.text(node, part, style, &mut children, MAX_FRAGMENTS_PER_NODE);
+                for segment in part.split_inclusive('\u{252c}') {
+                    if let Some(track_cells) = segment.strip_suffix('\u{252c}') {
+                        self.text(node, track_cells, &track, &mut children, MAX_FRAGMENTS_PER_NODE);
+                        self.text(node, "\u{252c}", &tick, &mut children, MAX_FRAGMENTS_PER_NODE);
+                    } else {
+                        self.text(node, segment, style, &mut children, MAX_FRAGMENTS_PER_NODE);
+                    }
+                }
             }
         } else {
             self.text(node, &content.text, &text_style, &mut children, MAX_FRAGMENTS_PER_NODE);
@@ -2095,13 +2157,7 @@ impl Builder<'_> {
             self.generated(node, before, items, &mut pieces_left, &mut children);
         }
         let start = children.len();
-        self.text(
-            node,
-            content.base_select_label.as_deref().unwrap_or(&content.text),
-            style,
-            &mut children,
-            pieces_left,
-        );
+        self.text(node, &content.text, style, &mut children, pieces_left);
         pieces_left -= children.len() - start;
         for pseudo in [self.styles.after(node), self.styles.picker_icon(node)]
             .into_iter()
@@ -2126,10 +2182,7 @@ impl Builder<'_> {
         let image = style
             .list_style_image
             .and_then(|(slot, density)| self.css_image(slot, density, style));
-        let disclosure = matches!(
-            style.list_style_type,
-            ListStyleType::DisclosureClosed | ListStyleType::DisclosureOpen
-        );
+        let disclosure = is_disclosure(style.list_style_type);
         let ordinal = if disclosure { 1 } else { self.list_ordinal(owner) };
         let ordinal = self.counters.list_item().unwrap_or(ordinal);
         let mut text = crate::marker::marker_text(style.list_style_type, ordinal);
@@ -2190,29 +2243,54 @@ impl Builder<'_> {
         }
     }
 
+    /// Whether list items inside `node` count from it: a list with a box, whose own
+    /// `counter-reset: list-item` no other `counter-reset` of the page replaces.
+    fn owns_items(&self, node: NodeId) -> bool {
+        ["ol", "ul", "menu"]
+            .iter()
+            .any(|tag| self.doc.is_html_element(node, tag))
+            && self.styles.get(node).is_some_and(|s| {
+                let reset = &s.counter_reset;
+                s.display != Display::Contents
+                    && (reset.is_empty() || reset.iter().any(|counter| counter.name == "list-item"))
+            })
+    }
+
+    /// How many items a list numbers, those of lists inside it left out.
+    fn owned_items(&self, list: NodeId) -> i32 {
+        let mut count = 0i32;
+        let mut inside: Vec<NodeId> = self.doc.children(list).collect();
+        while let Some(node) = inside.pop() {
+            let Some(style) = self.styles.get(node).filter(|s| s.display != Display::None) else {
+                continue;
+            };
+            if style.display == Display::ListItem && !is_disclosure(style.list_style_type) {
+                count = count.saturating_add(1);
+            }
+            if !self.owns_items(node) {
+                inside.extend(self.doc.children(node));
+            }
+        }
+        count
+    }
+
     /// HTML list ownership follows the nearest list with a box, even across
     /// intervening non-list wrappers. Otherwise use the nearest box parent.
     fn list_ordinal(&mut self, element: NodeId) -> i32 {
-        let mut ancestors = self
-            .doc
-            .ancestors(element)
-            .filter(|&n| self.styles.get(n).is_some_and(|s| s.display != Display::Contents));
-        let fallback = ancestors.next();
-        let mut ancestors = fallback.into_iter().chain(ancestors);
-        let Some(owner) = ancestors
-            .find(|&n| ["ol", "ul", "menu"].iter().any(|tag| self.doc.is_html_element(n, tag)))
-            .or(fallback)
-        else {
+        let boxed = |&n: &NodeId| self.styles.get(n).is_some_and(|s| s.display != Display::Contents);
+        let list = self.doc.ancestors(element).find(|&n| self.owns_items(n));
+        let Some(owner) = list.or_else(|| self.doc.ancestors(element).find(boxed)) else {
             return 1;
         };
-        let start = self
-            .doc
-            .is_html_element(owner, "ol")
-            .then(|| self.doc.attr(owner, "start"))
-            .flatten()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1);
-        let next = self.list_ordinals.entry(owner).or_insert(start);
+        let ordered = list.is_some() && self.doc.is_html_element(owner, "ol");
+        let reversed = ordered && self.doc.attr(owner, "reversed").is_some();
+        if !self.list_ordinals.contains_key(&owner) {
+            let start = ordered.then(|| self.doc.attr(owner, "start")).flatten();
+            let start = start.and_then(|v| v.trim().parse().ok());
+            let first = start.unwrap_or_else(|| if reversed { self.owned_items(owner) } else { 1 });
+            self.list_ordinals.insert(owner, first);
+        }
+        let next = self.list_ordinals.get_mut(&owner).unwrap();
         let ordinal = self
             .doc
             .is_html_element(element, "li")
@@ -2220,7 +2298,7 @@ impl Builder<'_> {
             .flatten()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(*next);
-        *next = ordinal.saturating_add(1);
+        *next = ordinal.saturating_add(if reversed { -1 } else { 1 });
         ordinal
     }
 
@@ -2541,6 +2619,10 @@ impl Builder<'_> {
                     if style.display == Display::None {
                         continue;
                     }
+                    if self.doc.is_html_element(node, "wbr") {
+                        self.word_break(node, &style, out, MAX_FRAGMENTS_PER_NODE);
+                        continue;
+                    }
                     let kind = if self.doc.is_html_element(node, "br") {
                         self.space = SpaceState::new(true);
                         BoxKind::LineBreak
@@ -2571,6 +2653,18 @@ impl Builder<'_> {
         }
     }
 
+    fn word_break(&mut self, node: NodeId, style: &Arc<ComputedValues>, out: &mut Vec<BoxId>, limit: usize) -> usize {
+        let start = out.len();
+        self.text(node, "\u{200b}", style, out, limit);
+        if style.word_space_transform().separator.is_none() {
+            // The opportunity supplies no document text in the reading order.
+            for id in &out[start..] {
+                self.boxes[id.index()].node = None;
+            }
+        }
+        out.len() - start
+    }
+
     fn text(&mut self, node: NodeId, text: &str, style: &Arc<ComputedValues>, out: &mut Vec<BoxId>, limit: usize) {
         let mut end = text.len().min(self.text_left);
         if end < text.len() {
@@ -2598,7 +2692,8 @@ impl Builder<'_> {
         } else {
             text
         };
-        let word_start = self.space.after_space;
+        let word_start = self.space.after_space || self.space.word_start;
+        self.space.word_start = case::starts_word(text, word_start);
         let ws = [' ', '\t', '\n', '\r'];
         let collapse = style.white_space == WhiteSpace::Collapse;
         let rest = if collapse { text.trim_start_matches(ws) } else { text };
@@ -2622,7 +2717,7 @@ impl Builder<'_> {
             self.space.pending_break = rest[content.len()..].contains(['\n', '\r']);
             self.space.separator = None;
         }
-        let transformed = transform_case(text, style, word_start);
+        let transformed = case::transform_case(text, style, word_start);
         for piece in process_white_space(
             &transformed,
             style.white_space,
@@ -2745,13 +2840,14 @@ impl Builder<'_> {
 
     /// `line-clamp` applies to block containers' own lines (css-overflow-4 §4): a form
     /// control's inside and a fieldset's (anonymous content box, HTML §15.3.13) are not
-    /// that element's lines, so the clamp has no effect there. A button's value is.
+    /// that element's lines, so the clamp has no effect there. A button's value is, and a
+    /// list box is a block container of its options (§15.5.15).
     fn unclamped(&self, node: NodeId, style: Arc<ComputedValues>) -> Arc<ComputedValues> {
         if style.max_lines.count.is_none() && !crate::flow::auto_clamp(&style) {
             return style;
         }
-        let control =
-            self.doc.is_html_element(node, "fieldset") || (!style.button_layout && self.widget(node).is_some());
+        let control = self.doc.is_html_element(node, "fieldset")
+            || (!style.button_layout && self.widget(node).is_some_and(|w| !w.list_box));
         if !control {
             return style;
         }
@@ -2763,43 +2859,26 @@ impl Builder<'_> {
     }
 
     // Keep lane resolution temporaries off the recursive element stack.
-    fn resolve_grid_lanes(&self, node: NodeId, style: Arc<ComputedValues>) -> Arc<ComputedValues> {
+    fn resolve_grid_layout(style: Arc<ComputedValues>) -> Arc<ComputedValues> {
         let mut style = style;
+        let rows = style.lanes_are_rows();
+        // CSS Grid 2 §9.1: a grid forced to establish an independent formatting
+        // context by containment uses a standalone track list in each subgrid axis.
+        if (style.contain.any || style.container_type != 0) && (style.grid_columns.subgrid || style.grid_rows.subgrid) {
+            let s = Arc::make_mut(&mut style);
+            for tracks in [&mut s.grid_columns, &mut s.grid_rows] {
+                if tracks.subgrid {
+                    *tracks = Default::default();
+                }
+            }
+        }
         if matches!(style.display, Display::GridLanes | Display::InlineGridLanes) {
             let s = Arc::make_mut(&mut style);
             let inline = s.display == Display::InlineGridLanes;
-            let rows = s.lanes_are_rows();
-            // Baselines and names across subgrids of inline lanes are not implemented: a block,
-            // before inline shrink-to-fit and item blockification. The tracks play no part.
-            // A lone subgrid inheriting the lane axis can use ordinary grid.
-            if inline && !s.grid_rows.subgrid && !s.grid_columns.subgrid {
-                use lhtml_css::properties::Alignment::{Baseline, LastBaseline};
-                let baseline = matches!(s.align_items, Baseline | LastBaseline)
-                    || matches!(s.justify_items, Baseline | LastBaseline);
-                let mut items = self
-                    .doc
-                    .children(node)
-                    .filter_map(|child| self.styles.get(child))
-                    .filter(|t| !t.position.is_absolute() && t.display != Display::None)
-                    .enumerate();
-                if let Some((index, child)) = items.find(|(_, t)| {
-                    // Orthogonal subgrids need the opposite axis for line-name repeats.
-                    let orthogonal =
-                        (t.writing_mode == WritingMode::HorizontalTb) != (s.writing_mode == WritingMode::HorizontalTb);
-                    let named = t.grid_rows.line_lists > 0 || t.grid_columns.line_lists > 0;
-                    (baseline || (orthogonal && named)) && (t.grid_rows.subgrid || t.grid_columns.subgrid)
-                }) {
-                    let inherits = if rows {
-                        child.grid_rows.subgrid
-                    } else {
-                        child.grid_columns.subgrid
-                    };
-                    if index != 0 || !inherits || items.next().is_some() {
-                        s.display = Display::Block;
-                        return style;
-                    }
-                }
-            }
+            // CSS Grid 3 sections 4.3 and 4.4: dense placement reuses
+            // compatible skipped space. Retain grid-auto-flow: dense
+            // for the earlier syntax.
+            s.grid_flow.dense |= s.grid_lanes_dense;
             use lhtml_css::properties::Alignment;
             let across = if rows { &mut s.align_items } else { &mut s.justify_items };
             if *across == Alignment::Normal {
@@ -2816,6 +2895,9 @@ impl Builder<'_> {
             }
             s.grid_flow.column = rows;
             s.grid_flow.lanes = true;
+            // CSS Grid 3 sections 2 and 3.2: subgrids share the grid
+            // axis. Neither their names nor their baseline alignment
+            // changes the outer display of the lanes container.
             s.display = if inline { Display::InlineGrid } else { Display::Grid };
         }
         style
@@ -2855,6 +2937,23 @@ impl Builder<'_> {
         if let Some(mut kind) = self.replacement(node, style) {
             let mut children = Vec::new();
             let mut style = style.clone();
+            // css-display-3 §2.4: a replaced element cannot be a part of a table. It is inline.
+            let table_part = !out_of_flow
+                && matches!(
+                    style.display,
+                    Display::TableCaption
+                        | Display::TableCell
+                        | Display::TableColumn
+                        | Display::TableColumnGroup
+                        | Display::TableFooterGroup
+                        | Display::TableHeaderGroup
+                        | Display::TableRow
+                        | Display::TableRowGroup
+                );
+            if table_part {
+                Arc::make_mut(&mut style).display = Display::Inline;
+            }
+            let inline_level = inline_level || table_part;
             if style.aspect_ratio.is_none() && self.doc.is_html_element(node, "video") {
                 let dimension = |name| self.doc.attr(node, name)?.trim().parse::<u32>().ok();
                 if let (Some(w), Some(h)) = (dimension("width"), dimension("height"))
@@ -2932,8 +3031,22 @@ impl Builder<'_> {
                 widget.column_count = None;
                 widget.column_width = lhtml_css::values::ComputedLengthOrAuto::Auto;
             }
+            let base_select = self.styles.base_select(node);
+            if content.closed_select && !base_select {
+                // HTML's drop-down rendering gives a non-base select a
+                // single text line. Its outer display still places the box;
+                // only a base select lays out its button contents as CSS items.
+                let display = match style.display {
+                    Display::Flex | Display::Grid => Display::Block,
+                    Display::InlineFlex | Display::InlineGrid => Display::InlineBlock,
+                    other => other,
+                };
+                if display != style.display {
+                    Arc::make_mut(&mut style).display = display;
+                }
+            }
             self.control_style(node, &mut style, content.editing);
-            let children = if self.styles.base_select(node) {
+            let children = if base_select {
                 self.base_select_children(node, &style, content)
             } else {
                 self.control_children(node, &style, content)
@@ -2967,15 +3080,25 @@ impl Builder<'_> {
         cell: Option<FrameCell>,
         out: &mut Vec<BoxId>,
     ) -> Option<(ChildFrame, Container)> {
-        let style = self.styles.get(node)?.clone();
+        let mut style = self.styles.get(node)?.clone();
         if style.display == Display::None {
             return None;
+        }
+        // A rendered wbr stays an inline break opportunity even with a
+        // block-level display, a float or clearance.
+        if self.doc.is_html_element(node, "wbr")
+            && (style.display != Display::Inline || style.float != Float::None || style.clear != Clear::None)
+        {
+            let style = Arc::make_mut(&mut style);
+            style.display = Display::Inline;
+            style.float = Float::None;
+            style.clear = Clear::None;
         }
         self.counters.apply(self.depth, &style, crate::MAX_LAYOUT_TEXT_BYTES);
         if style.display == Display::Contents {
             return Some((self.begin_children(node, style, Some(item)), Container::Contents));
         }
-        let mut style = self.resolve_grid_lanes(node, style);
+        let mut style = Self::resolve_grid_layout(style);
         let is_frameset = self.doc.is_html_element(node, "frameset");
         let border = if is_frameset || cell.is_some() {
             let s = Arc::make_mut(&mut style);
@@ -3115,14 +3238,15 @@ impl Builder<'_> {
         let start = out.len();
         let contents = matches!(container, Container::Contents);
         self.finish_element_box(frame, container, out);
+        self.scroll_buttons(node, items, out);
         if !contents {
-            self.scroll_buttons(node, items, out);
             self.scroll_marker_group(node, &style, start, items, out);
         }
     }
 
     /// css-overflow-5 §2: an element's `::scroll-button()`s follow its box as
-    /// siblings, block-start, inline-start, inline-end, block-end.
+    /// siblings, block-start, inline-start, inline-end, block-end. Those of an element
+    /// without a box (`display: contents`) follow its contents, where its box would end.
     fn scroll_buttons(&mut self, node: NodeId, items: bool, out: &mut Vec<BoxId>) {
         let buttons: Vec<_> = self.styles.scroll_buttons(node).cloned().collect();
         let mut left = MAX_FRAGMENTS_PER_NODE;
@@ -3293,9 +3417,22 @@ impl Builder<'_> {
             // a break inside a nowrap span. Positioned and float-only
             // wrappers still need their own geometry.
             let mut trailing = Vec::new();
-            let is_float = |c: &BoxId| self.boxes[c.index()].is_float();
-            let mixed =
-                style.position == Position::Static && children.iter().any(|c| !self.boxes[c.index()].block_level);
+            let inline_content = children.iter().any(|c| !self.boxes[c.index()].block_level);
+            // CSS 2.2 §9.2.1.1: a relatively positioned inline splits like any other. Its offset
+            // moves the blocks too.
+            let relative = style.position == Position::Relative
+                && children.iter().any(|c| {
+                    let b = &self.boxes[c.index()];
+                    b.block_level && !b.is_float() && !b.style.position.is_absolute()
+                });
+            let mixed = inline_content && (style.position == Position::Static || relative);
+            if mixed {
+                self.keep_floats_in_lines(&children, &style);
+            }
+            let is_float = |c: &BoxId| {
+                let b = &self.boxes[c.index()];
+                b.block_level && b.is_float()
+            };
             if mixed && children.iter().any(is_float) {
                 children = crate::float::defer_in_word(&self.boxes, children, &style);
                 if let Some(last) = children.iter().rposition(|c| !is_float(c)) {
@@ -3439,6 +3576,17 @@ impl Builder<'_> {
     /// Nested inlines split in turn. Keep empty first and last pieces for
     /// their decorations, and share the computed style across every piece.
     fn split_inline(&mut self, node: NodeId, style: Arc<ComputedValues>, children: Vec<BoxId>, out: &mut Vec<BoxId>) {
+        // §9.2.1.1: the translation of a relatively positioned inline also moves the blocks it
+        // contains, and its opacity applies to them (css-color-4 §3.3). An anonymous block with
+        // no edges carries both.
+        let carrier = (style.position == Position::Relative || style.opacity < 1.).then(|| {
+            let mut s = anonymous_style(&style);
+            s.position = style.position;
+            s.z_index = style.z_index;
+            s.opacity = style.opacity;
+            (s.top, s.right, s.bottom, s.left) = (style.top, style.right, style.bottom, style.left);
+            Arc::new(s)
+        });
         let mut first = true;
         let mut parts = 0;
         let mut run = Vec::new();
@@ -3466,9 +3614,22 @@ impl Builder<'_> {
                 }));
                 first = false;
             }
-            if let Some(id) = next {
+            let Some(id) = next else { continue };
+            let Some(carrier) = &carrier else {
                 out.push(id);
+                continue;
+            };
+            if self.room() == 0 {
+                self.truncated = true;
+                return;
             }
+            out.push(self.push(LayoutBox {
+                kind: BoxKind::AnonymousBlock,
+                node: None,
+                style: carrier.clone(),
+                block_level: true,
+                children: vec![id],
+            }));
         }
     }
 
@@ -3527,6 +3688,9 @@ impl Builder<'_> {
             parent.display,
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         );
+        if !items {
+            self.keep_floats_in_lines(&children, parent);
+        }
         // Keep static positions between runs without splitting the line.
         // A section cannot host an inline formatting context. Its anonymous
         // block supplies the cell of an implicit row even for a lone run.
@@ -3568,6 +3732,66 @@ impl Builder<'_> {
         out
     }
 
+    /// CSS 2.2 §9.5: a float between pieces of inline content shares their line, so it belongs
+    /// to their inline formatting context and splits neither the line nor the inline box around
+    /// it. One before or after all the content of a run stays a child of the block.
+    fn keep_floats_in_lines(&mut self, children: &[BoxId], parent: &ComputedValues) {
+        if parent.writing_mode != WritingMode::HorizontalTb {
+            return;
+        }
+        let holds = |b: &LayoutBox| {
+            // an inline element with nothing but floats, wrapped to be placed as a block
+            matches!(b.kind, BoxKind::Block)
+                && b.style.display == Display::Inline
+                && b.style.position == Position::Static
+                && !b.is_float()
+                && !b.children.is_empty()
+                && b.children.iter().all(|c| self.boxes[c.index()].is_float())
+        };
+        let mut waiting: Vec<BoxId> = Vec::new();
+        let mut kept = Vec::new();
+        let mut content = false;
+        for &child in children {
+            let b = &self.boxes[child.index()];
+            if b.style.position.is_absolute() {
+                continue;
+            }
+            if b.block_level && (b.is_float() || holds(b)) {
+                if content {
+                    waiting.push(child);
+                }
+            } else if b.block_level {
+                content = false;
+                waiting.clear();
+            } else if (!content || !waiting.is_empty()) && self.has_line_content(child) {
+                content = true;
+                kept.append(&mut waiting);
+            }
+        }
+        for id in kept {
+            let b = &mut self.boxes[id.index()];
+            b.block_level = false;
+            if !b.is_float() {
+                b.kind = BoxKind::Inline;
+            }
+        }
+    }
+
+    /// Whether an inline-level box puts text, a line break or an atomic box on a line.
+    fn has_line_content(&self, id: BoxId) -> bool {
+        let b = &self.boxes[id.index()];
+        if b.style.position.is_absolute() || b.is_float() {
+            return false;
+        }
+        match &b.kind {
+            BoxKind::Text(t) => {
+                !t.chars().all(|c| c == ' ') || (!t.is_empty() && !collapses_spaces(b.style.white_space))
+            }
+            BoxKind::Inline | BoxKind::InlinePart { .. } => b.children.iter().any(|&c| self.has_line_content(c)),
+            _ => true,
+        }
+    }
+
     /// An anonymous block holding only the empty start of a split inline has
     /// no line box (CSS 2.2 §9.4.2), hence no first formatted line either.
     fn lineless(&self, b: &LayoutBox) -> bool {
@@ -3601,9 +3825,22 @@ impl Builder<'_> {
             parent.display,
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         );
+        // §17.2.1 rules 1.3 and 1.4: white space around the parts of a table makes no cell, not
+        // even when it is preserved.
+        let table = matches!(
+            parent.display,
+            Display::Table
+                | Display::InlineTable
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+        );
         let only_white_space = run.iter().all(|c| {
             let b = &self.boxes[c.index()];
             match &b.kind {
+                BoxKind::Text(t) if table => t.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')),
+                BoxKind::LineBreak if table => !b.node.is_some_and(|n| self.doc.is_html_element(n, "br")),
                 BoxKind::Text(t) if items => t.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')),
                 // Preserved newlines are inline pieces. Actual br items
                 // already split the run at a block boundary.
@@ -3748,7 +3985,7 @@ enum Piece {
 }
 
 // CSS Text segment break transformation, after removing adjacent spaces.
-fn removes_break(left: Option<char>, right: Option<char>) -> bool {
+pub(crate) fn removes_break(left: Option<char>, right: Option<char>) -> bool {
     use icu_properties::{
         CodePointMapData, CodePointSetData,
         props::{EastAsianWidth as Width, EmojiPresentation, GeneralCategory, Script},
@@ -3803,49 +4040,15 @@ fn full_width(c: char) -> char {
 }
 
 fn full_size_kana(c: char) -> char {
-    const SMALL: &str = "ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿｧｨｩｪｫｬｭｮｯ";
-    const LARGE: &str = "あいうえおつやゆよわかけアイウエオツヤユヨワカケクシストヌハヒフヘホムラリルレロｱｲｳｴｵﾔﾕﾖﾂ";
+    const SMALL: &str = "ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿｧｨｩｪｫｬｭｮｯ\
+        \u{1b132}\u{1b150}\u{1b151}\u{1b152}\u{1b155}\u{1b164}\u{1b165}\u{1b166}\u{1b167}";
+    const LARGE: &str = "あいうえおつやゆよわかけアイウエオツヤユヨワカケクシストヌハヒフヘホムラリルレロｱｲｳｴｵﾔﾕﾖﾂ\
+        こゐゑをコヰヱヲン";
     SMALL
         .chars()
         .position(|s| s == c)
         .and_then(|i| LARGE.chars().nth(i))
         .unwrap_or(c)
-}
-
-/// CSS Text 3 §2.1 case transforms. `word_start` says whether the text
-/// begins a word (the text so far ends in a space or starts a block).
-fn transform_case<'a>(text: &'a str, style: &ComputedValues, word_start: bool) -> std::borrow::Cow<'a, str> {
-    use lhtml_css::properties::TextCase as T;
-    match style.text_transform.case {
-        T::None => text.into(),
-        T::Uppercase => text.to_uppercase().into(),
-        T::Lowercase => text.to_lowercase().into(),
-        T::Capitalize => {
-            // Dutch titlecases the IJ digraph as a unit (CSS Text 3 §2.1.1).
-            let dutch = style.language.as_deref().is_some_and(|l| {
-                l.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("nl")) && (l.len() == 2 || l.as_bytes()[2] == b'-')
-            });
-            let mut out = String::with_capacity(text.len());
-            let mut start = word_start;
-            let mut chars = text.chars().peekable();
-            while let Some(c) = chars.next() {
-                if start && c.is_alphanumeric() {
-                    lhtml_css::properties::TextTransform::push_titlecase(&mut out, c);
-                    if dutch && matches!(c, 'i' | 'I') && chars.next_if(|&n| matches!(n, 'j' | 'J')).is_some() {
-                        out.push('J');
-                    }
-                    start = false;
-                } else {
-                    out.push(c);
-                    start = start || c.is_whitespace();
-                    if c.is_alphanumeric() {
-                        start = false;
-                    }
-                }
-            }
-            out.into()
-        }
-    }
 }
 
 /// CSS Text phase I, for one text node. `after_space` carries "the text so far ends in a

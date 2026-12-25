@@ -1,0 +1,25 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<!-- See: a dark head over the whole width; a yellow side 40 wide beside a main part of the same height; in the main part
+     two cards, whose orange and blue halves meet at the same height although only one has two lines of
+     text; a dark foot over the whole width. -->
+<html lang=en>
+<meta charset=utf-8>
+<title>page: grid</title>
+<style>
+body { margin: 6px; font-size: 8px; line-height: 10px }
+.page { display: grid; gap: 4px; grid-template: "head head" 14px "side main" auto "foot foot" 14px / 40px 1fr }
+header { grid-area: head; background: #303030 }
+aside { grid-area: side; background: #ffe040 }
+main { grid-area: main; display: grid; gap: 4px; grid-template: auto 24px / 1fr 1fr }
+article { display: grid; grid-row: span 2; grid-template-rows: subgrid; gap: 0 }
+article b { background: #ffa000 }
+article i { background: #4080ff }
+footer { grid-area: foot; background: #303030 }
+</style>
+<div class=page>
+<header></header>
+<aside></aside>
+<main><article><b>ab<br>cd</b><i></i></article><article><b>ab</b><i></i></article></main>
+<footer></footer>
+</div>

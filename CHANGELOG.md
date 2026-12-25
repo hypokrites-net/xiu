@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The ground of the window can be see-through, from 100 % (solid, as before) down to 30 %, with `Ctrl+Shift+PgUp` and
+  `Ctrl+Shift+PgDn`, the new command `opacity`, the settings, or a value of a profile. Letters and menus keep their full
+  strength, and hard-to-read text gets more ground under it. Windows 11 can blur what is behind.
 - On Windows a tab keeps the name of the program that you started: what that program starts for itself for a moment,
   and the console host of Windows, no longer take its place.
 - The circle at the top left turns the text on and off as an old tube television does, in under half a second: a dot,
@@ -10,6 +13,9 @@
 - While the text comes on, its picture shakes a little, as a tube television's does while its circuits warm up: the dot
   trembles, the line swings past its length, and the rows waver before they stand still, each switch a little
   differently from the one before.
+- The letters stay sharp while the picture opens and closes: those the font has outlines for are drawn from them at the
+  size they have in that moment, not from resized pictures of letters. Emoji in colour, ligatures and combined letters
+  are still resized pictures. Text that stands still looks as before.
 - `F13`, `F14`, `F15` and `F16` press the four symbols at the top left of the window: hide or show the text, minimise,
   maximise, and close.
 - Menus are pop-ups over the text: a submenu opens beside its row and lies on the menu it came from, and
@@ -24,6 +30,11 @@
   their order, `row colours` one of two sets of colours, `classic` and `vivid`. They give way when the tabs need the
   room.
 - The new command `row`, also as `xiu row`.
+- The row of tabs is the last line of the window, in place of the address bar, which now shows only while you type an
+  address; `row at top` or the settings put the row back at the top.
+- HTML pages look much more as in a browser: columns, grids, tables, vertical text and text from right to left follow the
+  rules of CSS more closely, `clip-path` cuts boxes to a shape, and a click, a label or a menu in a bar that stays while
+  the page scrolls works where you see it ([what pages can do](docs/PAGES.md#what-a-page-can-look-like)).
 
 ## 1.0.0a
 

@@ -1,6 +1,6 @@
 //! Where the window's place is kept, per OS account: the registry on Windows
-//! (HKCU\Software\Liminal\Xiu, values `place`, `scheme` and `effect`), the XDG state folder on Linux
-//! (liminal-xiu/window.toml). `LIMINAL_XIU_STATE` names a folder that is used instead, on either
+//! (HKCU\Software\Liminal\Xiu, values `place`, `scheme`, `row`, `tabs`, `effect` and `opacity`), the XDG state folder
+//! on Linux (liminal-xiu/window.toml). `LIMINAL_XIU_STATE` names a folder that is used instead, on either
 //! OS, for checks and tests. Everything is behind [`PlaceStore`], with [`MemoryStore`] standing in
 //! for tests, and the registry behind [`Registry`], so no test writes the user's registry or
 //! folders.
@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::WindowPlace;
+use crate::controls::RowAt;
 
 /// The environment variable naming a folder that keeps the window's place instead of the OS's
 /// own place.
@@ -46,15 +47,31 @@ pub trait PlaceStore {
     fn save_row(&self, _row: &str) -> io::Result<()> {
         Ok(())
     }
+    /// Where the row of tabs stands: the value `tabs`, `bottom` or `top`. None when nothing (readable) is kept:
+    /// then it is the bottom.
+    fn load_tabs(&self) -> io::Result<Option<RowAt>> {
+        Ok(None)
+    }
+    fn save_tabs(&self, _at: RowAt) -> io::Result<()> {
+        Ok(())
+    }
     /// Whether the text is switched on and off as a tube television does it
     /// ([`crate::overlay::Tube`]): the value `effect`, `on` or `off`, beside the place and the
     /// scheme. None when nothing (readable) is kept: then it is on.
     fn load_effect(&self) -> io::Result<Option<bool>> {
         Ok(None)
     }
+    /// How see-through the window is, as [`xiu_command::Opacity::words`] gives it: the value
+    /// `opacity`. None when nothing (readable) is kept: then it is solid.
+    fn load_opacity(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+    fn save_opacity(&self, _words: &str) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-/// Whether `row` is what a store keeps for the row of tabs: a few words of lower-case letters, digits and `-`.
+/// Whether `row` is what a store keeps for the row of tabs, or for the opacity: a few words of lower-case letters, digits and `-`.
 fn row_words(row: &str) -> bool {
     let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b' ';
     !row.is_empty() && row.len() <= 256 && row.bytes().all(word)
@@ -75,6 +92,8 @@ pub struct MemoryStore {
     kept: Mutex<Option<WindowPlace>>,
     scheme: Mutex<Option<String>>,
     row: Mutex<Option<String>>,
+    tabs: Mutex<Option<RowAt>>,
+    opacity: Mutex<Option<String>>,
 }
 
 impl MemoryStore {
@@ -84,6 +103,28 @@ impl MemoryStore {
 }
 
 impl PlaceStore for MemoryStore {
+    fn load_opacity(&self) -> io::Result<Option<String>> {
+        let kept = self.opacity.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(kept.clone())
+    }
+
+    fn save_opacity(&self, words: &str) -> io::Result<()> {
+        if !row_words(words) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        *self.opacity.lock().unwrap_or_else(|e| e.into_inner()) = Some(words.into());
+        Ok(())
+    }
+
+    fn load_tabs(&self) -> io::Result<Option<RowAt>> {
+        Ok(*self.tabs.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn save_tabs(&self, at: RowAt) -> io::Result<()> {
+        *self.tabs.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+        Ok(())
+    }
+
     fn load_row(&self) -> io::Result<Option<String>> {
         Ok(self.row.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
@@ -231,10 +272,6 @@ fn scheme_line(line: &str) -> Option<&str> {
     value_line(line, "scheme")
 }
 
-fn row_line(line: &str) -> Option<&str> {
-    value_line(line, "row")
-}
-
 fn value_line<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let (key, value) = line.split_once('=')?;
     (key.trim() == name).then(|| value.trim().trim_matches('"'))
@@ -284,6 +321,27 @@ impl FolderStore {
         Ok(text)
     }
 
+    fn load_words(&self, name: &str) -> io::Result<Option<String>> {
+        let text = self.read_state()?.unwrap_or_default();
+        let kept = whole_lines(&text).find_map(|line| value_line(line, name));
+        Ok(kept.filter(|words| row_words(words)).map(str::to_owned))
+    }
+
+    /// Puts `name = "words"` in the place of the line of that name. The others stay.
+    fn save_words(&self, name: &str, words: &str) -> io::Result<()> {
+        if !row_words(words) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut text = String::new();
+        let kept = self.editable_state()?;
+        for line in whole_lines(&kept).filter(|line| value_line(line, name).is_none()) {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str(&format!("{name} = \"{words}\"\n"));
+        self.write_state(text, None)
+    }
+
     fn write_state(&self, mut text: String, scheme: Option<&str>) -> io::Result<()> {
         if let Some(name) = scheme {
             if name.is_empty()
@@ -310,23 +368,41 @@ fn place_key(key: &str) -> bool {
 }
 
 impl PlaceStore for FolderStore {
-    fn load_row(&self) -> io::Result<Option<String>> {
+    fn load_tabs(&self) -> io::Result<Option<RowAt>> {
+        // Somebody may have typed the line in, as with `effect` below.
         let text = self.read_state()?.unwrap_or_default();
-        let kept = whole_lines(&text).find_map(row_line);
-        Ok(kept.filter(|row| row_words(row)).map(str::to_owned))
+        Ok(text
+            .lines()
+            .find_map(|line| value_line(line, "tabs"))
+            .and_then(RowAt::named))
     }
 
-    fn save_row(&self, row: &str) -> io::Result<()> {
-        if !row_words(row) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+    fn save_tabs(&self, at: RowAt) -> io::Result<()> {
         let mut text = String::new();
-        for line in whole_lines(&self.editable_state()?).filter(|line| row_line(line).is_none()) {
+        for line in
+            whole_lines(&self.editable_state()?).filter(|line| value_line(line, "tabs").is_none())
+        {
             text.push_str(line);
             text.push('\n');
         }
-        text.push_str(&format!("row = \"{row}\"\n"));
+        text.push_str(&format!("tabs = \"{}\"\n", at.name()));
         self.write_state(text, None)
+    }
+
+    fn load_row(&self) -> io::Result<Option<String>> {
+        self.load_words("row")
+    }
+
+    fn save_row(&self, row: &str) -> io::Result<()> {
+        self.save_words("row", row)
+    }
+
+    fn load_opacity(&self) -> io::Result<Option<String>> {
+        self.load_words("opacity")
+    }
+
+    fn save_opacity(&self, words: &str) -> io::Result<()> {
+        self.save_words("opacity", words)
     }
 
     fn load_effect(&self) -> io::Result<Option<bool>> {
@@ -450,6 +526,15 @@ impl<R: Registry> RegistryStore<R> {
 }
 
 impl<R: Registry> PlaceStore for RegistryStore<R> {
+    fn load_tabs(&self) -> io::Result<Option<RowAt>> {
+        let kept = self.registry.read_string("tabs")?;
+        Ok(kept.as_deref().and_then(RowAt::named))
+    }
+
+    fn save_tabs(&self, at: RowAt) -> io::Result<()> {
+        self.registry.write_string("tabs", at.name())
+    }
+
     fn load_row(&self) -> io::Result<Option<String>> {
         let kept = self.registry.read_string("row")?;
         Ok(kept.filter(|row| row_words(row)))
@@ -460,6 +545,18 @@ impl<R: Registry> PlaceStore for RegistryStore<R> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.registry.write_string("row", row)
+    }
+
+    fn load_opacity(&self) -> io::Result<Option<String>> {
+        let kept = self.registry.read_string("opacity")?;
+        Ok(kept.filter(|words| row_words(words)))
+    }
+
+    fn save_opacity(&self, words: &str) -> io::Result<()> {
+        if !row_words(words) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.registry.write_string("opacity", words)
     }
 
     fn load_effect(&self) -> io::Result<Option<bool>> {
@@ -818,6 +915,46 @@ mod tests {
         }
         Bare.save_row("vivid").unwrap();
         assert_eq!(Bare.load_row().unwrap(), None);
+    }
+
+    #[test]
+    fn the_place_of_the_row_and_the_opacity_are_kept_beside_the_rest_in_every_store() {
+        let temp = TempFolder::new();
+        let folder = FolderStore::new(&temp.0);
+        let registry = RegistryStore::new(InMemoryRegistry::default());
+        let memory = MemoryStore::new();
+        for store in [&folder as &dyn PlaceStore, &registry, &memory] {
+            assert_eq!(store.load_tabs().unwrap(), None);
+            assert_eq!(store.load_opacity().unwrap(), None);
+            store.save_opacity("70 cells").unwrap();
+            store.save_tabs(RowAt::Bottom).unwrap();
+            store.save_tabs(RowAt::Top).unwrap();
+            store.save_row("vivid").unwrap();
+            store.save(&place()).unwrap();
+            store.save_scheme("ball").unwrap();
+            assert_eq!(store.load_tabs().unwrap(), Some(RowAt::Top));
+            assert_eq!(store.load_opacity().unwrap().as_deref(), Some("70 cells"));
+            store.save_opacity("85").unwrap();
+            assert!(store.save_opacity("85\nx = 1").is_err());
+            store.save_tabs(RowAt::Bottom).unwrap();
+            assert_eq!(store.load_tabs().unwrap(), Some(RowAt::Bottom));
+            assert_eq!(store.load_opacity().unwrap().as_deref(), Some("85"));
+            assert_eq!(store.load_row().unwrap().as_deref(), Some("vivid"));
+            assert_eq!(store.load_scheme().unwrap().as_deref(), Some("ball"));
+            assert_eq!(store.load().unwrap(), Some(place()));
+        }
+        let text = fs::read_to_string(folder.file()).unwrap();
+        assert_eq!(text.matches("opacity = ").count(), 1);
+        assert_eq!(text.matches("tabs = ").count(), 1);
+        // As somebody types it in, and a word that is no place.
+        for (line, at) in [
+            ("tabs = top", Some(RowAt::Top)),
+            ("tabs = \"bottom\"\n", Some(RowAt::Bottom)),
+            ("tabs = left\n", None),
+        ] {
+            fs::write(folder.file(), line).unwrap();
+            assert_eq!(folder.load_tabs().unwrap(), at, "{line:?}");
+        }
     }
 
     #[test]

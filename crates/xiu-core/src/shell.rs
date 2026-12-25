@@ -191,6 +191,14 @@ pub struct Shell {
     row: Vec<String>,
     row_colours: usize,
     row_changed: bool,
+    /// How see-through the window is (`opacity`, saved by the app), and in the app's words why
+    /// the system does not let it be so and why nothing behind it is blurred.
+    opacity: xiu_command::Opacity,
+    opacity_changed: bool,
+    opacity_limits: (Option<String>, Option<String>),
+    /// Where the row stands (`row at`), and whether that is still to be saved.
+    row_at: crate::controls::RowAt,
+    row_at_changed: bool,
     /// Consumed once by the window, regardless of the input path.
     requested_title: Option<String>,
     requested_times: Option<bool>,
@@ -278,6 +286,11 @@ impl Shell {
             row: Vec::new(),
             row_colours: 0,
             row_changed: false,
+            opacity: xiu_command::Opacity::SOLID,
+            opacity_changed: false,
+            opacity_limits: (None, None),
+            row_at: Default::default(),
+            row_at_changed: false,
             requested_title: None,
             requested_times: None,
             requested_scene: None,
@@ -402,6 +415,50 @@ impl Shell {
                 .collect::<Vec<_>>()
                 .join(" ")
         })
+    }
+
+    /// How see-through the window is, as [`Shell::take_opacity_change`] gave it to keep. Solid
+    /// without that, or when it cannot be read.
+    pub fn restore_opacity(&mut self, kept: Option<&str>) {
+        self.opacity = kept
+            .and_then(xiu_command::Opacity::from_words)
+            .unwrap_or_default();
+        self.opacity_changed = false;
+    }
+
+    /// The opacity to keep after it was changed.
+    pub fn take_opacity_change(&mut self) -> Option<String> {
+        std::mem::take(&mut self.opacity_changed).then(|| self.opacity.words())
+    }
+
+    /// Why the window stays solid whatever is chosen, and why nothing behind it is blurred.
+    pub fn set_opacity_limits(&mut self, solid: Option<&str>, sharp: Option<&str>) {
+        let (is_solid, is_sharp) = &self.opacity_limits;
+        if (is_solid.as_deref(), is_sharp.as_deref()) != (solid, sharp) {
+            self.opacity_limits = (solid.map(str::to_owned), sharp.map(str::to_owned));
+        }
+    }
+
+    /// Where the row of tabs stands in the window.
+    pub fn row_at(&self) -> crate::controls::RowAt {
+        self.row_at
+    }
+
+    /// The place that was kept, which is nothing new to keep.
+    pub fn set_row_at(&mut self, at: crate::controls::RowAt) {
+        self.row_at = at;
+        self.row_at_changed = false;
+    }
+
+    /// The place that a person chose, in the settings or with `row at`.
+    pub fn choose_row_at(&mut self, at: crate::controls::RowAt) {
+        self.row_at = at;
+        self.row_at_changed = true;
+    }
+
+    /// The row's place to keep after somebody chose one.
+    pub fn take_row_at_change(&mut self) -> Option<crate::controls::RowAt> {
+        std::mem::take(&mut self.row_at_changed).then_some(self.row_at)
     }
 
     /// Native window preference to save after an explicit, valid command.
@@ -1281,8 +1338,19 @@ mod tests {
         assert_eq!(s.take_row_change().as_deref(), Some("vivid"));
         assert_eq!(
             outputs(&s).last().map(String::as_str),
-            Some("row: none (colours: vivid)")
+            Some("row: none (at: bottom, colours: vivid)")
         );
+        // Its place is a setting of its own.
+        use crate::controls::RowAt;
+        assert_eq!((s.row_at(), s.take_row_at_change()), (RowAt::Bottom, None));
+        type_line(&mut s, "row at top");
+        assert_eq!(s.row_at(), RowAt::Top);
+        assert_eq!(s.take_row_at_change(), Some(RowAt::Top));
+        assert_eq!((s.take_row_at_change(), s.take_row_change()), (None, None));
+        type_line(&mut s, "row at left");
+        assert_eq!((s.row_at(), s.take_row_at_change()), (RowAt::Top, None));
+        s.set_row_at(RowAt::Bottom);
+        assert_eq!((s.row_at(), s.take_row_at_change()), (RowAt::Bottom, None));
         // What was kept is taken whole or not at all.
         for (kept, row) in [
             ("vivid host time", "host time / vivid"),

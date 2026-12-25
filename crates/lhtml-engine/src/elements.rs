@@ -7,7 +7,7 @@ mod list;
 pub(crate) use forms::link_name;
 use lhtml_display_list::{AccessibleRegion, Rect};
 use lhtml_dom::{Document, NodeId, QualName};
-use lhtml_layout::{Affine, BoxFragment, Clips, Fragment, Scrolled};
+use lhtml_layout::{Affine, BoxFragment, Fragment, Scrolled};
 use std::collections::{BTreeMap, HashMap};
 
 /// The host maps its settings to CSS variables. All values have a CSS type.
@@ -291,21 +291,18 @@ struct Touch {
 type Run = (lhtml_layout::Rect, String, Vec<(u32, f32)>);
 
 /// A painted box or text: whose it is, where, and the scrollports and clips around it.
-type Hit = (NodeId, lhtml_layout::Rect, HitClip);
-
-#[derive(Clone, Copy, Debug)]
-struct HitClip {
-    bounds: Option<lhtml_layout::Rect>,
-    shape: Option<(Affine, lhtml_layout::Rect)>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Elements {
     controls: BTreeMap<NodeId, Control>,
     permissions: BTreeMap<NodeId, PermissionControl>,
     pub(super) permission_images: HashMap<String, crate::Resource>,
     parts: HashMap<NodeId, Part>,
-    hits: Vec<Hit>,
+    /// What was painted where, for the page as last painted.
+    pub(super) hits: lhtml_paint::Hits,
+    /// Each inline SVG's painted elements, in its content box.
+    pub(super) svg_regions: HashMap<NodeId, Vec<crate::loading::SvgRegion>>,
+    /// The parts with a region, in the order of the document.
+    stops: Vec<NodeId>,
     /// The scroll bars of the list boxes, as last painted.
     bars: Vec<list::Bar>,
     bar_press: Option<list::Press>,
@@ -1135,44 +1132,48 @@ impl Elements {
     pub(super) fn overlay(&self) -> Option<(NodeId, f32, f32)> {
         self.open.as_ref().map(|m| (m.popup, m.x, m.y))
     }
-    /// `placed` maps the box's canvas coordinates through the transforms around it: parts
-    /// are hit where they are drawn, and only inside `clips`.
+    /// The accessible regions of `b` and its descendants, each with when its box was painted;
+    /// `placed` maps a box's canvas coordinates through the transforms around it.
     fn regions(
         &mut self,
         b: &BoxFragment,
         at: (f32, f32),
         placed: Affine,
-        (moved, clips, text): (Scrolled, Clips<Option<lhtml_layout::Rect>>, &dyn lhtml_text::TextSystem),
-        out: &mut Vec<AccessibleRegion>,
+        (moved, painted): (Scrolled, &mut Painted),
+        out: &mut Vec<(usize, AccessibleRegion)>,
     ) {
-        if self.hits.len() >= lhtml_display_list::MAX_ITEMS {
+        if painted.visited >= lhtml_display_list::MAX_ITEMS {
             return;
         }
         let ((x, y), moved) = moved.enter(b, at);
         let placed = b.transform_at(x, y).map_or(placed, |own| placed.then(&own));
-        let clip = clips.around(b);
         if let Some(n) = b.node
             && b.style.visibility == lhtml_css::properties::Visibility::Visible
         {
-            let r = placed.bounds(b.border_box().translate(x, y));
-            self.hits.push((
-                n,
-                r,
-                HitClip {
-                    bounds: clip,
-                    shape: None,
-                },
-            ));
-            if b.scroll_thumb.is_some() && self.forms.list_box(n) {
-                self.bars.extend(list::Bar::of(b, n, x, y, placed));
-            }
+            painted.visited += 1;
             if let Some(p) = self.parts.get(&n) {
+                // a node's boxes are painted in their order
+                let own = painted.boxes.get_mut(&n).and_then(|boxes| boxes.pop_front());
+                // what is not painted lies under all that is
+                let (rank, r) = own.map_or_else(
+                    || (0, placed.bounds(b.border_box().translate(x, y))),
+                    |(rank, own)| (rank + 1, own.seen),
+                );
+                if b.scroll_thumb.is_some()
+                    && self.forms.list_box(n)
+                    && let Some((_, own)) = own
+                {
+                    let border = b.border_box();
+                    self.bars
+                        .extend(list::Bar::of(b, n, own.border.x - border.x, own.border.y - border.y));
+                }
                 let mut name = region_name(&p.name);
                 if self.name_bytes + name.len() > lhtml_display_list::MAX_NAMES_BYTES {
                     name = "";
                 }
                 self.name_bytes += name.len();
-                out.push(AccessibleRegion {
+                self.stops.push(n);
+                let region = AccessibleRegion {
                     node: n.index() as u32,
                     role: p.role.into(),
                     name: name.to_owned(),
@@ -1185,65 +1186,40 @@ impl Elements {
                     focused: self.focus == Some(n),
                     selected: p.selected,
                     expanded: p.expanded,
-                });
+                };
+                out.push((rank, region));
             }
         }
         let (sx, sy) = b.scroll_offset;
-        let clip = match crate::scroll::child_clip(b) {
-            Some(own) => {
-                let own = placed.bounds(own.translate(x, y));
-                Some(clip.map_or(own, |outer| intersection(&outer, &own)))
-            }
-            None => clip,
-        };
         let origin = (x + b.content.x - sx, y + b.content.y - sy);
-        self.children_regions(&b.children, origin, placed, (moved, clips.inside(b, clip), text), out);
+        self.children_regions(&b.children, origin, placed, (moved, painted), out);
     }
     fn children_regions(
         &mut self,
         children: &[Fragment],
         (x, y): (f32, f32),
         placed: Affine,
-        (moved, clips, text): (Scrolled, Clips<Option<lhtml_layout::Rect>>, &dyn lhtml_text::TextSystem),
-        out: &mut Vec<AccessibleRegion>,
+        (moved, painted): (Scrolled, &mut Painted),
+        out: &mut Vec<(usize, AccessibleRegion)>,
     ) {
         for f in children {
             match f {
-                Fragment::Box(b) => self.regions(b, (x, y), placed, (moved, clips, text), out),
-                Fragment::Line(l) => self.children_regions(
-                    &l.children,
-                    (x + l.rect.x, y + l.rect.y),
-                    placed,
-                    (moved, clips, text),
-                    out,
-                ),
+                Fragment::Box(b) => self.regions(b, (x, y), placed, (moved, painted), out),
+                Fragment::Line(l) => {
+                    let at = (x + l.rect.x, y + l.rect.y);
+                    self.children_regions(&l.children, at, placed, (moved, painted), out)
+                }
                 Fragment::Text(t) => {
                     if let Some(n) = t.node
                         && t.style.visibility == lhtml_css::properties::Visibility::Visible
-                        && self.hits.len() < lhtml_display_list::MAX_ITEMS
+                        && painted.visited < lhtml_display_list::MAX_ITEMS
                     {
-                        let line = t.rect.translate(x, y);
-                        let r = placed.bounds(line);
-                        let room = lhtml_display_list::MAX_ITEMS - self.hits.len();
-                        self.hits
-                            .extend(t.hit_regions(text, (x, y)).take(room).map(|(bounds, shear)| {
-                                let map = placed.then(&shear);
-                                let shape = (shear != Affine::IDENTITY)
-                                    .then(|| map.inverse().map(|back| (back, bounds)))
-                                    .flatten();
-                                (
-                                    n,
-                                    map.bounds(bounds),
-                                    HitClip {
-                                        bounds: clips.flow(),
-                                        shape,
-                                    },
-                                )
-                            }));
+                        painted.visited += 1;
                         if self.focus == Some(n) && self.forms.caret(n).is_some() {
+                            let line = t.rect.translate(x, y);
                             let at = |g: f32| placed.apply(line.x + g, line.y).0;
                             let glyphs = t.glyphs.iter().map(|g| (g.cluster, at(g.x))).collect();
-                            self.runs.push((r, t.text.clone(), glyphs));
+                            self.runs.push((placed.bounds(line), t.text.clone(), glyphs));
                         }
                     }
                 }
@@ -1252,11 +1228,39 @@ impl Elements {
     }
 }
 
-/// The part of `a` inside `b`, of no size when they do not meet.
-fn intersection(a: &lhtml_layout::Rect, b: &lhtml_layout::Rect) -> lhtml_layout::Rect {
-    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
-    let (right, bottom) = (a.right().min(b.right()), a.bottom().min(b.bottom()));
-    lhtml_layout::Rect::new(x, y, (right - x).max(0.), (bottom - y).max(0.))
+/// Whether a region lies under one that comes before it. The last region that holds a point is to
+/// be the one seen there; while the order of the document gives that, it stays.
+fn painted_out_of_order(regions: &[(usize, AccessibleRegion)]) -> bool {
+    /// Enough for any page but one of controls inside controls, which is sorted then.
+    const MAX_PAIRS: usize = 1 << 17;
+    if regions.is_sorted_by_key(|(rank, _)| *rank) {
+        return false;
+    }
+    let mut down: Vec<_> = (0..regions.len()).collect();
+    down.sort_by(|&a, &b| regions[a].1.bounds.y.total_cmp(&regions[b].1.bounds.y));
+    let mut pairs = 0;
+    for (at, &i) in down.iter().enumerate() {
+        let (rank, a) = (regions[i].0, &regions[i].1.bounds);
+        for &j in &down[at + 1..] {
+            let (other, b) = (regions[j].0, &regions[j].1.bounds);
+            if b.y >= a.y + a.height {
+                break;
+            }
+            pairs += 1;
+            let meet = a.x < b.x + b.width && b.x < a.x + a.width && b.height > 0.;
+            if pairs > MAX_PAIRS || meet && (i < j) != (rank < other) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The boxes of the parts as painted, each with its turn, while the regions are made.
+#[derive(Default)]
+struct Painted {
+    boxes: HashMap<NodeId, std::collections::VecDeque<(usize, lhtml_paint::PaintedBox)>>,
+    visited: usize,
 }
 
 fn css_string(value: &str) -> String {
@@ -1329,21 +1333,33 @@ pub(super) fn paint(
         b.content.y += top - bounds.y;
         popup = Some(b);
     }
-    let (mut list, limits) = lhtml_paint::paint_with_backgrounds(tree, text, popup.as_ref(), backgrounds);
+    let (mut list, limits, hits) = lhtml_paint::paint_with_hits(tree, text, popup.as_ref(), backgrounds);
+    ui.hits = hits;
     if ui.interactive() {
-        ui.hits.clear();
+        ui.stops.clear();
         ui.bars.clear();
         ui.runs.clear();
         ui.name_bytes = 0;
+        let mut painted = Painted::default();
+        for (rank, own) in ui.hits.boxes().enumerate() {
+            if ui.parts.contains_key(&own.node) {
+                painted.boxes.entry(own.node).or_default().push_back((rank, own));
+            }
+        }
+        let mut regions = Vec::new();
         for b in tree.root.iter().chain(popup.iter()) {
             ui.regions(
                 b,
                 tree.page_origin(),
                 Affine::IDENTITY,
-                (Scrolled::page(tree), Clips::new(None), text),
-                &mut list.accessibility,
+                (Scrolled::page(tree), &mut painted),
+                &mut regions,
             );
         }
+        if painted_out_of_order(&regions) {
+            regions.sort_by_key(|(rank, _)| *rank);
+        }
+        list.accessibility.extend(regions.into_iter().map(|(_, region)| region));
         if let Some(rect) = ui.caret_rect()
             && list.items.len() < MAX_ITEMS
         {

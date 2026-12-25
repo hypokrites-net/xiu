@@ -1,0 +1,267 @@
+{
+  "version": {
+    "major": 0,
+    "minor": 2
+  },
+  "viewport": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "size": {
+    "width": 160.0,
+    "height": 128.0
+  },
+  "background": {
+    "r": 0,
+    "g": 0,
+    "b": 0,
+    "a": 0
+  },
+  "fonts": [
+    {
+      "family": "Liminal Fixed",
+      "postscript_name": "LiminalFixed",
+      "weight": 400,
+      "style": "Normal",
+      "stretch": 100.0,
+      "face_index": 0,
+      "fingerprint": "777703b8f71c3da1329e44aa395365d4ac94ae6831b6a51dde5e935b28eaec14",
+      "source": {
+        "Builtin": "fixed"
+      },
+      "variations": [],
+      "synthesis": {
+        "bold": false,
+        "oblique_degrees": 0.0
+      }
+    }
+  ],
+  "images": [],
+  "items": [
+    {
+      "PushStackingContext": {
+        "z_index": 0,
+        "opacity": 1.0
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 6.0,
+          "y": 6.0,
+          "width": 148.0,
+          "height": 14.0
+        },
+        "color": {
+          "r": 48,
+          "g": 48,
+          "b": 48,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 6.0,
+          "y": 24.0,
+          "width": 40.0,
+          "height": 46.0
+        },
+        "color": {
+          "r": 255,
+          "g": 224,
+          "b": 64,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 50.0,
+          "y": 24.0,
+          "width": 50.0,
+          "height": 20.0
+        },
+        "color": {
+          "r": 255,
+          "g": 160,
+          "b": 0,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 8.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 50.0,
+          "y": 31.4
+        },
+        "glyphs": [
+          {
+            "id": 97,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 98,
+            "x": 8.0,
+            "y": 0.0
+          }
+        ],
+        "text": "ab",
+        "clusters": [
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 8.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 50.0,
+          "y": 41.4
+        },
+        "glyphs": [
+          {
+            "id": 99,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 100,
+            "x": 8.0,
+            "y": 0.0
+          }
+        ],
+        "text": "cd",
+        "clusters": [
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 50.0,
+          "y": 44.0,
+          "width": 50.0,
+          "height": 26.0
+        },
+        "color": {
+          "r": 64,
+          "g": 128,
+          "b": 255,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 104.0,
+          "y": 24.0,
+          "width": 50.0,
+          "height": 20.0
+        },
+        "color": {
+          "r": 255,
+          "g": 160,
+          "b": 0,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Text": {
+        "font": 0,
+        "size": 8.0,
+        "color": {
+          "r": 0,
+          "g": 0,
+          "b": 0,
+          "a": 255
+        },
+        "origin": {
+          "x": 104.0,
+          "y": 31.4
+        },
+        "glyphs": [
+          {
+            "id": 97,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "id": 98,
+            "x": 8.0,
+            "y": 0.0
+          }
+        ],
+        "text": "ab",
+        "clusters": [
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 104.0,
+          "y": 44.0,
+          "width": 50.0,
+          "height": 26.0
+        },
+        "color": {
+          "r": 64,
+          "g": 128,
+          "b": 255,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    {
+      "Rect": {
+        "rect": {
+          "x": 6.0,
+          "y": 74.0,
+          "width": 148.0,
+          "height": 14.0
+        },
+        "color": {
+          "r": 48,
+          "g": 48,
+          "b": 48,
+          "a": 255
+        },
+        "radii": null
+      }
+    },
+    "PopStackingContext"
+  ]
+}

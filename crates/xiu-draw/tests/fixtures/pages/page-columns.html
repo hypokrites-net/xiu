@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<!-- See: three columns of text of nearly the same length with thin red lines between them; a dark heading over all three;
+     below it two boxes, the first in the first column and the second whole in the next one, not cut in two. -->
+<html lang=en>
+<meta charset=utf-8>
+<title>page: columns</title>
+<style>
+body { margin: 6px; font-size: 8px; line-height: 10px }
+main { columns: 3; column-gap: 11px; column-rule: 1px solid #ff0000 }
+p { margin: 0; orphans: 1; widows: 1 }
+h2 { column-span: all; margin: 4px 0; font-size: 8px; background: #303030; color: white }
+div { height: 24px; margin-bottom: 4px; break-inside: avoid; background: #40c040 }
+div + div { background: #4080ff }
+</style>
+<main>
+<p>one two six ten and all of it goes on to the end</p>
+<h2>Over all</h2>
+<div></div><div></div>
+</main>

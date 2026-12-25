@@ -12,8 +12,8 @@ use crate::properties::{
 };
 use crate::selectors::{Namespaces, Selector, parse_namespaced};
 use crate::syntax::{
-    BlockItem, ComponentValue, Declaration, Rule, Token, block_contents, declarations, parse_declaration_list,
-    parse_stylesheet, rules,
+    BlockItem, BlockKind, ComponentValue, Declaration, Rule, Token, block_contents, declarations,
+    parse_declaration_list, parse_stylesheet, rules,
 };
 use crate::values::{Part, ValueParser, image_resolution, parse_gradient, resolve_gradient_tokens};
 
@@ -90,6 +90,7 @@ pub(crate) enum Appearance {
     BaseSelect,
     Inherit,
     Revert,
+    RevertLayer,
     Variables(Arc<[ComponentValue]>),
 }
 
@@ -104,7 +105,8 @@ impl Appearance {
                 "none" => Some(Self::None),
                 "auto" | "initial" | "unset" => Some(Self::Auto),
                 "inherit" => Some(Self::Inherit),
-                "revert" | "revert-layer" => Some(Self::Revert),
+                "revert" => Some(Self::Revert),
+                "revert-layer" => Some(Self::RevertLayer),
                 _ => None,
             };
         }
@@ -284,6 +286,25 @@ pub(crate) fn parse_declaration(
     if let Some(axis) = PaddingAxis::from_name(name) {
         return parse_padding_pair(values, quirks_mode, axis);
     }
+    // Unlike align-self, justify-self also accepts physical edge keywords.
+    if name.eq_ignore_ascii_case("justify-self") {
+        use crate::properties::Alignment as A;
+        let mut p = ValueParser::new(values);
+        let safe = p.keyword("safe");
+        if !safe {
+            p.keyword("unsafe");
+        }
+        let edge = if p.keyword("left") {
+            Some(if safe { A::SafeLeft } else { A::Left })
+        } else if p.keyword("right") {
+            Some(if safe { A::SafeRight } else { A::Right })
+        } else {
+            None
+        };
+        if let Some(edge) = edge.filter(|_| p.is_exhausted()) {
+            return Ok(vec![PropertyDeclaration::JustifySelf(edge)]);
+        }
+    }
     crate::properties::parse_declaration(name, &supported(name, values)?, quirks_mode)
 }
 
@@ -385,8 +406,7 @@ pub(crate) fn parse_padding_pair(
     axis: PaddingAxis,
 ) -> Result<Vec<PropertyDeclaration>, DeclarationError> {
     let [start, end] = match axis {
-        // Follow the same horizontal mapping as the existing block margins.
-        PaddingAxis::Block => ["padding-top", "padding-bottom"],
+        PaddingAxis::Block => ["padding-block-start", "padding-block-end"],
         PaddingAxis::Inline => ["padding-inline-start", "padding-inline-end"],
     };
     if contains_var(values) {
@@ -568,24 +588,20 @@ fn deferred_property(name: &str, value: &[ComponentValue]) -> Option<crate::Long
         "min-height" | "min-block-size" => MinHeight,
         "max-width" | "max-inline-size" => MaxWidth,
         "max-height" | "max-block-size" => MaxHeight,
-        "color" => Color,
         _ => return None,
     };
-    fn needs_context(value: &ComponentValue, color: bool) -> bool {
+    fn needs_context(value: &ComponentValue) -> bool {
         if let ComponentValue::Block { contents, .. } = value {
-            return contents.iter().any(|v| needs_context(v, color));
+            return contents.iter().any(needs_context);
         }
         let ComponentValue::Function { name, args } = value else {
             return false;
         };
-        if color {
-            return name.eq_ignore_ascii_case("color-mix");
-        }
         ["attr", "max", "min"].iter().any(|f| name.eq_ignore_ascii_case(f))
-            || (name.eq_ignore_ascii_case("calc") && args.iter().any(|a| needs_context(a, false)))
+            || (name.eq_ignore_ascii_case("calc") && args.iter().any(needs_context))
     }
     let mut parser = ValueParser::new(value);
-    (needs_context(parser.next_value()?, id == Color) && parser.is_exhausted()).then_some(id)
+    (needs_context(parser.next_value()?) && parser.is_exhausted()).then_some(id)
 }
 
 /// A style rule: its selectors and its declarations.
@@ -610,10 +626,17 @@ pub enum CssRule {
         rules: Vec<CssRule>,
     },
     /// `@import`: the URL, resolved against the sheet's base URL when it could be. The
-    /// engine fetches it through the resource resolver.
+    /// engine fetches it through the resource resolver. `layer` puts the imported sheet in
+    /// that layer of this sheet (css-cascade-5 §2); a missing name is an anonymous layer.
     Import {
         url: String,
+        layer: Option<ImportLayer>,
+        /// The media query list after the URL, layer and `supports()`; `None` when the
+        /// import names none, so it always applies.
+        media: Option<Arc<[ComponentValue]>>,
     },
+    /// Family-specific aliases and face settings, ordered by the cascade layer walk.
+    FontSettings(Arc<crate::properties::FontRules>),
     /// `@keyframes`: its name and its keyframe blocks in source order.
     Keyframes {
         name: String,
@@ -631,6 +654,13 @@ pub enum CssRule {
     /// An at-rule that adds no rules to the cascade (`@container`, a `@supports` that does not
     /// hold, ...), kept by name for diagnostics.
     Unsupported(String),
+}
+
+/// The cascade layer an `@import` assigns the imported sheet (css-cascade-5 §2).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImportLayer {
+    Anonymous,
+    Named(Vec<String>),
 }
 
 /// Comma-separated dotted layer names from an `@layer` prelude, which allows no space inside a name. An empty list is
@@ -653,6 +683,36 @@ fn layer_name_list(prelude: &[ComponentValue]) -> Option<Vec<Vec<String>>> {
                 .collect()
         })
         .collect()
+}
+
+/// `layer` or `layer(name)` after an `@import` URL. `None` is a malformed layer name: the
+/// rest is an unknown media query and the import does not apply (css-cascade-5 §2).
+fn parse_import_layer(rest: &mut Vec<ComponentValue>) -> Option<Option<ImportLayer>> {
+    let Some(i) = rest.iter().position(|v| !v.is_whitespace()) else {
+        return Some(None);
+    };
+    match &rest[i] {
+        ComponentValue::Token(Token::Ident(n)) if n.eq_ignore_ascii_case("layer") => {
+            rest.drain(..=i);
+            Some(Some(ImportLayer::Anonymous))
+        }
+        ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("layer") => {
+            let names = layer_name_list(args);
+            rest.drain(..=i);
+            match names.as_deref() {
+                Some([name]) if !name.is_empty() => Some(Some(ImportLayer::Named(name.clone()))),
+                _ => None,
+            }
+        }
+        _ => Some(None),
+    }
+}
+
+fn import_supports(args: &[ComponentValue]) -> bool {
+    crate::supports::evaluate(&[ComponentValue::Block {
+        kind: BlockKind::Paren,
+        contents: args.to_vec(),
+    }])
 }
 
 /// One selector of a keyframe block: `from`, `to` or a percentage as a fraction
@@ -767,6 +827,7 @@ pub struct StyleSheet {
     pub local_fonts: Vec<(String, Vec<String>)>,
     /// Top-level `@font-face` rules with URL sources: the web fonts the sheet adds.
     pub font_faces: Vec<crate::properties::FontFaceRule>,
+    remaining_font_aliases: usize,
     /// Original spellings, before URL normalization, for the host's resource policy: the
     /// first [`MAX_IMPORT_REFERENCES`] top-level `@import`s or until the first byte limit.
     pub import_references: Vec<String>,
@@ -814,6 +875,7 @@ impl StyleSheet {
             font_sources: Vec::new(),
             local_fonts: Vec::new(),
             font_faces: Vec::new(),
+            remaining_font_aliases: 4096,
             import_references: Vec::new(),
             import_media: Vec::new(),
             import_references_dropped: 0,
@@ -930,24 +992,23 @@ impl StyleSheet {
                                 _ => None,
                             });
                             // after the URL: an optional layer, an optional supports(), a
-                            // media query list. Cascade layers are not applied (the sheet is
-                            // imported unlayered); a supports() condition is not evaluated
-                            // yet, so such an import is skipped rather than always applied.
+                            // media query list. A malformed layer name is an unknown media
+                            // query (the import is dropped). supports() is evaluated here.
                             let mut rest: Vec<ComponentValue> = prelude.cloned().collect();
                             let first = |rest: &[ComponentValue]| rest.iter().position(|v| !v.is_whitespace());
-                            if let Some(i) = first(&rest)
-                                && match &rest[i] {
-                                    ComponentValue::Token(Token::Ident(n)) => n.eq_ignore_ascii_case("layer"),
-                                    ComponentValue::Function { name, .. } => name.eq_ignore_ascii_case("layer"),
-                                    _ => false,
-                                }
-                            {
-                                rest.drain(..=i);
-                            }
+                            let Some(layer) = parse_import_layer(&mut rest) else {
+                                continue;
+                            };
                             if let Some(i) = first(&rest)
                                 && matches!(&rest[i], ComponentValue::Function { name, .. } if name.eq_ignore_ascii_case("supports"))
                             {
-                                continue;
+                                let ComponentValue::Function { args, .. } = rest[i].clone() else {
+                                    continue;
+                                };
+                                rest.drain(..=i);
+                                if !import_supports(&args) {
+                                    continue;
+                                }
                             }
                             let media = first(&rest).map(|_| Arc::from(rest));
                             if let Some(url) = url {
@@ -968,19 +1029,44 @@ impl StyleSheet {
                                     continue;
                                 }
                                 self.import_references.push(url.to_owned());
-                                self.import_media.push(media);
+                                self.import_media.push(media.clone());
                                 out.push(CssRule::Import {
                                     url: resolved.to_owned(),
+                                    layer,
+                                    media,
                                 });
+                            }
+                        }
+                        ("font-palette-values", Some(block)) if self.remaining_font_aliases != 0 => {
+                            let mut values = crate::properties::FontRules::default();
+                            if values
+                                .collect_palette(&at.prelude, block, &mut self.remaining_font_aliases)
+                                .is_some()
+                            {
+                                out.push(CssRule::FontSettings(Arc::new(values)));
+                            }
+                        }
+                        ("font-feature-values", Some(block)) if self.remaining_font_aliases != 0 => {
+                            let mut values = crate::properties::FontRules::default();
+                            let before = self.remaining_font_aliases;
+                            values.collect_aliases(&at.prelude, block, &mut self.remaining_font_aliases);
+                            if self.remaining_font_aliases < before {
+                                out.push(CssRule::FontSettings(Arc::new(values)));
                             }
                         }
                         ("font-face", Some(block)) if top_level => {
                             use crate::properties::FontSource;
                             let decls = declarations(block);
+                            let mut rule = CssRule::Unsupported(name);
                             if self.font_faces.len() < 64
                                 && let Some(face) = crate::properties::font_face_rule(&decls)
                                 && urls.reserve(face.sources.iter().map(String::len).sum::<usize>())
                             {
+                                let mut values = crate::properties::FontRules::default();
+                                values.add_descriptors(&face, &decls);
+                                if !values.descriptors.is_empty() {
+                                    rule = CssRule::FontSettings(Arc::new(values));
+                                }
                                 self.font_faces.push(face);
                             }
                             if self.font_sources.len() + self.local_fonts.len() < 64
@@ -996,7 +1082,7 @@ impl StyleSheet {
                                     _ => {}
                                 }
                             }
-                            out.push(CssRule::Unsupported(name));
+                            out.push(rule);
                         }
                         ("keyframes" | "-webkit-keyframes", Some(block)) => {
                             if out.iter().filter(|r| matches!(r, CssRule::Keyframes { .. })).count()
@@ -1292,6 +1378,7 @@ impl StyleSheet {
                     }
                     CssRule::Supports { rules } | CssRule::Layer { rules, .. } => walk(rules, media, out),
                     CssRule::Import { .. }
+                    | CssRule::FontSettings(_)
                     | CssRule::Unsupported(_)
                     | CssRule::Keyframes { .. }
                     | CssRule::LayerStatement { .. } => {}
@@ -1306,7 +1393,7 @@ impl StyleSheet {
         self.rules
             .iter()
             .filter_map(|r| match r {
-                CssRule::Import { url } => Some(url.as_str()),
+                CssRule::Import { url, .. } => Some(url.as_str()),
                 _ => None,
             })
             .collect()

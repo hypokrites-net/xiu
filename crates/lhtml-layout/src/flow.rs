@@ -18,13 +18,14 @@ use crate::inline::{FontInfo, Segment};
 use crate::{Edges, MAX_FRAGMENTS, MAX_FRAGMENTS_PER_NODE, MAX_LAYOUT_GLYPHS, Rect, Size};
 
 mod bidi;
+mod columns;
 mod flex;
 pub(crate) mod grid;
 mod multicol;
 mod table;
 pub(crate) mod vertical;
 
-pub(crate) use table::clear_table_wrapper_overflow;
+pub(crate) use table::{clear_table_wrapper_overflow, first_table_row_baseline};
 
 /// The viewport (the initial containing block), in CSS px.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -285,14 +286,22 @@ pub(crate) fn layout_with_budget(
         row_lines: HashMap::new(),
         flex_items: HashMap::new(),
         segments: HashMap::new(),
+        joined: HashMap::new(),
+        first_line_fonts: HashMap::new(),
         fonts: HashMap::new(),
         floats: crate::float::Floats::default(),
+        line_floats: Vec::new(),
+        float_layouts: HashMap::new(),
         floating,
         text_overflow_host: None,
         block_clamp: None,
         auto_clamps: HashMap::new(),
         balance_deferred: false,
+        spanning: None,
+        within: 0,
+        noted: Default::default(),
         columns: HashMap::new(),
+        grid_areas: HashMap::new(),
         grids,
         vertical_line: false,
         viewport_height: size.height,
@@ -390,6 +399,11 @@ pub(crate) struct Layout<'a> {
     measurements: &'a mut BlockMeasurements,
     reusable: HashMap<NodeId, BoxFragment>,
     pub(crate) floats: crate::float::Floats,
+    /// The floats among the lines that inline layout gave last, each with the index of the line
+    /// it comes before.
+    pub(crate) line_floats: Vec<(usize, BoxFragment)>,
+    /// Floats of the paragraphs being balanced, laid out once for every attempt.
+    pub(crate) float_layouts: HashMap<BoxId, BoxFragment>,
     floating: bool,
     pub(crate) tree: &'a BoxTree,
     pub(crate) text: &'a mut dyn TextSystem,
@@ -401,11 +415,14 @@ pub(crate) struct Layout<'a> {
     intrinsic: HashMap<(BoxId, Option<u32>), (f32, f32)>,
     vertical_intrinsic: HashMap<BoxId, (f32, f32)>,
     // During grid and flex measurement, affected ancestors bypass the width cache.
-    // Store the containing height for replaced descendants and the content height
-    // for nested flex containers.
+    // Store the containing height for replaced descendants and lane auto-repeat,
+    // and the content height for nested flex containers.
     intrinsic_row_heights: HashMap<BoxId, Option<f32>>,
     /// Each text box's shaped segments (they do not depend on the available width).
     pub(crate) segments: HashMap<BoxId, (Rc<Vec<Segment>>, bool)>,
+    /// What the text beside a text box does to its shaping, until its segments are shaped.
+    pub(crate) joined: HashMap<BoxId, crate::inline::Joined>,
+    pub(crate) first_line_fonts: HashMap<BoxId, Rc<crate::inline::FirstLineFonts>>,
     /// Font metrics by style (the tree keeps every style alive while it runs).
     pub(crate) fonts: HashMap<usize, FontInfo>,
     /// The block container whose `text-overflow` and `overflow` apply to the lines of the
@@ -418,11 +435,19 @@ pub(crate) struct Layout<'a> {
     auto_clamps: HashMap<BoxId, i32>,
     /// Balanced lines waited for a `line-clamp: auto` container's clamp.
     pub(crate) balance_deferred: bool,
+    /// The content box of the multi-column container in whose block formatting context the
+    /// layout is: what a spanner spans.
+    spanning: Option<ContainingBlock>,
+    /// How many multi-column containers are around, and what they have to know of their contents.
+    within: usize,
+    noted: columns::Noted,
     /// Each multi-column container's column count and pitch, as last laid out.
     pub(crate) columns: HashMap<NodeId, (usize, f32)>,
     /// Each grid container's columns and rows, as last laid out.
     pub(crate) grids: HashMap<NodeId, [Option<UsedTracks>; 2]>,
-    vertical_line: bool,
+    /// Positioned descendants' grid areas relative to their containing padding box.
+    pub(crate) grid_areas: HashMap<BoxId, Rect>,
+    pub(crate) vertical_line: bool,
     viewport_height: f32,
 }
 
@@ -728,7 +753,7 @@ fn block_width(
 
 // CSS Sizing 4: specified ratios relate the dimensions selected by
 // box-sizing. Layout otherwise works in content dimensions.
-fn ratio_size(style: &ComputedValues, size: f32, from: f32, to: f32, to_width: bool) -> Option<f32> {
+pub(crate) fn ratio_size(style: &ComputedValues, size: f32, from: f32, to: f32, to_width: bool) -> Option<f32> {
     let ratio = style.aspect_ratio?.ratio;
     let size = if style.box_sizing == BoxSizing::BorderBox {
         size + from
@@ -793,7 +818,6 @@ pub(crate) fn auto_clamp(style: &ComputedValues) -> bool {
     style.clamp_continue == lhtml_css::properties::ClampContinue::Collapse
         && (style.max_lines.auto || style.max_lines.count.is_none())
         && !multicol::is_multicol(style)
-        && style.writing_mode == WritingMode::HorizontalTb
 }
 
 // A block between the clamp container and a clamp point, in the terms `cut_blocks` uses.
@@ -838,7 +862,8 @@ fn definite_height(style: &ComputedValues, cb_height: Option<f32>) -> bool {
 /// Block alignment (including button labels) uses only spare space. Flex and grid perform
 /// their own content distribution. A floated button is blockified to flow-root and still
 /// centres its label. So does a one-line text field, whatever its display and
-/// `align-content` say.
+/// `align-content` say. A line taller than the field sticks out evenly on both sides, into the
+/// padding first: what overflowed at the end alone would be cut off sooner.
 pub(crate) fn centre_content(style: &ComputedValues, room: f32, children: &mut [Fragment]) {
     let centred = style.text_field
         || matches!(
@@ -848,7 +873,7 @@ pub(crate) fn centre_content(style: &ComputedValues, room: f32, children: &mut [
     if !centred || style.writing_mode != WritingMode::HorizontalTb {
         return;
     }
-    let dy = room.max(0.) / 2.;
+    let dy = if style.text_field { room } else { room.max(0.) } / 2.;
     for child in children {
         match child {
             Fragment::Box(b) if !b.style.position.is_absolute() => b.content.y += dy,
@@ -977,6 +1002,30 @@ fn survives_clamp(style: &ComputedValues, absolute_cb_survives: bool) -> bool {
     (absolute_cb_survives || style.position == lhtml_css::properties::Position::Fixed)
         && (!style.left.is_auto() || !style.right.is_auto())
         && (!style.top.is_auto() || !style.bottom.is_auto())
+}
+
+/// A box that is cut off by a clamp still makes one group of its descendants that are not
+/// (css-color-4 §3.3): `kept` in an anonymous block that carries the opacity of its `style`.
+fn opacity_group(style: &ComputedValues, kept: Vec<Fragment>) -> Fragment {
+    let mut group = crate::box_tree::anonymous_style(style);
+    group.opacity = style.opacity;
+    Fragment::Box(BoxFragment {
+        kind: FragmentKind::AnonymousBlock,
+        node: None,
+        style: Arc::new(group),
+        content: Rect::default(),
+        padding: Edges::default(),
+        border: Edges::default(),
+        margin: Edges::default(),
+        children: kept.into(),
+        image: None,
+        scrollable_overflow: None,
+        scroll_offset: (0., 0.),
+        scroll_origin: (0., 0.),
+        scroll_thumb: None,
+        border_gap: None,
+        flex_baselines: [None; 2],
+    })
 }
 
 // Empty split-inline tails and collapsible whitespace may produce no line.
@@ -1122,9 +1171,8 @@ impl Layout<'_> {
         edge: f32,
         basis: Option<f32>,
     ) {
-        let auto_table = matches!(style.display, Display::Table | Display::InlineTable)
-            && (style.table_layout == lhtml_css::properties::TableLayout::Auto || style.width.is_auto());
-        if !auto_table
+        let table = matches!(style.display, Display::Table | Display::InlineTable);
+        if !table
             && !matches!(style.min_width, ComputedLengthOrAuto::Intrinsic(_))
             && !matches!(style.max_width, ComputedLengthOrNone::Intrinsic(_))
         {
@@ -1153,9 +1201,12 @@ impl Layout<'_> {
         if let ComputedLengthOrNone::Intrinsic(k) = style.max_width {
             style.max_width = ComputedLengthOrNone::Length(length(k));
         }
-        // Automatic tables cannot shrink below the grid's minimum, even
-        // under a definite width or max-width. Keep larger author minima.
-        if auto_table && min + extra > resolve_size(style.min_width, basis).unwrap_or(0.) {
+        // Tables cannot shrink below the grid's minimum, even under a
+        // definite width or max-width. Keep larger author minima.
+        if table
+            && let Some(min) = self.table_min_width(id)
+            && min + extra > resolve_size(style.min_width, basis).unwrap_or(0.)
+        {
             style.min_width = ComputedLengthOrAuto::Length(ComputedLength::Px(min + extra));
         }
     }
@@ -1216,8 +1267,58 @@ impl Layout<'_> {
     ) -> (BoxFragment, CollapsedBlockMargins) {
         let b = self.tree.get(id);
         let style = b.style.clone();
+        let vertical_grid = vertical::vertical_grid(b);
+        if vertical_grid || vertical::flow_box(self.tree, b) && !style.fieldset_layout {
+            let mut fragment = if vertical_grid && style.width.is_auto() && style.grid_columns.auto_repeat.is_some() {
+                // The box tree retains the normal block stretch for automatic repeats.
+                let (padding, border) = self.table_edges(id, cb.width);
+                let (width, _, _) = block_width(
+                    &style,
+                    cb.width,
+                    available,
+                    padding.horizontal() + border.horizontal(),
+                    None,
+                    direction,
+                );
+                self.vertical_box(
+                    id,
+                    cb,
+                    vertical::InlineSize::Item {
+                        margin_basis: cb.width,
+                        block_basis: Some(cb.width),
+                        width: Some(width),
+                        height: None,
+                    },
+                )
+            } else {
+                self.vertical_box(id, cb, vertical::InlineSize::Shrink(cb.width))
+            };
+            let (_, left, right) = block_width(
+                &style,
+                cb.width,
+                available,
+                fragment.padding.horizontal() + fragment.border.horizontal(),
+                Some(fragment.content.width),
+                direction,
+            );
+            if b.node.is_some() {
+                fragment.kind = FragmentKind::Block;
+            } else {
+                fragment.kind = FragmentKind::AnonymousBlock;
+            }
+            fragment.content.x += left - fragment.margin.left;
+            fragment.content.y -= fragment.margin.top;
+            fragment.margin.left = left;
+            fragment.margin.right = right;
+            let margins = CollapsedBlockMargins {
+                start: CollapsedMargin::new(fragment.margin.top),
+                end: CollapsedMargin::new(fragment.margin.bottom),
+                collapsed_through: false,
+            };
+            return (fragment, margins);
+        }
         if style.fieldset_layout && vertical::flow_box(self.tree, b) {
-            let mut fragment = self.vertical_box(id, cb, vertical::InlineSize::Shrink);
+            let mut fragment = self.vertical_box(id, cb, vertical::InlineSize::Shrink(cb.width));
             let width = fragment.border_box().width;
             let rest = available - width - fragment.margin.horizontal();
             if direction == Direction::Rtl {
@@ -1253,24 +1354,14 @@ impl Layout<'_> {
                 (style.display == Display::Table || matches!(style.width, ComputedLengthOrAuto::Intrinsic(_))).then(
                     || {
                         let margin = margins_auto_zero(&style, cb.width);
-                        self.shrink_to_fit(id, available - margin.horizontal() - horizontal)
+                        let (height, min, max) =
+                            block_heights(&style, cb.height, padding.vertical() + border.vertical());
+                        self.with_intrinsic_height(id, height.map(|h| clamp(h, min, max)), |layout| {
+                            layout.shrink_to_fit(id, available - margin.horizontal() - horizontal)
+                        })
                     },
                 )
             });
-        // A scrollport clips at the padding edge, where text-overflow puts its
-        // marker. Match the snapped inner border so a fractional clip cannot leave
-        // a seam between the marker and the border; a box without a marker keeps
-        // its width (paint snaps the clip itself).
-        let specified = specified.map(|width| {
-            if style.is_scroll_container()
-                && border.horizontal() > 0.
-                && style.text_overflow != lhtml_css::properties::TextOverflow::Clip
-            {
-                ((width + padding.horizontal()).round() - padding.horizontal()).max(0.)
-            } else {
-                width
-            }
-        });
         let (width, margin_left, margin_right) =
             block_width(&style, cb.width, available, horizontal, specified, direction);
         let margin_top = style.margin_top.resolve(Some(cb.width)).unwrap_or(0.0);
@@ -1476,37 +1567,18 @@ impl Layout<'_> {
             if matches!(basis, HeightBasis::Indefinite) {
                 children_cb.height = None;
             }
-            let (mut flow, mut bottom) = self.flow_in_context(id, children_cb, establishes_bfc, start_collapses);
-            // css-overflow-4 §4.3: clamp after the last line within the used
-            // height's bound.
-            if auto_clamp(style) {
-                let limit = height.unwrap_or(f32::INFINITY).min(max_height).max(min_height);
-                // A first layout with a clamp past every line finds the clamp
-                // point; balanced lines wait for it (css-overflow-4 §4.3).
-                let deferred = std::mem::take(&mut self.balance_deferred);
-                self.auto_clamps.insert(id, CLAMP_PROBE);
-                (flow, bottom) = self.flow_in_context(id, children_cb, establishes_bfc, start_collapses);
-                let mut kept = i32::MAX;
-                for _ in 0..3 {
-                    let mut points = ClampPoints {
-                        limit,
-                        max_lines: style.max_lines.count.unwrap_or(i32::MAX),
-                        lines: 0,
-                        total: 0,
-                        fit: 0,
-                    };
-                    points.visit(&flow.children, &mut Vec::new(), children_cb.height);
-                    let balance = std::mem::take(&mut self.balance_deferred);
-                    if !(points.fit < points.total || balance) || points.fit >= kept {
-                        break;
-                    }
-                    kept = points.fit;
-                    self.auto_clamps.insert(id, kept);
-                    (flow, bottom) = self.flow_in_context(id, children_cb, establishes_bfc, start_collapses);
-                }
-                self.auto_clamps.remove(&id);
-                self.balance_deferred = deferred;
-            }
+            let flow_once =
+                |layout: &mut Self| layout.flow_in_context(id, children_cb, establishes_bfc, start_collapses);
+            let (flow, bottom) = if auto_clamp(style) && style.writing_mode == WritingMode::HorizontalTb {
+                self.auto_clamped(
+                    id,
+                    clamp(height.unwrap_or(f32::INFINITY), min_height, max_height),
+                    flow_once,
+                    |(flow, _), points| points.visit(&flow.children, &mut Vec::new(), children_cb.height),
+                )
+            } else {
+                flow_once(self)
+            };
             if ratio_minimum {
                 // CSS Sizing 4 §5.2 and CSS 2.2 §10.6.3. Count complete
                 // lines and only the end margin that stays inside the box.
@@ -1558,23 +1630,84 @@ impl Layout<'_> {
             && used_height == 0.0
             && min_height <= 0.0;
         let mut children = flow.children;
-        centre_content(style, used_height - content_height.max(float_bottom), &mut children);
+        let spare = used_height - content_height.max(float_bottom);
+        if style.writing_mode != WritingMode::HorizontalTb
+            && vertical::GridAxes(style.writing_mode).direction(style.direction) == Direction::Rtl
+            && vertical::horizontal_control_contents(self.tree, self.tree.get(id))
+        {
+            // A horizontal widget value still starts at the control's inline-start edge.
+            for child in &mut children {
+                match child {
+                    Fragment::Line(line) => line.rect.y += spare,
+                    Fragment::Box(b) if !b.style.position.is_absolute() => b.content.y += spare,
+                    _ => {}
+                }
+            }
+        } else {
+            centre_content(style, spare, &mut children);
+        }
         (used_height, children, margins, flow.flex_baselines)
+    }
+
+    /// css-overflow-4 §5.3: a `line-clamp: auto` container ends at the last clamp point within
+    /// `limit`, the most its block size can be. `lay` lays out its contents and `points` finds
+    /// their clamp points.
+    fn auto_clamped<T>(
+        &mut self,
+        id: BoxId,
+        limit: f32,
+        mut lay: impl FnMut(&mut Self) -> T,
+        points: impl Fn(&T, &mut ClampPoints),
+    ) -> T {
+        let max_lines = self.tree.get(id).style.max_lines.count.unwrap_or(i32::MAX);
+        // A first layout with a clamp past every line finds the clamp
+        // point; balanced lines wait for it.
+        let deferred = std::mem::take(&mut self.balance_deferred);
+        self.auto_clamps.insert(id, CLAMP_PROBE);
+        let mut laid = lay(self);
+        let mut kept = i32::MAX;
+        for _ in 0..3 {
+            let mut found = ClampPoints {
+                limit,
+                max_lines,
+                lines: 0,
+                total: 0,
+                fit: 0,
+            };
+            points(&laid, &mut found);
+            let balance = std::mem::take(&mut self.balance_deferred);
+            if !(found.fit < found.total || balance) || found.fit >= kept {
+                break;
+            }
+            kept = found.fit;
+            self.auto_clamps.insert(id, kept);
+            laid = lay(self);
+        }
+        self.auto_clamps.remove(&id);
+        self.balance_deferred = deferred;
+        laid
     }
 
     /// CSS 2.2 §10.6.7. Only a BFC root encloses the floats in its
     /// context, including floats inside ordinary block descendants.
     fn flow_in_context(&mut self, id: BoxId, cb: ContainingBlock, independent: bool, collapse: bool) -> (Flow, f32) {
+        let spanning = self.spanning;
+        if independent || columns::holds_spanners(&self.tree.get(id).style) {
+            self.spanning = None;
+        }
         if !independent {
-            return (self.contents(id, cb, collapse), 0.);
+            let flow = self.contents(id, cb, collapse);
+            self.spanning = spanning;
+            return (flow, 0.);
         }
         let outer = std::mem::take(&mut self.floats);
         let flow = self.contents(id, cb, false);
+        self.spanning = spanning;
         // A clamp isolates its floats but they do not extend its auto
         // height, even when all the lines fit. A multicol's floats went to its
         // columns, whose height already holds them.
         let bottom = if self.clamp_limit(id, &self.tree.get(id).style).is_some()
-            || multicol::is_multicol(&self.tree.get(id).style)
+            || multicol::has_horizontal_columns(&self.tree.get(id).style)
         {
             0.
         } else {
@@ -1587,7 +1720,7 @@ impl Layout<'_> {
     /// Lays out a block container's children: block-level boxes one under another, or its
     /// inline content in lines.
     fn contents(&mut self, id: BoxId, cb: ContainingBlock, start_collapses: bool) -> Flow {
-        if multicol::is_multicol(&self.tree.get(id).style) {
+        if multicol::has_horizontal_columns(&self.tree.get(id).style) {
             return self.multicol(id, cb);
         }
         self.single_column(id, cb, start_collapses)
@@ -1595,6 +1728,7 @@ impl Layout<'_> {
 
     /// Treat the first formatted line as an inline around the baseline-aligned
     /// content. Only after wrapping do we know which fragments belong to it.
+    /// Aligned with the line box it has been placed with the line's other subtrees.
     fn align_first_line(
         &mut self,
         block: &Arc<ComputedValues>,
@@ -1602,9 +1736,9 @@ impl Layout<'_> {
         lines: &mut [crate::fragment::LineFragment],
     ) {
         use lhtml_css::properties::VerticalAlign::{Bottom, Length, Top};
-        if !matches!(first.vertical_align, Bottom | Length(_)) {
+        let Length(length) = first.vertical_align else {
             return;
-        }
+        };
         let Some(index) = lines.iter().position(|l| !crate::inline::is_placeholder_line(l)) else {
             return;
         };
@@ -1640,18 +1774,11 @@ impl Layout<'_> {
                 Fragment::Line(_) => continue,
             });
         }
-        let dy = match first.vertical_align {
-            Bottom => (line.rect.height - bottom).max(0.),
-            Length(length) => {
-                let (a, b) = self.line_parts(first);
-                let raise = length.resolve(Some(a + b));
-                let baseline = above.max(line.baseline + raise);
-                let dy = baseline - line.baseline - raise;
-                line.baseline = baseline;
-                dy
-            }
-            _ => unreachable!(),
-        };
+        let (a, b) = self.line_parts(first);
+        let raise = length.resolve(Some(a + b));
+        let baseline = above.max(line.baseline + raise);
+        let dy = baseline - line.baseline - raise;
+        line.baseline = baseline;
         let growth = (bottom + dy).max(line.baseline + below).max(line.rect.height) - line.rect.height;
         line.rect.height += growth;
         for child in &mut line.children {
@@ -1775,6 +1902,7 @@ impl Layout<'_> {
                             rect: Rect::new(x, y, width, height),
                             baseline: above,
                             forced_break: false,
+                            cleared: 0.,
                             children: vec![Fragment::Box(self.placeholder(child, 0., 0.))],
                             direction: b.style.direction,
                         }));
@@ -1811,18 +1939,32 @@ impl Layout<'_> {
                         ..state
                     });
                 }
-                let fragment = if self.floating {
+                // an anonymous child's lines follow this container (or this one's host)
+                if tree.get(child).node.is_none() {
+                    self.text_overflow_host = if b.node.is_none() { host } else { Some(id) };
+                }
+                let spanning = self
+                    .spanning
+                    .filter(|_| next.style.column_span == lhtml_css::properties::ColumnSpan::All);
+                let fragment = if let Some(cb) = spanning {
+                    let floats = std::mem::take(&mut self.floats);
+                    let (mut fragment, margins) = self.block_level(child, cb, true, cb.width, b.style.direction);
+                    self.floats = floats;
+                    // The columns before it hold their floats, so it stands below them.
+                    let floor = self.floats.clear(Clear::Both);
+                    if floor.is_finite() {
+                        placement.clear_to(floor, margins.start);
+                    }
+                    placement.place_block(&mut fragment, margins);
+                    fragment
+                } else if self.floating {
                     self.flow_child(child, cb, &mut placement, b.style.direction)
                 } else {
-                    // an anonymous child's lines follow this container (or this one's host)
-                    if tree.get(child).node.is_none() {
-                        self.text_overflow_host = if b.node.is_none() { host } else { Some(id) };
-                    }
                     let (mut fragment, margins) = self.block_level(child, cb, false, cb.width, b.style.direction);
-                    self.text_overflow_host = None;
                     placement.place_block(&mut fragment, margins);
                     fragment
                 };
+                self.text_overflow_host = None;
                 let nested = std::mem::replace(&mut self.block_clamp, saved);
                 children.push(Fragment::Box(fragment));
                 if let Some(state) = &mut clamp
@@ -1877,7 +2019,11 @@ impl Layout<'_> {
                 let first_line = self.tree.first_lines.get(&id).cloned();
                 self.ellipsize(&mut lines, cb.width, &block, first_line.as_ref(), &marker);
             }
-            for mut line in lines {
+            for item in self.with_line_floats(lines) {
+                let Fragment::Line(mut line) = item else {
+                    children.push(item);
+                    continue;
+                };
                 // CSS Text §4.1.2: inline layout keeps the source run for a
                 // collapsed line-end space. A standalone run (e.g. after an
                 // inline-block) must not extend the scrollable area.
@@ -1921,17 +2067,43 @@ impl Layout<'_> {
     // Preserve inset descendants without laying out the discarded subtree.
     fn positioned_in_skipped_block(&mut self, id: BoxId, children: &mut Vec<Fragment>) {
         use lhtml_css::properties::Position;
-        let mut pending = vec![(id, true)];
-        while let Some((child, absolute)) = pending.pop() {
-            let b = self.tree.get(child);
-            if b.style.position.is_absolute() {
-                if survives_clamp(&b.style, absolute) && self.budget.take(1, 0) {
-                    children.push(Fragment::Box(self.placeholder(child, 0., 0.)));
+        enum Step {
+            Visit(BoxId, bool),
+            Leave(BoxId),
+        }
+        // What is kept so far of each box around the current one that has an opacity.
+        let mut groups: Vec<Vec<Fragment>> = Vec::new();
+        let mut pending = vec![Step::Visit(id, true)];
+        while let Some(step) = pending.pop() {
+            let kept = match step {
+                Step::Visit(child, absolute) => {
+                    let b = self.tree.get(child);
+                    if b.style.position.is_absolute() {
+                        if !survives_clamp(&b.style, absolute) || !self.budget.take(1, 0) {
+                            continue;
+                        }
+                        Fragment::Box(self.placeholder(child, 0., 0.))
+                    } else {
+                        if !b.style.is_transformed() {
+                            if b.style.opacity < 1. {
+                                groups.push(Vec::new());
+                                pending.push(Step::Leave(child));
+                            }
+                            let absolute = absolute && b.style.position == Position::Static;
+                            pending.extend(b.children.iter().rev().map(|&c| Step::Visit(c, absolute)));
+                        }
+                        continue;
+                    }
                 }
-            } else if !b.style.is_transformed() {
-                let absolute = absolute && b.style.position == Position::Static;
-                pending.extend(b.children.iter().rev().map(|&c| (c, absolute)));
-            }
+                Step::Leave(id) => {
+                    let kept = groups.pop().unwrap_or_default();
+                    if kept.is_empty() || !self.budget.take(1, 0) {
+                        continue;
+                    }
+                    opacity_group(&self.tree.get(id).style, kept)
+                }
+            };
+            groups.last_mut().unwrap_or(&mut *children).push(kept);
         }
     }
 
@@ -1941,6 +2113,8 @@ impl Layout<'_> {
     fn keep_positioned_after_clamp(&mut self, id: BoxId, children: &mut Vec<Fragment>) {
         use lhtml_css::properties::Position;
         let mut retained = HashSet::new();
+        let mut kept_floats = HashSet::new();
+        let mut pieces = HashSet::new();
         let mut fragments = vec![children.as_slice()];
         while let Some(items) = fragments.pop() {
             for item in items {
@@ -1952,39 +2126,106 @@ impl Layout<'_> {
                         | FragmentKind::GridPlaceholder(child, ..) => {
                             retained.insert(child);
                         }
-                        _ => fragments.push(&b.children),
+                        _ => {
+                            if b.style.float != lhtml_css::properties::Float::None {
+                                kept_floats.extend(b.node);
+                            } else if b.kind == FragmentKind::Inline {
+                                pieces.extend(b.node);
+                            }
+                            fragments.push(&b.children);
+                        }
                     },
                     Fragment::Text(_) => {}
                 }
             }
         }
         let tree = self.tree;
-        // A positioned inline box contains its absolutely positioned descendants while a
-        // piece of it is kept: their placeholders go into that piece.
-        let mut pending = vec![(id, None)];
-        while let Some((parent, holder)) = pending.pop() {
-            for &child in &tree.get(parent).children {
-                let style = &tree.get(child).style;
-                if !style.position.is_absolute() {
-                    if !style.is_transformed()
-                        && matches!(tree.get(child).kind, BoxKind::Inline | BoxKind::InlinePart { .. })
-                    {
-                        let positioned = style.position != Position::Static;
-                        pending.push((child, if positioned { tree.get(child).node } else { holder }));
+        // The placeholders of what an inline box contains or makes one group with go into its
+        // piece while one is kept. Of a box that is gone a positioned one takes with it what it
+        // contains, and the opacity of any other still applies.
+        #[derive(Clone, Copy)]
+        struct Place {
+            piece: Option<NodeId>,
+            absolute: bool,
+        }
+        enum Step {
+            Visit(BoxId, Place),
+            Leave(BoxId, Place),
+        }
+        let mut groups: Vec<Vec<Fragment>> = Vec::new();
+        let mut pending = Vec::new();
+        let steps = |parent: BoxId, place: Place, pending: &mut Vec<Step>| {
+            let children = &tree.get(parent).children;
+            pending.extend(children.iter().rev().map(|&c| Step::Visit(c, place)));
+        };
+        let place = Place {
+            piece: None,
+            absolute: true,
+        };
+        steps(id, place, &mut pending);
+        while let Some(step) = pending.pop() {
+            let (kept, place) = match step {
+                Step::Visit(child, place) => {
+                    let b = tree.get(child);
+                    let style = &b.style;
+                    if b.is_float() {
+                        // a float that went with its line leaves what it does not contain
+                        if b.node.is_some_and(|node| !kept_floats.contains(&node)) {
+                            let mut kept = Vec::new();
+                            self.positioned_in_skipped_block(child, &mut kept);
+                            let into = groups.last_mut().unwrap_or(&mut *children);
+                            into.extend(kept);
+                        }
+                        continue;
                     }
-                } else if survives_clamp(style, true) && !retained.contains(&child) {
-                    let holder = holder.filter(|_| style.position != Position::Fixed);
-                    let into = match holder {
-                        None => Some(&mut *children),
-                        Some(node) => inline_piece(children, node),
-                    };
-                    if let Some(into) = into
-                        && self.budget.take(1, 0)
-                    {
-                        into.push(Fragment::Box(self.placeholder(child, 0., 0.)));
+                    if !style.position.is_absolute() {
+                        if !style.is_transformed() && matches!(b.kind, BoxKind::Inline | BoxKind::InlinePart { .. }) {
+                            let positioned = style.position != Position::Static;
+                            let place = if b.node.is_some_and(|node| pieces.contains(&node)) {
+                                Place {
+                                    piece: if positioned || style.opacity < 1. {
+                                        b.node
+                                    } else {
+                                        place.piece
+                                    },
+                                    ..place
+                                }
+                            } else {
+                                if style.opacity < 1. {
+                                    groups.push(Vec::new());
+                                    pending.push(Step::Leave(child, place));
+                                }
+                                Place {
+                                    absolute: place.absolute && !positioned,
+                                    ..place
+                                }
+                            };
+                            steps(child, place, &mut pending);
+                        }
+                        continue;
                     }
+                    if !survives_clamp(style, place.absolute) || retained.contains(&child) || !self.budget.take(1, 0) {
+                        continue;
+                    }
+                    (Fragment::Box(self.placeholder(child, 0., 0.)), place)
                 }
-            }
+                Step::Leave(id, place) => {
+                    let kept = groups.pop().unwrap_or_default();
+                    if kept.is_empty() || !self.budget.take(1, 0) {
+                        continue;
+                    }
+                    (opacity_group(&tree.get(id).style, kept), place)
+                }
+            };
+            let into = match (groups.last_mut(), place.piece) {
+                (Some(group), _) => group,
+                (None, Some(node)) => match inline_piece(children, node) {
+                    Some(piece) => piece,
+                    None => continue,
+                },
+                (None, None) => &mut *children,
+            };
+            into.push(kept);
         }
     }
 
@@ -2013,8 +2254,14 @@ impl Layout<'_> {
                     }
                 }
                 Fragment::Box(b) if !b.style.is_transformed() => {
+                    let mut group = Vec::new();
+                    let faded = b.style.opacity < 1.;
+                    let into = if faded { &mut group } else { &mut *kept };
                     for child in b.children.iter() {
-                        collect(child, absolute && b.style.position == Position::Static, kept);
+                        collect(child, absolute && b.style.position == Position::Static, into);
+                    }
+                    if !group.is_empty() {
+                        kept.push(opacity_group(&b.style, group));
                     }
                 }
                 _ => {}
@@ -2294,10 +2541,12 @@ impl Layout<'_> {
         } else {
             cb
         };
-        let mut fragment = if vertical::flow_box(self.tree, self.tree.get(id)) {
-            self.vertical_box(id, physical_cb, vertical::InlineSize::Shrink)
+        let mut fragment = if vertical_line && vertical::vertical_grid(self.tree.get(id)) {
+            self.sized_atomic_with_margin_basis(id, physical_cb, None, None, HeightBasis::Normal, cb.width)
+        } else if vertical::flow_box(self.tree, self.tree.get(id)) {
+            self.vertical_box(id, physical_cb, vertical::InlineSize::Shrink(cb.width))
         } else {
-            self.sized_atomic(id, physical_cb, None, None, HeightBasis::Normal)
+            self.sized_atomic_with_margin_basis(id, physical_cb, None, None, HeightBasis::Normal, cb.width)
         };
         self.vertical_line = vertical_line;
         if vertical_line {
@@ -2313,14 +2562,63 @@ impl Layout<'_> {
         forced_height: Option<f32>,
         basis: HeightBasis,
     ) -> BoxFragment {
+        self.sized_atomic_with_margin_basis(id, cb, forced_width, forced_height, basis, cb.width)
+    }
+
+    fn sized_atomic_with_margin_basis(
+        &mut self,
+        id: BoxId,
+        cb: ContainingBlock,
+        forced_width: Option<f32>,
+        forced_height: Option<f32>,
+        basis: HeightBasis,
+        margin_basis: f32,
+    ) -> BoxFragment {
         let b = self.tree.get(id);
+        if vertical::sized_in_columns(self.tree, b) {
+            return self.vertical_box(
+                id,
+                cb,
+                vertical::InlineSize::Item {
+                    margin_basis,
+                    block_basis: Some(cb.width),
+                    width: forced_width,
+                    height: forced_height,
+                },
+            );
+        }
         let mut style = b.style.clone();
-        let (padding, border) = self.table_edges(id, cb.width);
-        let margin = margins_auto_zero(&style, cb.width);
+        let (padding, border) = self.table_edges(id, margin_basis);
+        let margin = margins_auto_zero(&style, margin_basis);
+        // The limits of a subgrid's size do not count where its parent's tracks give it.
+        let subgridded = self.subgridded_sizes(id);
+        if subgridded.0 {
+            let s = Arc::make_mut(&mut style);
+            s.min_width = ComputedLengthOrAuto::Auto;
+            s.max_width = ComputedLengthOrNone::None;
+        }
+        if subgridded.1 {
+            let s = Arc::make_mut(&mut style);
+            s.min_height = ComputedLengthOrAuto::Auto;
+            s.max_height = ComputedLengthOrNone::None;
+        }
         // A flex target has already accounted for intrinsic minimums.
         // A smaller numeric maximum cannot override them on reflow.
         if forced_width.is_some() && matches!(style.min_width, ComputedLengthOrAuto::Intrinsic(_)) {
             Arc::make_mut(&mut style).max_width = ComputedLengthOrNone::None;
+        }
+        if self.within > 0
+            && let Some(node) = b.node
+        {
+            let stretched = forced_height.is_some() && style.height.is_auto();
+            if stretched != self.noted.stretched.contains(&node) {
+                let known = Rc::make_mut(&mut self.noted.stretched);
+                if stretched {
+                    known.insert(node)
+                } else {
+                    known.remove(&node)
+                };
+            }
         }
         if let Some(h) = forced_height {
             if matches!(style.min_height, ComputedLengthOrAuto::Intrinsic(_)) {
@@ -2382,8 +2680,14 @@ impl Layout<'_> {
             match self.table_width(id, resolve_size(style.width, Some(cb.width))) {
                 Some(w) => content_size(w, &style, horizontal),
                 None => {
-                    // shrink-to-fit (CSS 2.1 10.3.9)
-                    self.shrink_to_fit(id, cb.width - margin.horizontal() - horizontal)
+                    // shrink-to-fit (CSS 2.1 10.3.9), for the height that is already known
+                    let available = cb.width - margin.horizontal() - horizontal;
+                    let height = if grid::lane_repeat_transfers_min_height(&style) {
+                        cb.height
+                    } else {
+                        forced_height
+                    };
+                    self.with_intrinsic_height(id, height, |layout| layout.shrink_to_fit(id, available))
                         .max(transferred_minimum(&style, cb.height, padding, border).unwrap_or_default())
                 }
             }
@@ -2478,11 +2782,30 @@ impl Layout<'_> {
         // css-contain-2 §3.1/§3.2: a size-contained box's widths are those of an empty box.
         let b = self.tree.get(id);
         let contain = b.style.contain;
-        if contain.size || contain.inline_size {
+        let columns = vertical::sized_in_columns(self.tree, b);
+        if contain.size || contain.inline_size && !columns {
             let width = b
                 .style
                 .contain_intrinsic_width
-                .unwrap_or_else(|| grid::empty_grid_extent(b, false));
+                .unwrap_or_else(|| grid::empty_grid_extent(b, columns));
+            return (width, width);
+        }
+        if columns {
+            let height = self.intrinsic_row_heights.get(&id).copied().flatten();
+            let fragment = self.vertical_box(
+                id,
+                ContainingBlock {
+                    width: 0.,
+                    height: None,
+                },
+                vertical::InlineSize::Item {
+                    margin_basis: 0.,
+                    block_basis: None,
+                    width: None,
+                    height,
+                },
+            );
+            let width = fragment.content.width;
             return (width, width);
         }
         if let Some(widths) = self.table_intrinsic_widths(id) {
@@ -2493,8 +2816,14 @@ impl Layout<'_> {
         if let Some(widths) = self.intrinsic_track_widths(id) {
             return widths;
         }
+        let columns = multicol::has_horizontal_columns(&b.style);
         if !b.children.iter().all(|&c| tree.get(c).block_level) {
-            return self.inline_intrinsic_widths(id);
+            let widths = self.inline_intrinsic_widths(id);
+            return if columns {
+                multicol::intrinsic_widths(&b.style, widths)
+            } else {
+                widths
+            };
         }
         let flex = uses_flex_layout(&b.style);
         let intrinsic_row = flex && horizontal_main(&b.style);
@@ -2521,17 +2850,47 @@ impl Layout<'_> {
                 )
             });
         let mut widths = (0.0f32, 0.0f32);
+        // A spanner is as wide as all the columns together (css-multicol-1 §6.1).
+        let mut spanned = (0.0f32, 0.0f32);
+        let mut balanced = (intrinsic_row && flex::balances_unconstrained(&b.style)).then(Vec::new);
+        let flex_gap = if intrinsic_row {
+            flex::axis_gaps(&b.style, None, None).0
+        } else {
+            0.
+        };
         let mut gutter = 0.;
         let mut floats = 0.;
         for &child in &b.children {
             if tree.get(child).style.position.is_absolute() {
                 continue;
             }
+            // CSS 2.2 §10.3.5: without soft wraps, the floats before and after a run of inline
+            // content stand beside its first and last line.
+            let item = tree.get(child);
+            if matches!(item.kind, BoxKind::AnonymousBlock)
+                && !flex
+                && !self.vertical_line
+                && item.style.writing_mode == WritingMode::HorizontalTb
+                && !item.children.iter().all(|&c| tree.get(c).block_level)
+            {
+                let (min, max, last) = self.inline_run_widths(child, floats);
+                widths = (widths.0.max(min), widths.1.max(max));
+                floats = last;
+                continue;
+            }
             let (min, max) = if flex {
                 self.flex_contribution(&b.style, child, flex_height)
+            } else if vertical::sized_in_columns(tree, tree.get(child)) {
+                let (p, e) = self.table_edges(id, 0.);
+                let (height, min, max) = block_heights(&b.style, None, p.vertical() + e.vertical());
+                self.item_intrinsic_widths(child, height.map(|h| clamp(h, min, max)), false)
             } else {
                 self.outer_intrinsic_widths(child)
             };
+            if columns && item.style.column_span == lhtml_css::properties::ColumnSpan::All {
+                spanned = (spanned.0.max(min), spanned.1.max(max));
+                continue;
+            }
             if intrinsic_columns {
                 widths.0 += gutter + min;
                 widths.1 += gutter + max;
@@ -2590,13 +2949,12 @@ impl Layout<'_> {
                 } else {
                     widths.0.max(min)
                 };
-                widths.1 += gutter + max;
-                let gap = if b.style.flex_direction.row() {
-                    b.style.column_gap
+                if let Some(items) = &mut balanced {
+                    items.push((t.order, max));
                 } else {
-                    b.style.row_gap
-                };
-                gutter = gap.resolve(None).unwrap_or_default();
+                    widths.1 += gutter + max;
+                }
+                gutter = flex_gap;
                 continue;
             }
             if tree.get(child).is_float() {
@@ -2610,9 +2968,15 @@ impl Layout<'_> {
             widths = (widths.0.max(min), widths.1.max(max).max(floats));
         }
         if intrinsic_row {
+            if let Some(items) = balanced {
+                widths.1 = flex::balanced_main_size(&b.style, items, flex_gap);
+            }
             widths.1 = widths.1.max(widths.0);
         } else if flex {
-            widths.1 = self.wrapped_column_width(id, widths.1);
+            widths = self.wrapped_cross_widths(id, widths);
+        } else if columns {
+            let (min, max) = multicol::intrinsic_widths(&b.style, widths);
+            widths = (min.max(spanned.0), max.max(spanned.1));
         }
         widths
     }
@@ -2811,7 +3175,24 @@ fn natural_ratio(image: &ImageInfo) -> Option<f32> {
     }
 }
 
-fn replaced_ratio(content: &ReplacedContent) -> Option<f32> {
+/// The view box of an image or a canvas; it has an area whenever there is one.
+fn view_box(content: &ReplacedContent, style: &ComputedValues) -> Option<(f32, f32, f32, f32)> {
+    match content {
+        ReplacedContent::Canvas { width, height } => style.object_view_box.resolve((*width, *height)),
+        _ => crate::fragment::object_view_box(content.image()?, style),
+    }
+}
+
+fn replaced_ratio(content: &ReplacedContent, style: &ComputedValues) -> Option<f32> {
+    if style.contain.size {
+        // css-contain-2 §3.1: contained content has no natural ratio. The attributes of a
+        // canvas give one all the same: they stand for `aspect-ratio` (HTML §15.4.3).
+        if content.image().is_some() {
+            return None;
+        }
+    } else if let Some((_, _, w, h)) = view_box(content, style) {
+        return Some(w / h);
+    }
     match content {
         ReplacedContent::Canvas { width, height } if *width > 0. && *height > 0. => Some(width / height),
         _ => content.image().and_then(natural_ratio),
@@ -2844,6 +3225,15 @@ fn replaced_dimensions(
         ReplacedContent::Canvas { width, height } => (*width, *height),
         ReplacedContent::Image(_) => image.map_or((0., 0.), |i| (i.width, i.height)),
     };
+    // css-images-5 §5.4: a view box replaces the natural size, except with size
+    // containment, which uses contain-intrinsic-size or 0.
+    if style.contain.size {
+        w = style.contain_intrinsic_width.unwrap_or(0.);
+        h = style.contain_intrinsic_height.unwrap_or(0.);
+    } else if let Some((_, _, vw, vh)) = view_box(content, style) {
+        w = vw;
+        h = vh;
+    }
     // CSS 2.2 §10.3.2. With only a natural ratio, use the available
     // width before applying min/max constraints. Embedded documents
     // also fill that width when they have no natural ratio.
@@ -2861,7 +3251,7 @@ fn replaced_dimensions(
         w = (basis - margins_auto_zero(style, basis).horizontal() - padding.horizontal() - border.horizontal()).max(0.);
         h = svg.ratio.map_or(h, |r| w / r);
     }
-    let natural = replaced_ratio(content);
+    let natural = replaced_ratio(content, style);
     let specified = style.aspect_ratio.is_some_and(|r| !r.auto || natural.is_none());
     let dx = padding.horizontal() + border.horizontal();
     let dy = padding.vertical() + border.vertical();
@@ -2880,6 +3270,8 @@ fn replaced_dimensions(
         );
     }
     let (width, height) = match (width, height) {
+        (Some(width), None) if !specified && style.contain.size => (width, natural.map_or(h, |r| width / r)),
+        (None, Some(height)) if !specified && style.contain.size => (natural.map_or(w, |r| height * r), height),
         (Some(width), None) if !specified && w > 0. => (width, width * (h / w)),
         (None, Some(height)) if !specified && h > 0. => (height * (w / h), height),
         (None, None) if w > 0. && h > 0. => {

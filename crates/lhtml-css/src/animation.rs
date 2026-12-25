@@ -3,58 +3,64 @@
 //!
 //! `opacity` and the filters are sampled at any time. Every other property is given to the cascade
 //! where an animation holds still: before its start or after its end with a fill mode that covers
-//! it, paused, and all through a page that is a still. While an animation runs those properties
-//! keep the style's own value.
+//! it, paused, and all through a page that is a still. While an animation runs they have a value
+//! where it does not move: between two keyframes with the same value, and on a step that is at one
+//! of them. Elsewhere they keep the style's own value.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::media::MediaContext;
+use lhtml_dom::{Document, NodeId};
+
 use crate::properties::{
     AnimationDirection, AnimationFillMode, AnimationIterationCount, AnimationPlayState, AnimationTimingFunction,
     ComputedValues, FilterFunction, LonghandId, PropertyDeclaration,
 };
-use crate::stylesheet::{CssRule, DeclarationBlock, Importance, Keyframe, PaddingAxis, StyleSheet};
+use crate::stylesheet::{DeclarationBlock, Importance, Keyframe, PaddingAxis};
 
 /// The time of a page that is a still: every animation that ends has ended, and one that goes on
 /// for ever is at the start of a turn.
 pub const STILL: f32 = f32::INFINITY;
 
-/// The `@keyframes` in effect, by name.
-pub type KeyframesByName<'a> = HashMap<&'a str, &'a [Keyframe]>;
+/// The `@keyframes` in effect, by tree and name ([`crate::layers::keyframes_in_effect`]).
+#[derive(Clone, Debug)]
+pub struct KeyframesByName<'a> {
+    doc: &'a Document,
+    /// A tree is told by the host of its shadow root, the document's by `None`.
+    rules: HashMap<(Option<NodeId>, &'a str), &'a [Keyframe]>,
+}
 
-/// Adds the `@keyframes` of `sheet` that `media` lets through. A later one of the same name wins.
-pub fn collect_keyframes<'a>(sheet: &'a StyleSheet, media: &MediaContext, out: &mut KeyframesByName<'a>) {
-    fn collect<'a>(
-        rules: &'a [CssRule],
-        media: &MediaContext,
-        in_layer: bool,
-        layered: bool,
-        out: &mut KeyframesByName<'a>,
-    ) {
-        for rule in rules {
-            match rule {
-                CssRule::Keyframes { name, frames } if in_layer == layered => {
-                    out.insert(name, frames);
-                }
-                CssRule::Media { query, rules } if crate::media::evaluate(query, media) => {
-                    collect(rules, media, in_layer, layered, out)
-                }
-                CssRule::Supports { rules } => collect(rules, media, in_layer, layered, out),
-                CssRule::Layer { rules, .. } if layered => collect(rules, media, true, layered, out),
-                _ => {}
+impl<'a> KeyframesByName<'a> {
+    pub fn new(doc: &'a Document, rules: HashMap<(Option<NodeId>, &'a str), &'a [Keyframe]>) -> Self {
+        Self { doc, rules }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// The keyframes a name stands for that a rule in `tree` says: those of that tree, else those
+    /// of the tree its host is in, and so on outwards (css-scoping-1 §3.5, tree-scoped references).
+    pub fn find(&self, mut tree: Option<NodeId>, name: &str) -> Option<&'a [Keyframe]> {
+        loop {
+            if let Some(frames) = self.rules.get(&(tree, name)) {
+                return Some(frames);
             }
+            tree = self.doc.shadow_host(tree?);
         }
     }
-    // Those outside every layer win. Among layers the last one written wins, whatever the order of the layers.
-    collect(&sheet.rules, media, false, true, out);
-    collect(&sheet.rules, media, false, false, out);
+
+    pub fn of(&self, animation: &Animation<'_>) -> Option<&'a [Keyframe]> {
+        self.find(animation.tree, animation.name)
+    }
 }
 
 /// One entry of an element's `animation` lists.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Animation<'a> {
     pub name: &'a str,
+    /// The tree of the rule that says the name.
+    pub tree: Option<NodeId>,
     /// Of one turn, in milliseconds.
     pub duration: f32,
     pub function: &'a AnimationTimingFunction,
@@ -87,6 +93,7 @@ impl ComputedValues {
         self.animation_name.iter().enumerate().filter_map(|(i, name)| {
             Some(Animation {
                 name: name.as_deref()?,
+                tree: self.animation_tree,
                 duration: nth(&self.animation_duration, i).copied().unwrap_or(0.),
                 function: nth(&self.animation_timing_function, i).unwrap_or(&AnimationTimingFunction::Ease),
                 iterations: nth(&self.animation_iteration_count, i)
@@ -154,7 +161,7 @@ impl ComputedValues {
         effect: impl Fn(Around<'_, '_>) -> Option<F>,
     ) -> T {
         for animation in self.animations() {
-            if let Some(&frames) = keyframes.get(animation.name)
+            if let Some(frames) = keyframes.of(&animation)
                 && let Some(place) = animation.place(now)
                 && let Some(effect) = effect(Around {
                     frames,
@@ -168,15 +175,36 @@ impl ComputedValues {
         value
     }
 
-    /// The places of the animations that hold still at `now`, by their index: the cascade gives
-    /// the same style for as long as they are the same.
-    pub fn held_animations(&self, keyframes: &KeyframesByName<'_>, now: f32) -> Vec<(usize, Place)> {
+    /// What the animations add to the cascade at `now`, by their index: it gives the same style for
+    /// as long as this is the same.
+    pub fn held_animations<'k>(&self, keyframes: &KeyframesByName<'k>, now: f32) -> Vec<(usize, HeldAnimation<'k>)> {
+        let held = |animation: Animation<'_>| {
+            let frames = keyframes.of(&animation)?;
+            let place = animation.place(now)?;
+            if place.holds {
+                return Some(HeldAnimation::Place(place));
+            }
+            let resting = held(Around {
+                frames,
+                place,
+                function: animation.function,
+            });
+            (!resting.is_empty()).then(|| HeldAnimation::Resting(resting.into_iter().map(|held| held.0).collect()))
+        };
         self.animations()
             .enumerate()
-            .filter(|(_, animation)| keyframes.contains_key(animation.name))
-            .filter_map(|(i, animation)| Some((i, animation.place(now).filter(|place| place.holds)?)))
+            .filter_map(|(i, animation)| Some((i, held(animation)?)))
             .collect()
     }
+}
+
+/// What one animation adds to the cascade.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HeldAnimation<'k> {
+    /// Time does not move it from this place.
+    Place(Place),
+    /// It runs, and these values do not move where it is.
+    Resting(Vec<&'k PropertyDeclaration>),
 }
 
 impl Animation<'_> {
@@ -258,18 +286,12 @@ impl<'f> Around<'f, '_> {
     /// the one to the other. No value stands for what the element has without the animation, at the
     /// start and the end. `None` when no keyframe has a value.
     fn of<T: Clone>(&self, find: impl Fn(&'f PropertyDeclaration) -> Option<T>) -> Option<(Option<T>, Option<T>, f32)> {
-        self.of_blocks(|block| {
+        let find = |block: &'f DeclarationBlock| {
             let declared = block.declarations.iter().rev();
             declared
                 .filter(|(_, importance)| *importance == Importance::Normal)
                 .find_map(|(declaration, _)| find(declaration.typed()))
-        })
-    }
-
-    fn of_blocks<T: Clone>(
-        &self,
-        find: impl Fn(&'f DeclarationBlock) -> Option<T>,
-    ) -> Option<(Option<T>, Option<T>, f32)> {
+        };
         let at = self.place.at;
         let mut left: (f32, Option<T>, Option<&DeclarationBlock>) = (0., None, None);
         let mut right: (f32, Option<T>) = (1., None);
@@ -338,12 +360,12 @@ fn filters((from, to, q): (Option<Filters>, Option<Filters>, f32)) -> impl FnOnc
 /// A declaration that a keyframe has for an element, with the pair of paddings it is half of.
 pub(crate) type Held<'a> = (&'a PropertyDeclaration, Option<PaddingAxis>);
 
-/// The declarations that animations which hold still add to the cascade, found once for each place.
+/// The declarations that animations add to the cascade, found once for each place.
 pub(crate) struct HeldKeyframes<'a> {
     now: f32,
     keyframes: KeyframesByName<'a>,
     #[allow(clippy::type_complexity)]
-    known: HashMap<(*const Keyframe, u32, bool), Vec<(AnimationTimingFunction, Arc<[Held<'a>]>)>>,
+    known: HashMap<(*const Keyframe, u32, bool, bool), Vec<(AnimationTimingFunction, Arc<[Held<'a>]>)>>,
 }
 
 impl<'a> HeldKeyframes<'a> {
@@ -363,13 +385,13 @@ impl<'a> HeldKeyframes<'a> {
     pub fn of(&mut self, style: &ComputedValues) -> Vec<Held<'a>> {
         let mut out = Vec::new();
         for animation in style.animations() {
-            let Some(&frames) = self.keyframes.get(animation.name) else {
+            let Some(frames) = self.keyframes.of(&animation) else {
                 continue;
             };
-            let Some(place) = animation.place(self.now).filter(|place| place.holds) else {
+            let Some(place) = animation.place(self.now) else {
                 continue;
             };
-            let key = (frames.as_ptr(), place.at.to_bits(), place.before);
+            let key = (frames.as_ptr(), place.at.to_bits(), place.before, place.holds);
             let known = self.known.entry(key).or_default();
             let held = match known.iter().find(|(function, _)| function == animation.function) {
                 Some((_, held)) => held.clone(),
@@ -390,13 +412,20 @@ impl<'a> HeldKeyframes<'a> {
     }
 }
 
-/// The value of each property at a place that is on a keyframe. One between two keyframes is left
-/// out: only `opacity` and the filters are mixed.
+/// The value of each property that is on a keyframe at a place. One between two keyframes is left
+/// out, as only `opacity` and the filters are mixed, unless both have the same value. While time
+/// moves the place, one that is at a keyframe for no more than a moment is left out too: it is there
+/// for a time only with an easing of steps.
 fn held<'f>(around: Around<'f, '_>) -> Vec<Held<'f>> {
     #[derive(PartialEq, Eq, Hash)]
     enum Key<'a> {
         Longhand(LonghandId),
         Custom(&'a str),
+    }
+    #[derive(Default)]
+    struct Sides<'f> {
+        left: Option<(f32, Held<'f>, &'f DeclarationBlock)>,
+        right: Option<(f32, Held<'f>)>,
     }
     let key = |declaration: &'f PropertyDeclaration| match declaration {
         PropertyDeclaration::Custom(name, _) => Some(Key::Custom(name)),
@@ -406,25 +435,63 @@ fn held<'f>(around: Around<'f, '_>) -> Vec<Held<'f>> {
             .filter(|id| !id.name().starts_with("animation-"))
             .map(Key::Longhand),
     };
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for (declaration, _) in around.frames.iter().flat_map(|frame| &frame.block.declarations) {
-        let Some(wanted) = key(declaration).filter(|wanted| !seen.contains(wanted)) else {
-            continue;
-        };
-        let value = around.of_blocks(|block| {
-            let mut declared = block.declarations.iter().enumerate().rev();
-            declared.find_map(|(i, (declaration, importance))| {
-                (*importance == Importance::Normal && key(declaration).as_ref() == Some(&wanted))
-                    .then(|| (declaration, block.pending_padding_pairs.get(&i).copied()))
-            })
-        });
-        seen.insert(wanted);
-        match value {
-            Some((from, _, 0.)) => out.extend(from),
-            Some((_, to, 1.)) => out.extend(to),
-            _ => {}
+    let at = around.place.at;
+    // In the order the keyframes first name the properties.
+    let mut places = HashMap::new();
+    let mut found: Vec<Sides<'f>> = Vec::new();
+    for frame in around.frames {
+        let block = &*frame.block;
+        // The last keyframe before the place, and the first one after it.
+        let offsets = || frame.selectors.iter().map(|selector| selector.offset());
+        let before = offsets().filter(|&offset| offset <= at).reduce(f32::max);
+        let after = offsets().filter(|&offset| offset > at).reduce(f32::min);
+        for (i, (declaration, importance)) in block.declarations.iter().enumerate() {
+            let Some(key) = key(declaration) else { continue };
+            let place = *places.entry(key).or_insert_with(|| {
+                found.push(Sides::default());
+                found.len() - 1
+            });
+            if *importance != Importance::Normal {
+                continue;
+            }
+            let value = (declaration, block.pending_padding_pairs.get(&i).copied());
+            let sides = &mut found[place];
+            if let Some(offset) = before.filter(|&offset| sides.left.is_none_or(|left| offset >= left.0)) {
+                sides.left = Some((offset, value, block));
+            }
+            if let Some(offset) = after.filter(|&offset| sides.right.is_none_or(|right| offset <= right.0)) {
+                sides.right = Some((offset, value));
+            }
         }
     }
-    out
+    found
+        .into_iter()
+        .filter_map(|Sides { left, right }| {
+            let (from, to) = (left.map(|left| left.1), right.map(|right| right.1));
+            if from == to {
+                return from;
+            }
+            let start = left.map_or(0., |left| left.0);
+            if start >= 1. {
+                return from;
+            }
+            let function = left.and_then(|left| own_function(left.2)).unwrap_or(around.function);
+            if !around.place.holds && !function.is_stepped() {
+                return None;
+            }
+            let q = (at - start) / (right.map_or(1., |right| right.0) - start);
+            let q = if around.place.before && q == 0. {
+                0.
+            } else {
+                function.apply(q)
+            };
+            if q == 0. {
+                from
+            } else if q == 1. {
+                to
+            } else {
+                None
+            }
+        })
+        .collect()
 }

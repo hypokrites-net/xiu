@@ -36,8 +36,28 @@ pub struct Backdrop {
     vertices: u32,
 }
 
+/// What is there keeps as much of its colour as a vertex's colour says, and takes the vertex's
+/// alpha in place of its own: a see-through ground under a picture that left its alpha open.
+pub const VEIL: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::Src,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent::REPLACE,
+};
+
 impl Backdrop {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        Self::with_blend(device, format, wgpu::BlendState::ALPHA_BLENDING)
+    }
+
+    /// As [`Backdrop::new`], laid on what is there by `blend`.
+    pub fn with_blend(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        blend: wgpu::BlendState,
+    ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("liminal-xiu backdrop"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -67,7 +87,7 @@ impl Backdrop {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),

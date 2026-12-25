@@ -29,11 +29,14 @@
 
 #![forbid(unsafe_code)]
 
+mod color;
 #[cfg(feature = "cosmic")]
 mod cosmic;
+pub use color::ColorFont;
 mod fixed;
 mod fixed_web;
 pub mod unicode;
+mod variants;
 pub mod webfont;
 
 #[cfg(feature = "cosmic")]
@@ -45,6 +48,7 @@ pub use unicode::{BidiRun, BreakOpportunity, Script};
 /// [`webfont::decode_font`]) and the descriptors that select it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WebFont {
+    pub overrides: MetricOverrides,
     /// The CSS family name the rule adds the face to, ASCII lowercase.
     pub family: String,
     pub data: std::sync::Arc<Vec<u8>>,
@@ -62,6 +66,7 @@ impl WebFont {
     /// [`TextSystem::set_web_fonts`] without hashing the data again.
     pub fn same(&self, other: &WebFont) -> bool {
         std::sync::Arc::ptr_eq(&self.data, &other.data)
+            && self.overrides == other.overrides
             && self.family == other.family
             && self.weight == other.weight
             && self.style == other.style
@@ -82,7 +87,11 @@ impl WebFont {
         let stretch = stretch_rank(width, width.max(self.stretch.0).min(self.stretch.1));
         let style = match (query.style, self.style) {
             (a, b) if a == b => 0,
-            (FontStyle::Italic, FontStyle::Oblique) | (FontStyle::Oblique, FontStyle::Italic) => 1,
+            (FontStyle::Italic, FontStyle::Oblique) if query.synthesis.oblique_only => 4,
+            // CSS Fonts 4, font-style matching: italic may use oblique,
+            // but an oblique request tries upright before an italic cut.
+            (FontStyle::Italic, FontStyle::Oblique) => 1,
+            (FontStyle::Oblique, FontStyle::Italic) => 4,
             (FontStyle::Normal, _) => 2,
             _ => 3,
         };
@@ -149,6 +158,12 @@ pub enum Family {
 /// What a font is asked for by (CSS Fonts 4's font matching inputs).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontQuery {
+    /// Synthesis permissions apply after matching real faces and variable axes.
+    pub synthesis: SynthesisOptions,
+    /// The slnt coordinate came from font-style, so descriptor limits still apply.
+    pub automatic_slant: bool,
+    /// Overrides indexed by CSS family, applied only to matching document faces.
+    pub web_settings: std::sync::Arc<[WebSettings]>,
     /// Tried in order; the first family with a face wins.
     pub families: Vec<Family>,
     /// 1 to 1000 (400 normal, 700 bold).
@@ -162,7 +177,134 @@ pub struct FontQuery {
     pub optical_size: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SynthesisOptions {
+    pub weight: bool,
+    pub style: bool,
+    pub oblique_only: bool,
+    /// High-level variants eligible for fallback when native forms are missing.
+    pub small_caps: bool,
+    pub position: bool,
+}
+
+impl Default for SynthesisOptions {
+    fn default() -> Self {
+        Self {
+            weight: true,
+            style: true,
+            oblique_only: false,
+            small_caps: false,
+            position: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebSettings {
+    pub family: String,
+    pub face: Option<FaceSelector>,
+    pub features: Vec<FontFeature>,
+    pub variations: std::sync::Arc<std::collections::BTreeMap<[u8; 4], f32>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceSelector {
+    pub explicit_weight: bool,
+    pub oblique_range: Option<(f32, f32)>,
+    pub weight: (u16, u16),
+    pub style: FontStyle,
+    pub stretch: (f32, f32),
+    pub unicode_range: Vec<(u32, u32)>,
+}
+
 impl FontQuery {
+    #[cfg(feature = "cosmic")]
+    fn settings_for<'a>(&'a self, web: &WebFont) -> impl Iterator<Item = &'a WebSettings> {
+        self.web_settings.iter().filter(move |s| {
+            s.family.eq_ignore_ascii_case(&web.family)
+                && s.face.as_ref().is_none_or(|f| {
+                    f.weight == web.weight
+                        && f.style == web.style
+                        && f.stretch == web.stretch
+                        && f.unicode_range == web.unicode_range
+                })
+        })
+    }
+
+    #[cfg(feature = "cosmic")]
+    fn web_selector(&self, web: &WebFont) -> Option<&FaceSelector> {
+        self.settings_for(web).find_map(|s| s.face.as_ref())
+    }
+
+    #[cfg(feature = "cosmic")]
+    fn web_query(&self, web: &WebFont) -> std::borrow::Cow<'_, Self> {
+        let mut query = std::borrow::Cow::Borrowed(self);
+        let Some(settings) = self.settings_for(web).find(|s| s.face.is_some()) else {
+            return query;
+        };
+        let face = settings.face.as_ref().unwrap();
+        // Only automatic coordinates are limited by the face descriptors.
+        // A low-level setting on the element still wins over both.
+        if face.explicit_weight {
+            query.to_mut().weight = self.weight.clamp(face.weight.0, face.weight.1);
+        }
+        let mut axes = settings.variations.clone();
+        if let Some((low, high)) = face.oblique_range {
+            let degrees = if self.style == FontStyle::Normal {
+                0.
+            } else {
+                self.oblique_degrees()
+            };
+            std::sync::Arc::make_mut(&mut axes)
+                .entry(*b"slnt")
+                .or_insert(-degrees.clamp(low, high));
+            if face.style == FontStyle::Normal {
+                std::sync::Arc::make_mut(&mut axes).entry(*b"ital").or_insert(0.);
+            }
+        }
+        if !axes.is_empty() {
+            for (&tag, &v) in self.variations.iter() {
+                if self.automatic_slant && tag == *b"slnt" && axes.contains_key(&tag) {
+                    continue;
+                }
+                std::sync::Arc::make_mut(&mut axes).insert(tag, v);
+            }
+            query.to_mut().variations = axes;
+        }
+        query
+    }
+
+    #[cfg(feature = "cosmic")]
+    fn oblique_degrees(&self) -> f32 {
+        if self.automatic_slant
+            && let Some(&angle) = self.variations.get(b"slnt")
+        {
+            return (-angle).clamp(-89., 89.);
+        }
+        FontSynthesis::OBLIQUE_DEGREES
+    }
+
+    #[cfg(feature = "cosmic")]
+    fn web_features<'a>(&self, web: &WebFont, features: &'a [FontFeature]) -> std::borrow::Cow<'a, [FontFeature]> {
+        if self.web_settings.is_empty() {
+            return std::borrow::Cow::Borrowed(features);
+        }
+        let mut merged = std::collections::BTreeMap::new();
+        for s in self.settings_for(web) {
+            merged.extend(s.features.iter().map(|f| (f.tag, f.value)));
+        }
+        if merged.is_empty() {
+            return std::borrow::Cow::Borrowed(features);
+        }
+        merged.extend(features.iter().map(|f| (f.tag, f.value)));
+        std::borrow::Cow::Owned(
+            merged
+                .into_iter()
+                .map(|(tag, value)| FontFeature { tag, value })
+                .collect(),
+        )
+    }
+
     fn requested_width(&self) -> f32 {
         if self.stretch.is_finite() { self.stretch } else { 100. }
     }
@@ -171,6 +313,9 @@ impl FontQuery {
 impl Default for FontQuery {
     fn default() -> Self {
         FontQuery {
+            synthesis: SynthesisOptions::default(),
+            automatic_slant: false,
+            web_settings: Default::default(),
             families: vec![Family::Serif],
             weight: 400,
             style: FontStyle::Normal,
@@ -269,6 +414,9 @@ impl FaceInfo {
 /// the display list's font table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceInfo {
+    pub overrides: MetricOverrides,
+    /// COLR v0 outlines and CPAL colors, shared across instances.
+    pub color: Option<ColorFont>,
     pub id: FontId,
     pub family: String,
     pub postscript_name: String,
@@ -286,6 +434,51 @@ pub struct FaceInfo {
     /// Axis coordinates for this instance, clamped to the face's supported ranges.
     pub variations: Vec<FontVariation>,
     pub synthesis: FontSynthesis,
+}
+
+/// CSS Fonts 4, @font-face metrics. Percentages replace font metrics
+/// before size-adjust scales *all* metrics and outlines of this face.
+/// Scaling the aspect too lets font-size-adjust normalize the result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MetricOverrides {
+    pub ascent: Option<f32>,
+    pub descent: Option<f32>,
+    pub line_gap: Option<f32>,
+    pub scale: f32,
+}
+
+impl Default for MetricOverrides {
+    fn default() -> Self {
+        Self {
+            ascent: None,
+            descent: None,
+            line_gap: None,
+            scale: 1.,
+        }
+    }
+}
+
+#[cfg(feature = "cosmic")]
+impl MetricOverrides {
+    fn glyph_size(self, size: f32) -> f32 {
+        (size * self.scale).min(10_000.)
+    }
+
+    fn apply(self, m: FontMetrics) -> FontMetrics {
+        let s = self.scale;
+        FontMetrics {
+            ascent: self.ascent.unwrap_or(m.ascent) * s,
+            descent: self.descent.unwrap_or(m.descent) * s,
+            line_gap: self.line_gap.unwrap_or(m.line_gap) * s,
+            x_height: m.x_height * s,
+            cap_height: m.cap_height * s,
+            zero_advance: m.zero_advance.map(|v| v * s),
+            underline_offset: m.underline_offset * s,
+            underline_thickness: m.underline_thickness * s,
+            strikeout_offset: m.strikeout_offset * s,
+            strikeout_thickness: m.strikeout_thickness * s,
+        }
+    }
 }
 
 /// A face's metrics in em units (multiply by the font size).
@@ -361,6 +554,19 @@ pub const TABULAR_NUMS: FontFeature = FontFeature {
     value: 1,
 };
 
+/// The OpenType features a run is shaped with. Letter spacing turns the optional ligatures
+/// a font has on by itself (`liga`, `clig`) off (css-text-3 §8.2). Required ones stay, and
+/// the request's own features come later, so they win (css-fonts-4 §7.2).
+#[cfg(feature = "cosmic")]
+pub(crate) fn shaping_features(request: &ShapeRequest<'_>) -> impl Iterator<Item = FontFeature> {
+    let spaced = request.letter_spacing != 0.;
+    [*b"liga", *b"clig"]
+        .into_iter()
+        .filter(move |_| spaced)
+        .map(|tag| FontFeature { tag, value: 0 })
+        .chain(request.features.iter().copied())
+}
+
 /// Pads each ASCII digit cluster of a left-to-right run to `widest` px, centring it in
 /// the wider cell, for a font without (or ignoring) the `tnum` feature. `text` is the
 /// run's text, which the glyph clusters index.
@@ -383,6 +589,25 @@ pub fn pad_tabular_digits(run: &mut ShapedRun, text: &str, widest: f32) {
     run.width += shift;
 }
 
+impl<'a> ShapeRequest<'a> {
+    /// The request for the bytes `range` of this one's text alone, which still join with the
+    /// text around them.
+    pub(crate) fn part(&self, range: std::ops::Range<usize>) -> ShapeRequest<'a> {
+        let [mut before, mut after] = self.context;
+        if range.start > 0 {
+            before = &self.text[..range.start];
+        }
+        if range.end < self.text.len() {
+            after = &self.text[range.end..];
+        }
+        ShapeRequest {
+            text: &self.text[range],
+            context: [before, after],
+            ..*self
+        }
+    }
+}
+
 /// One run to shape: text in one direction and one script, with one font query.
 #[derive(Clone, Debug)]
 pub struct ShapeRequest<'a> {
@@ -398,6 +623,9 @@ pub struct ShapeRequest<'a> {
     pub features: &'a [FontFeature],
     /// Extra space after each glyph cluster, in px (`letter-spacing`).
     pub letter_spacing: f32,
+    /// The text before and after the run that its first and last letters join with, though it
+    /// is not shaped here (css-text-3 §7.3). Empty where nothing joins.
+    pub context: [&'a str; 2],
     /// `font-size-adjust` on the run: each fallback face is shaped at its own adjusted
     /// size. `None` keeps every glyph at `size`.
     pub size_adjust: Option<SizeAdjust>,

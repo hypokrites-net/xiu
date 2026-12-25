@@ -128,21 +128,6 @@ pub(crate) trait Interactive: PageSource {
     }
 }
 
-/// Where on the page an event is.
-fn point_of(input: &mut Input) -> Option<(&mut f32, &mut f32)> {
-    match input {
-        Input::Pointer { x, y, .. }
-        | Input::PointerMove { x, y }
-        | Input::PointerDown { x, y }
-        | Input::PointerUp { x, y }
-        | Input::TouchStart { x, y, .. }
-        | Input::TouchMove { x, y }
-        | Input::TouchEnd { x, y, .. }
-        | Input::Wheel { x, y, .. } => Some((x, y)),
-        _ => None,
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Navigation {
     pub(super) back: Vec<(Url, [f32; 2])>,
@@ -214,8 +199,7 @@ impl<T: TextSystem + GlyphRasterizer + Send> Interactive for LocalPage<T> {
     }
 
     fn over_link(&self) -> bool {
-        let over = self.places.pointed.or_else(|| self.hovered());
-        over.is_some_and(|n| self.link_of(n).is_some())
+        self.hovered().is_some_and(|n| self.link_of(n).is_some())
     }
 
     fn selected(&self) -> Option<String> {
@@ -374,32 +358,12 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
             .map(|n| n.index() as u32)
     }
 
-    /// Gives the engine one event, where it has what is seen there. Whatever it drew again has
-    /// new tables.
-    fn tell(&mut self, mut input: Input) -> Result<(bool, Vec<HostEvent>), String> {
-        let mut behind = false;
-        if let Some((x, y)) = point_of(&mut input) {
-            let place = self.place([*x, *y]);
-            [*x, *y] = place.at;
-            behind = place.behind;
-        }
-        let (engine, session) = (&mut self.fonts.engine, &mut self.session);
-        if behind {
-            // The engine has a box here that is seen elsewhere, and finds what is behind it only
-            // on a page that it scrolled itself.
-            engine.scroll_page(session, self.origin[0], self.origin[1]);
-            let (left, top) = session.page_box().position;
-            if let Some((x, y)) = point_of(&mut input) {
-                *x -= left;
-                *y -= top;
-            }
-        }
+    /// Gives the engine one event. Whatever it drew again has new tables.
+    fn tell(&mut self, input: Input) -> Result<(bool, Vec<HostEvent>), String> {
         let mut events = Vec::new();
-        let changed = engine.input(session, input, |e| events.push(e));
-        if behind {
-            engine.scroll_page(session, 0., 0.);
-        }
-        if changed || behind {
+        let engine = &mut self.fonts.engine;
+        let changed = engine.input(&mut self.session, input, |e| events.push(e));
+        if changed {
             self.sync_tables()?;
         }
         Ok((changed, events))
@@ -410,65 +374,10 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
         Some(hover.index() as u32)
     }
 
-    /// The element at a point, clips and layers taken into account. The pointer stays there
-    /// unless it is a finger.
-    fn under(&mut self, x: f32, y: f32, finger: bool) -> Result<(bool, Option<u32>), String> {
-        let (mut changed, _) = self.tell(Input::PointerMove { x, y })?;
-        let node = self.hovered();
-        if finger {
-            changed |= self.tell(Input::PointerLeave)?.0;
-        }
-        Ok((changed, node))
-    }
-
-    /// What is seen at a point of a fixed box, when the engine finds something under the box.
-    fn covered(&mut self, x: f32, y: f32) -> Result<(bool, Option<u32>), String> {
-        let place = self.place([x, y]);
-        if !place.is_fixed() {
-            return Ok((false, None));
-        }
-        let mut changed = self.tell(Input::PointerMove { x, y })?.0;
-        if self.hovered().is_some_and(|n| self.is_fixed(n)) {
-            return Ok((changed, None));
-        }
-        changed |= self.tell(Input::PointerLeave)?.0;
-        Ok((changed, self.fixed_at(&place)))
-    }
-
-    /// Clicks a control that the engine does not find at its place, as the keys would. What
-    /// that leaves to be done is the key to press, if any.
-    fn reach(&mut self, node: u32) -> Result<Option<Key>, String> {
-        let doc = self.session.document();
-        let Some(n) = doc.node_id(node as usize) else {
-            return Ok(None);
-        };
-        let target = std::iter::once(n)
-            .chain(doc.ancestors(n))
-            .map(|n| n.index() as u32)
-            .find_map(|n| self.regions().iter().find(|r| r.node == n));
-        let Some((target, role)) = target.map(|r| (r.node, r.role.clone())) else {
-            return Ok(None);
-        };
-        // Each stop lays something out. A bar is seldom far from the start of a page.
-        const STOPS: usize = 256;
-        let first = self.focus();
-        for _ in 0..STOPS {
-            if self.focus() == Some(target) {
-                break;
-            }
-            self.tell(Input::Key(Key::Tab))?;
-            if self.focus() == first || self.focus().is_none() {
-                break;
-            }
-        }
-        if self.focus() != Some(target) {
-            return Ok(None);
-        }
-        Ok(match role.as_str() {
-            "button" | "tab" | "link" | "menuitem" => Some(Key::Enter),
-            "checkbox" | "radio" | "combobox" => Some(Key::Space),
-            _ => None,
-        })
+    /// The element that is painted topmost at a point.
+    fn element_at(&self, x: f32, y: f32) -> Option<u32> {
+        let node = self.session.element_at(x, y)?;
+        Some(node.index() as u32)
     }
 
     /// How far each scroll container of the page is scrolled, those at their start left out.
@@ -614,28 +523,8 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
                 return Ok(reply);
             }
             Command::Hover(at) => {
-                // Finding what is behind a box draws the page twice: too much for every move.
-                let at = at.filter(|&at| !self.place(at).behind);
-                let before = self.places.pointed.take();
-                if let Some(at) = at
-                    && before.is_some()
-                {
-                    // Asking the engine lights up what is under the box, and puts it out again.
-                    let place = self.place(at);
-                    if place.is_fixed() && self.fixed_at(&place) == before {
-                        self.places.pointed = before;
-                        return Ok(reply);
-                    }
-                }
-                if let Some([x, y]) = at {
-                    (reply.changed, self.places.pointed) = self.covered(x, y)?;
-                }
-                reply.changed |= before != self.places.pointed;
-                if self.places.pointed.is_none() {
-                    reply.changed |= self
-                        .tell(at.map_or(Input::PointerLeave, |[x, y]| Input::PointerMove { x, y }))?
-                        .0;
-                }
+                let input = at.map_or(Input::PointerLeave, |[x, y]| Input::PointerMove { x, y });
+                reply.changed |= self.tell(input)?.0;
                 return Ok(reply);
             }
             Command::Activate(node) => {
@@ -677,56 +566,21 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
             }
             return Ok(reply);
         }
-        let mut input = input;
-        let clicked = match input {
-            Input::Pointer {
-                x,
-                y,
-                secondary: false,
-            } => Some((x, y)),
-            // A long one asks for a menu.
-            Input::TouchEnd { x, y, ms } => {
-                let start = self.navigation.touch_start;
-                let short = start.is_some_and(|start| ms.saturating_sub(start) < 500);
-                short.then_some((x, y))
-            }
-            _ => None,
-        };
-        if let Some((x, y)) = clicked {
-            let (changed, covered) = self.covered(x, y)?;
-            reply.changed |= changed;
-            if let Some(node) = covered {
-                if matches!(input, Input::TouchEnd { .. }) {
-                    self.navigation.touch_start = None;
-                    reply.changed |= self.tell(Input::TouchCancel)?.0;
-                }
-                if self.link_of(node).is_some() {
-                    self.follow(node, &mut reply)?;
-                    return Ok(reply);
-                }
-                let key = self.reach(node)?;
-                reply.changed = true;
-                let Some(key) = key else {
-                    return Ok(reply);
-                };
-                input = Input::Key(key);
-            }
-        }
         let target = match input {
             Input::Pointer {
                 x,
                 y,
                 secondary: false,
             } => {
-                let (changed, node) = self.under(x, y, false)?;
-                reply.changed |= changed;
-                node
+                reply.changed |= self.tell(Input::PointerMove { x, y })?.0;
+                self.hovered()
             }
             Input::Key(Key::Enter) => self.focus(),
             Input::TouchStart { ms, .. } => {
                 self.navigation.touch_start = Some(ms);
                 None
             }
+            // A long one asks for a menu.
             Input::TouchEnd { x, y, ms }
                 if self
                     .navigation
@@ -734,9 +588,7 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
                     .take()
                     .is_some_and(|start| ms.saturating_sub(start) < 500) =>
             {
-                let (changed, node) = self.under(x, y, true)?;
-                reply.changed |= changed;
-                node
+                self.element_at(x, y)
             }
             Input::TouchCancel | Input::Blur | Input::Wheel { .. } => {
                 self.navigation.touch_start = None;

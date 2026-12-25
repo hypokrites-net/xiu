@@ -8,6 +8,9 @@ use crate::page::tests::{Folder, written};
 use controls::Symbol;
 use winit::event::{DeviceId, ElementState, MouseButton};
 
+#[path = "row_tests.rs"]
+mod row_tests;
+
 /// The keys that do what a click on it does, as docs/GUIDE.md writes them. `…` is the key again
 /// until the focus is there. A new kind of node does not compile without its line.
 fn ways(key: Key, node: &Node) -> &'static [&'static str] {
@@ -23,6 +26,8 @@ fn ways(key: Key, node: &Node) -> &'static [&'static str] {
         Key::CloseTab(1) => &["Ctrl+Shift+F6 Tab… Enter", "Ctrl+Shift+F6 Tab… Delete"],
         Key::CloseTab(_) => &["Ctrl+Shift+W", "Ctrl+Shift+F6 Tab… Delete"],
         Key::NewTab => &["Ctrl+Shift+T", "Ctrl+Shift+F6 Shift+Tab Enter"],
+        // Would start a session: what a click on one opens has a test of its own.
+        Key::Suggestion(_) => &["Down… Enter"],
         Key::Item(..) | Key::Row(..) => &["Down… Enter", "Up… Space"],
         Key::Offer(Choice::Layout(_)) => &["Down…"],
         Key::Offer(Choice::Preferences) => &["Esc"],
@@ -42,6 +47,8 @@ fn ways(key: Key, node: &Node) -> &'static [&'static str] {
         | Key::HtmlText(..)
         | Key::Input
         | Key::Address
+        | Key::Suggestions
+        | Key::PageName
         | Key::Notice
         | Key::Panel(_)
         | Key::Words(_)
@@ -203,6 +210,11 @@ const PLACES: &[Place] = &[
             });
         },
         "Shift+F10",
+    ),
+    (
+        "the menu of a tab",
+        |_, _, _| {},
+        "Ctrl+Shift+F6 Shift+Tab Shift+Tab Shift+F10",
     ),
     (
         "the menu of a link",
@@ -707,7 +719,8 @@ fn tab_goes_over_what_is_seen_in_the_order_of_the_screen() {
         (
             "an address",
             |x| x.ask_address(),
-            format!("{CONTROLS}, {TABS}, URL or profile"),
+            // It covers the row.
+            format!("{CONTROLS}, URL or profile"),
         ),
         (
             // The search has no keys then.
@@ -716,7 +729,7 @@ fn tab_goes_over_what_is_seen_in_the_order_of_the_screen() {
                 x.open_find();
                 x.ask_address();
             },
-            format!("{CONTROLS}, {TABS}, URL or profile"),
+            format!("{CONTROLS}, URL or profile"),
         ),
         (
             "hidden text",
@@ -860,8 +873,16 @@ fn a_tab_gets_its_name_in_a_field_like_the_address() {
         ("Escape", &|x| {
             send(x, "Esc", None);
         }),
-        ("a click on it", &|x| other(x, "one")),
-        ("a click on another", &|x| other(x, "two")),
+        ("a click into the text", &|x| {
+            let area = tree(x).document().unwrap().area.unwrap();
+            click(x, middle(area), MouseButton::Left);
+            assert_eq!(focus(x), "two");
+        }),
+        ("a middle click there", &|x| {
+            let area = tree(x).document().unwrap().area.unwrap();
+            click(x, middle(area), MouseButton::Middle);
+            assert_eq!(focus(x), "two");
+        }),
         ("the next tab", &|x| {
             send(x, "Ctrl+Shift+Tab", None);
         }),
