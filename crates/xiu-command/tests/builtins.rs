@@ -342,7 +342,14 @@ fn every_builtin_answers_each_argument_shape_with_one_status_and_text() {
             "",
             "tab: no tab 7 (3 tabs open)\n",
         ),
-        (&["tab", "close", "0"], Usage, "", &usage(TAB)),
+        (&["tab", "0"], Done, "", ""),
+        (&["tab", "rename", "0", "x"], Done, "", ""),
+        (
+            &["tab", "close", "0"],
+            Refused,
+            "",
+            "tab: 0 is the console, which stays as long as the window\n",
+        ),
         (&["tab", "-1"], Usage, "", &usage(TAB)),
         (&["tab", "99999999999999999999999"], Usage, "", &usage(TAB)),
         (&["tab", "next", "x"], Usage, "", &usage(TAB)),
@@ -422,7 +429,7 @@ fn a_usage_error_never_changes_the_window() {
         &["overlay", "x"],
         &["title", "a\u{0}"],
         &["times", "x"],
-        &["tab", "0"],
+        &["tab", "close", "0"],
         &["tab", "4"],
         &["tab", "rename", "1", "\u{2066}"],
         &["open", ""],
@@ -493,7 +500,7 @@ fn the_local_scheme_shorthand_shares_the_usage_path() {
 }
 
 #[test]
-fn the_console_is_listed_apart_from_the_tabs_and_is_gone_to_by_name() {
+fn the_console_is_listed_as_0_before_the_tabs_and_is_gone_to_by_number_and_name() {
     let registry = builtins();
     let mut ctx = Fake::new();
     ctx.console = Some(TabInfo {
@@ -507,21 +514,24 @@ fn the_console_is_listed_apart_from_the_tabs_and_is_gone_to_by_name() {
         assert_eq!(status, Status::Done);
         assert_eq!(
             out.stdout,
-            "console  default  shell://  running\n1  t1  shell://  running\n"
+            "0  default  shell://  running\n1  t1  shell://  running\n"
         );
     }
     ctx.tabs.clear();
     let (_, out) = run_in(&registry, &mut ctx, &["tab", "list"]);
-    assert_eq!(out.stdout, "console  default  shell://  running\nno tabs\n");
-    // It has no number, so no command for a tab reaches it.
-    for words in [&["tab", "0"][..], &["tab", "close", "0"]] {
-        assert_eq!(run_in(&registry, &mut ctx, words).0, Status::Usage);
-    }
+    assert_eq!(out.stdout, "0  default  shell://  running\nno tabs\n");
+    let close = run_in(&registry, &mut ctx, &["tab", "close", "0"]).0;
+    assert_eq!(close, Status::Refused);
     assert!(ctx.requests.is_empty());
-    for words in [&["console"], &["root"]] {
+    for words in [&["tab", "0"][..], &["console"], &["root"]] {
         assert_eq!(run_in(&registry, &mut ctx, words).0, Status::Done);
     }
-    assert_eq!(ctx.requests, [TabRequest::Console, TabRequest::Root]);
+    let expected = [
+        TabRequest::Select(xiu_command::CONSOLE),
+        TabRequest::Console,
+        TabRequest::Root,
+    ];
+    assert_eq!(ctx.requests, expected);
 }
 
 #[test]

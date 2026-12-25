@@ -48,7 +48,7 @@ pub mod paint;
 pub use paint::Prepared;
 pub use paint::chrome::{
     Caret, Ground, Ink, Place, RowBlock, RowItem, RowLook, Shown, TabBars, TabHits, TabLabel,
-    Widgets, find_band, menu_layout, right_floor, status_band, title_band,
+    Widgets, find_band, menu_layout, right_floor, status_band, title_place,
 };
 pub mod scene;
 pub mod snapshot;
@@ -441,6 +441,11 @@ impl Renderer {
         self.painter.margins()
     }
 
+    /// What a page leaves free of the window: the title strip, and the row of tabs at the top or at the bottom.
+    pub fn page_room(&self) -> (u32, u32) {
+        self.painter.page_room()
+    }
+
     /// The grid's columns and rows on the surface as it is now.
     pub fn grid(&self) -> (usize, usize) {
         self.painter.grid(self.size())
@@ -620,8 +625,8 @@ impl Renderer {
                 &target,
                 self.config.format,
                 size,
-                // Pages replace the overlay, including both session bars.
-                xiu_core::grid::margins(self.painter.scale()).top,
+                // A page takes the place of the text. The row of tabs is the window's and stays.
+                self.painter.page_room(),
                 self.painter.scale() as f32,
                 // While the terminal is switched on or off the page is still there behind it.
                 chrome.overlay && !self.painter.switching(),

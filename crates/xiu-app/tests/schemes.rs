@@ -56,7 +56,8 @@ fn saved_choices_are_opt_in_and_invalid_names_survive_until_an_explicit_choice()
     let mut shell = shell();
     assert_eq!(schemes::start(&mut shell, &registry, &store), None);
     assert_eq!(shell.scheme(), None);
-    assert!(shell.overlay());
+    assert!(!shell.overlay(), "the scheme does not show the text");
+    shell.set_overlay(true);
     assert_eq!(store.load_scheme().unwrap(), None);
     assert!(take_log().is_empty());
 
@@ -112,6 +113,7 @@ fn unreadable_store_and_repeated_write_failures_are_reported_once_each() {
     );
     assert_eq!(shell.scheme(), None);
     assert_eq!(take_log().len(), 1);
+    shell.set_overlay(true);
     let mut warned = false;
     for (name, notice) in [
         ("ball", Some("Could not save background scheme")),

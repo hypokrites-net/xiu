@@ -271,7 +271,7 @@ pub enum LocalAction {
     Terminal(usize, TerminalAction),
 }
 
-/// The console among the numbers of the tabs, which begin at one. No number that is typed means it: its name does.
+/// The console among the numbers of the tabs, which begin at one. It is also meant by its name.
 pub const CONSOLE: usize = 0;
 const CONSOLE_NAME: &str = "console";
 
@@ -618,10 +618,10 @@ pub(crate) fn number(word: &str) -> Option<usize> {
     if !word.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    word.parse().ok().filter(|n| *n != 0)
+    word.parse().ok()
 }
 
-/// A tab by its number, or the console by its name.
+/// A tab by its number, or the console by its own, [`CONSOLE`], or by its name.
 pub(crate) fn terminal(word: &str) -> Option<usize> {
     if word == CONSOLE_NAME {
         Some(CONSOLE)
@@ -630,7 +630,7 @@ pub(crate) fn terminal(word: &str) -> Option<usize> {
     }
 }
 
-/// To what has no tab, and so no number: the console and Xiu's own command line.
+/// To what has no tab: the console and Xiu's own command line.
 fn go(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output, to: TabRequest) -> Result {
     if !args.is_empty() {
         return wrong();
@@ -640,16 +640,16 @@ fn go(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output, to: TabReque
 
 pub(crate) const TAB_VERBS: [&str; 6] = ["list", "next", "prev", "new", "close", "rename"];
 
-/// The console is no tab: it stands first, by its name where a tab has its number.
+/// The console stands first, as 0. The tabs are counted from one.
 fn tab_list(ctx: &mut dyn Context, out: &mut dyn Output) -> Result {
-    let console = ctx.console().map(|info| (CONSOLE_NAME.to_owned(), info));
+    let console = ctx.console().map(|info| (CONSOLE, info));
     let tabs = ctx.tabs().iter().enumerate();
-    let tabs = tabs.map(|(i, info)| ((i + 1).to_string(), info));
-    for (name, info) in console.into_iter().chain(tabs) {
+    let tabs = tabs.map(|(i, info)| (i + 1, info));
+    for (number, info) in console.into_iter().chain(tabs) {
         line(
             out,
             &format!(
-                "{name}  {}  {}  {}",
+                "{number}  {}  {}  {}",
                 shown(&info.title),
                 shown(&info.url),
                 info.state
@@ -690,6 +690,10 @@ fn tab(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
     let Some(action) = action else {
         return wrong();
     };
+    if action == Close(Some(CONSOLE)) {
+        let why = "tab: 0 is the console, which stays as long as the window";
+        return error(out, Status::Refused, why);
+    }
     // An empty snapshot means the host has not reported its tabs; it checks the number itself.
     let open = ctx.tabs().len();
     if let Select(n) | Close(Some(n)) | Rename(n, _) = action

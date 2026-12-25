@@ -99,10 +99,12 @@ pub(super) fn show_at(x: &mut Ui, scale: f64) -> Option<(Camera, Grid)> {
     let (prompt, ..) = x.surfaces.fields(columns, x.pointer.focus);
     let address = x.surfaces.address.as_ref();
     let suggestions = address.map(|a| a.suggestions()).unwrap_or_default();
-    let status = x.surfaces.tabs.as_ref().and_then(Tab::status);
+    let front = x.surfaces.front == Front::Tab;
+    let status = x.surfaces.tabs.as_ref().filter(|_| front);
+    let status = status.and_then(Tab::status);
     let bars = TabBars {
         tabs: &labels,
-        active: x.surfaces.active_id(),
+        active: x.surfaces.marked(shown),
         address: prompt.as_deref(),
         suggestions: &suggestions,
         chosen: address.and_then(|a| a.chosen()),
@@ -111,17 +113,14 @@ pub(super) fn show_at(x: &mut Ui, scale: f64) -> Option<(Camera, Grid)> {
             .message
             .as_deref()
             .or(x.surfaces.page_notice.as_deref())
-            .or(status),
+            .or(status)
+            .or(x.tip()),
         sign: x.surfaces.sign.as_ref().map(|(sign, _)| sign.as_str()),
         hint: None,
         focus: x.pointer.focus.current(),
         right: &[],
     };
-    let bars = if shown {
-        TabHits::new(size, cell, scale, at, bars)
-    } else {
-        TabHits::default()
-    };
+    let bars = TabHits::new(size, cell, scale, at, bars);
     x.widget_pointer.bars = bars.clone();
     let grid = Grid {
         cell,
@@ -224,7 +223,7 @@ fn finish(x: &mut Ui, step: Step) -> &'static str {
             Some(menu::Action::CloseWindow) => {
                 x.request_next_close(CloseTarget::Window);
             }
-            Some(menu::Action::Root) => x.select_id(ROOT),
+            Some(menu::Action::Root) => x.choose(ROOT),
             Some(menu::Action::NewTab) => x.ask_address(),
             Some(menu::Action::ToggleText) => {
                 x.shell.as_mut().unwrap().toggle_overlay();
@@ -290,7 +289,7 @@ pub(super) fn press(x: &mut Ui, name: &str, mods: ModifiersState) -> &'static st
                 }
                 TabKey::NewTab => x.ask_address(),
                 TabKey::Switch => x.cycle(mods.shift_key(), true),
-                TabKey::Console => x.select_id(CONSOLE),
+                TabKey::Console => x.choose(CONSOLE),
                 TabKey::Commands => x.switch_root(),
                 TabKey::Select(n) => x.tab_request(xiu_command::TabRequest::Select(n), true, &host),
                 TabKey::Close => {
@@ -344,6 +343,7 @@ const FREE: &str = r#"Window "Liminal 修" +focus
   Button "Maximise" +press +focus
   Button "Close" +press +focus
   Button "Menu" opens +press +focus
+  Label "two"
 "#;
 const CLICKED: &str = r#"Window "Liminal 修" +focus
   Switch "Show text" on +press
@@ -351,6 +351,7 @@ const CLICKED: &str = r#"Window "Liminal 修" +focus
   Button "Maximise" +press
   Button "Close" +press
   Button "Menu" opens +press
+  Label "two"
 "#;
 const BEHIND: &str = r#"Window "Liminal 修" +focus
   Switch "Show text" on +press
@@ -358,6 +359,7 @@ const BEHIND: &str = r#"Window "Liminal 修" +focus
   Button "Maximise" disabled
   Button "Close" +press
   Button "Menu" disabled opens
+  Label "two"
 "#;
 const TABS: &str = r#"  Button "Console" (not selected, not started, shell://) +press
   TabList "Tabs"
@@ -435,7 +437,9 @@ fn a_terminal_with_its_search_field_and_the_address_field() {
     press(&mut x, "f", BOTH);
     let field = "  >Field \"Find\" = \"\" at 0 +focus +set\n";
     let under = "  Document \"two\" text \"front\"\n";
-    same(&mut x, &[FREE, field, TABS, under, NEW]);
+    // It has the place of the title.
+    let free = FREE.replace("Label \"two\"", "Label \"two\" unseen");
+    same(&mut x, &[&free, field, TABS, under, NEW]);
     feed(&h[1], &mut x, b" front front");
     for c in ["f", "r", "o"] {
         press(&mut x, c, NONE);
@@ -444,10 +448,10 @@ fn a_terminal_with_its_search_field_and_the_address_field() {
     press(&mut x, "ArrowLeft", BOTH);
     let field = "  >Field \"Find\" = \"fro\" at 0 selected 0..3 (2 of 3) +focus +set\n";
     let under = "  Document \"two\" text \"front front front\"\n";
-    same(&mut x, &[FREE, field, TABS, under, NEW]);
+    same(&mut x, &[&free, field, TABS, under, NEW]);
     press(&mut x, "z", NONE);
     let field = "  >Field \"Find\" = \"z\" at 1 (no matches) +focus +set\n";
-    same(&mut x, &[FREE, field, TABS, under, NEW]);
+    same(&mut x, &[&free, field, TABS, under, NEW]);
     press(&mut x, "Escape", NONE);
     press(&mut x, "t", BOTH);
     let field = "  >Field \"URL or profile\" = \"\" at 0 (Enter opens default) +focus +set\n";
@@ -723,7 +727,8 @@ fn root_a_tab_that_failed_messages_and_hidden_text() {
     let shell = x.shell.as_mut().unwrap();
     shell.key(EditorKey::Text("ls".into()));
     shell.key(EditorKey::Left);
-    same(&mut x, &[FREE, &tabs, root]);
+    let free = FREE.replace("\"two\"", "\"Commands of Xiu\"");
+    same(&mut x, &[&free, &tabs, root]);
 
     x.select_id(2);
     h[1].output.send(Vec::new()).unwrap();
@@ -752,7 +757,25 @@ fn root_a_tab_that_failed_messages_and_hidden_text() {
     let hidden = FREE
         .replace("Window", ">Window")
         .replace("text\" on", "text\" off");
-    same(&mut x, &[&hidden]);
+    // The row of tabs is the window's: it is told as before, and nothing of the text is.
+    let ended = r#"    Tab "shell" (ended, shell://) selected ended +select
+      Button "Close shell" +press
+"#;
+    let (first, _) = TABS.split_once("    Tab \"two\"").unwrap();
+    same(&mut x, &[&hidden, first, ended, NEW]);
+    // Once it was never brought up, one line says how. λ is in front, and not marked while its text is not seen.
+    x.surfaces.tip = true;
+    x.select_id(CONSOLE);
+    let is = text(&mut x);
+    let tip = "Message \"λ or Ctrl+Shift+` shows the shell\"";
+    assert!(is.contains(tip) && is.contains("\"Console\" (not selected"));
+    assert!(!is.contains("Document"), "{is}");
+    assert_eq!(ask(&mut x, Role::Button, "Console", Action::Press), "");
+    let is = text(&mut x);
+    assert!(x.shown() && is.contains("\"Console\" (selected"), "{is}");
+    assert!(is.contains("Document") && !is.contains("shows the shell"));
+    x.shell.as_mut().unwrap().set_overlay(false);
+    assert!(!text(&mut x).contains("shows the shell"), "once is enough");
 }
 
 #[test]
@@ -1262,12 +1285,13 @@ fn ids_stay_with_their_tabs_and_are_never_given_again() {
     x.select_id(3);
     show(&mut x);
     assert_eq!(of(&x, Key::Document(3)), Some(document));
-    // Hidden text takes the tabs out of the tree. They are the same ones after.
+    // Hidden text takes only the text out of the tree. The tabs are the same ones all the time.
     for on in [false, true] {
         x.shell.as_mut().unwrap().set_overlay(on);
         x.sync_surfaces();
         show(&mut x);
-        assert_eq!(of(&x, Key::Tab(1)).is_some(), on);
+        assert_eq!(ids(&x), before);
+        assert_eq!(of(&x, Key::Document(3)).is_some(), on);
     }
     assert_eq!(ids(&x), before);
     // The search field of a tab stays with it while another is in front.
@@ -1312,6 +1336,10 @@ fn every_place_is_the_drawn_one_at_each_scale() {
             ((l + r) / 2., (t + b) / 2.)
         };
         for n in is.nodes.iter().skip(1) {
+            if is.key(n.id).unwrap().0 == Key::Title {
+                assert!(n.area.is_none(), "the search field covers it");
+                continue;
+            }
             let hit = is.hit(mid(n)).unwrap();
             match is.key(n.id).unwrap().0 {
                 Key::Control(symbol) => {
@@ -1382,6 +1410,10 @@ fn every_place_is_the_drawn_one_at_each_scale() {
         show_at(&mut x, scale);
         let line = node(&x, Role::Field, "Command line");
         let is = tree(&x);
+        let title = node(&x, Role::Label, "Commands of Xiu");
+        let ((l, _), (r, _)) = title.area.expect("the title is drawn");
+        assert_eq!(l + r, size.0, "in the middle of the window");
+        assert_eq!(is.hit(mid(&title)), Some(title.id));
         let text = is.document().unwrap().text.as_ref().unwrap().clone();
         let caret = text.rectangle(text.content.caret.unwrap()).unwrap();
         let ((l, t), (r, b)) = line.area.unwrap();
@@ -1632,13 +1664,22 @@ fn a_presented_frame_publishes_and_a_wake_is_carried_out() {
         "ifoutcome==FrameOutcome::Presented&&self.surfaces.access.connected()\
          {self.publish_access(read,now);}",
         "self.surfaces.access.blur();",
-        // The bars are drawn with the place of the keys, and clicked where they were drawn.
-        "letbars=shown.then_some(self.pointer.focus);",
+        // The bars are drawn with the place of the keys, whether the text is or not, and clicked where they were
+        // drawn.
+        "letlook=self.front();",
+        "focus:self.pointer.focus,",
+        "self.restore_profiles();self.start_text();",
     ] {
         assert!(window.contains(part), "{part}");
     }
+    assert_eq!(window.matches("flash_at,&look,").count(), 2);
     let bars = flat(include_str!("../../tab/widget_input.rs"));
     for part in [
+        "tabs:Some(xiu_render::TabBars{",
+        "active:self.marked(look.shown),",
+        "find:bar.as_deref().filter(|_|look.shown),",
+        "title:Some(&look.title),",
+        ".or(look.tip),",
         "focus:focus.current(),",
         "pointer.bars=renderer.tab_hits().clone();",
     ] {

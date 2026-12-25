@@ -274,8 +274,20 @@ pub fn route_tab_key(key: &Stroke, ctx: KeyContext, has_selection: impl Fn() -> 
     {
         return once(control);
     }
+    // The row of tabs stays while the text is hidden, and so do its keys. No other key goes anywhere, whoever would
+    // have it with the text shown.
     if !ctx.shown {
-        return Consumed;
+        return match own {
+            Some(
+                action @ (TabKey::Select(_)
+                | TabKey::Console
+                | TabKey::Commands
+                | TabKey::NewTab
+                | Close
+                | Switch),
+            ) => once(action),
+            _ => Consumed,
+        };
     }
     if !ctx.exclusive
         && let Some(
@@ -387,18 +399,18 @@ mod tests {
             assert_eq!(route(&home, ctx), TabKey::Console);
             assert_eq!(route(&commands, ctx), TabKey::Commands);
         }
-        // A program that was given the keyboard has them all, and hidden text takes none.
+        // A program that was given the keyboard has them all, but not while its text is hidden.
         let exclusive = KeyContext {
             exclusive: true,
             ..tab
         };
         let hidden = KeyContext {
             shown: false,
-            ..tab
+            ..exclusive
         };
-        for key in [&home, &commands] {
+        for (key, own) in [(&home, TabKey::Console), (&commands, TabKey::Commands)] {
             assert_eq!(route(key, exclusive), TabKey::Program);
-            assert_eq!(route(key, hidden), Consumed);
+            assert_eq!(route(key, hidden), own);
         }
         let top = key("Home", "Home", BOTH);
         assert_eq!(route(&top, tab), TabKey::Scroll(Motion::Top));
@@ -773,7 +785,7 @@ mod tests {
             let mut switch = key("Tab", "Tab", mods);
             assert_eq!(route(root, &switch), Switch);
             assert_eq!(route(tab, &switch), Switch);
-            assert_eq!(route(hidden, &switch), Consumed);
+            assert_eq!(route(hidden, &switch), Switch);
             assert_eq!(
                 route(
                     KeyContext {
@@ -798,6 +810,61 @@ mod tests {
             ..root
         };
         assert_eq!(route(scan, &close), TabKey::Root);
+    }
+
+    /// Hidden text: the keys of the row go on working, once for each press, and every other key goes nowhere, in Root,
+    /// in a tab and where a program was given the whole keyboard.
+    #[test]
+    fn while_the_text_is_hidden_the_keys_of_the_row_work_and_no_other_reaches_a_shell() {
+        let shown = tab(Platform::Windows);
+        for (tab_front, exclusive, alternate) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let ctx = KeyContext {
+                shown: false,
+                tab_front,
+                exclusive,
+                alternate,
+                ..shown
+            };
+            let route = |k: &Stroke| route_tab_key(k, ctx, || true);
+            for (mut k, own) in [
+                (key("Digit1", "1", CTRL), TabKey::Select(1)),
+                (key("Digit9", "9", CTRL), TabKey::Select(9)),
+                (key("Home", "Home", CTRL_ALT), TabKey::Console),
+                (key("KeyX", "X", BOTH), TabKey::Commands),
+                (key("KeyT", "T", BOTH), TabKey::NewTab),
+                (key("KeyW", "W", BOTH), Close),
+                (key("Tab", "Tab", CTRL), Switch),
+                (key("Tab", "Tab", BOTH), Switch),
+            ] {
+                assert_eq!(route(&k), own);
+                k.repeat = true;
+                assert_eq!(route(&k), Consumed, "{own:?} held");
+                k.repeat = false;
+                k.pressed = false;
+                assert_eq!(route(&k), Consumed, "{own:?} let go");
+            }
+            for (code, logical, mods) in [
+                ("KeyQ", "q", NONE),
+                ("Enter", "Enter", NONE),
+                ("Tab", "Tab", NONE),
+                ("KeyC", "c", CTRL),
+                ("KeyV", "v", CTRL),
+                ("KeyV", "V", BOTH),
+                ("Insert", "Insert", SHIFT),
+                ("KeyF", "F", BOTH),
+                ("Digit0", "0", CTRL),
+                ("Digit0", ")", BOTH),
+                ("PageUp", "PageUp", SHIFT),
+                ("PageUp", "PageUp", BOTH),
+            ] {
+                assert_eq!(route(&key(code, logical, mods)), Consumed, "{logical}");
+            }
+        }
     }
 
     #[test]

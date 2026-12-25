@@ -205,16 +205,167 @@ fn the_row_and_the_address_in_its_place_share_presented_ids_and_leave_find_and_c
     // The preview against the right end and the hint at its block, each on a line above the row.
     assert_eq!((at(523, 104), at(537, 104)), (panel, ink));
     assert_eq!((at(41, 104), at(55, 104)), (panel, ink));
-    // What is shown in place of a tab stands in the title, no wider than it is.
-    let title = menu_target(1.).2.ceil() as u32 + 10;
-    assert_eq!((at(title + 15, 17), at(title + 1, 17)), (ink, panel));
-    assert_eq!(at(title + 11 * 10 + 1, 17), super::BLACK);
+    // The title is in the middle of the window and in the quiet colour, with nothing beside the word Menu.
+    let title = (width - 9 * 10) / 2;
+    assert_eq!((at(title + 5, 17), at(title + 85, 17)), (dim, dim));
+    for x in [
+        menu_target(1.).2.ceil() as u32 + 15,
+        title - 5,
+        title + 9 * 10 + 5,
+    ] {
+        assert_eq!(at(x, 17), super::BLACK, "{x}");
+    }
     pending_reference(&gpu, "tab-messages", size, &pixels);
+    // The search field takes the strip from it.
+    widgets.find = Some("");
+    scene.full_frame(&gpu, &grid, widgets);
+    let pixels = scene.pixels(&gpu, false);
+    assert_eq!(pixel(&pixels, width, title + 5, 17), [30, 44, 66, 255]);
     scene.full_frame(&gpu, &grid, Widgets::default());
     assert_eq!(scene.painter.tab_hits.tab_hit(15., 118.), None);
     assert!(!scene.painter.tab_hits.row_hit(10., 118.));
     scene.painter.set_tab_bars(false);
     assert_eq!(scene.painter.grid(size), (84, 6));
+}
+
+/// The window while its text is hidden, with the row at either end: the row is pixel for pixel the one that stands
+/// there with the text, λ is not red, and between the title strip and the row there is nothing. While the text is
+/// switched on or off its picture ends where the row begins, so that the row's lines are the hidden window's.
+#[test]
+fn the_row_stays_as_it_is_while_the_text_is_hidden_and_while_it_is_switched() {
+    use xiu_core::controls::RowAt;
+    let Some(gpu) = headless_device() else { return };
+    let mut hidden = term(48, 7);
+    hidden.advance(b"\x1b[?25l");
+    let mut text = term(48, 7);
+    text.advance(b"\x1b[?25l");
+    for row in 1..=7 {
+        text.advance(format!("\x1b[{row};1H\x1b[48;2;225;225;225m{:48}", "text").as_bytes());
+    }
+    let tabs = [(17, "vim"), (45, "zsh")].map(|(id, title)| TabLabel {
+        id,
+        title,
+        url: "shell://",
+        state: "running",
+        place: Place::Here,
+    });
+    let time = [RowItem {
+        shown: Shown::Text("19:36"),
+        ink: Ink::Bright,
+        bold: true,
+        rank: 4,
+    }];
+    let right = [RowBlock {
+        ground: Ground::Slab,
+        items: &time,
+    }];
+    let widgets = Widgets {
+        tabs: Some(TabBars {
+            tabs: &tabs,
+            // The console is behind the hidden text: nothing of the row is in front.
+            active: u64::MAX,
+            right: &right,
+            ..Default::default()
+        }),
+        title: Some("vim: notes"),
+        ..Default::default()
+    };
+    for (at, name) in [
+        (RowAt::Bottom, "row-hidden-bottom"),
+        (RowAt::Top, "row-hidden-top"),
+    ] {
+        let mut scene = TestConsole::new(&gpu, &term(48, 8), 1., 5 * 512 * 512);
+        scene.painter.set_tab_bars(true);
+        scene.painter.set_row_at(at);
+        let size @ (width, height) = scene.size;
+        // The room of a page: all between the strip and the row, to the last line.
+        let cell = scene.painter.cell().height;
+        let strip = scene.painter.header_margins().top;
+        let (top, bottom) = scene.painter.page_room();
+        assert_eq!(
+            (top, bottom),
+            match at {
+                RowAt::Bottom => (strip, cell),
+                RowAt::Top => (strip + cell, 0),
+            }
+        );
+        scene.full_frame(&gpu, &hidden, widgets);
+        let still = scene.pixels(&gpu, false);
+        let row = scene.painter.tab_hits.strip().unwrap();
+        assert_eq!(
+            (row.y, row.height),
+            match at {
+                RowAt::Bottom => (height - cell, cell),
+                RowAt::Top => (strip, cell),
+            }
+        );
+        let lines = |pixels: &[u8], from: u32, to: u32| {
+            pixels[(from * width * 4) as usize..(to * width * 4) as usize].to_vec()
+        };
+        let between = lines(&still, top, height - bottom);
+        assert!(
+            between
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == super::BLACK)
+        );
+        pending_reference(&gpu, name, size, &still);
+
+        let of_row = |pixels: &[u8]| lines(pixels, row.y, row.y + row.height);
+        scene.full_frame(&gpu, &text, widgets);
+        let shown = scene.pixels(&gpu, false);
+        assert!(shown != still && of_row(&shown) == of_row(&still), "{name}");
+        // The row left out, so that its lines show what the switch itself draws there.
+        scene.full_frame(&gpu, &hidden, Widgets::default());
+        let bare = of_row(&scene.pixels(&gpu, false));
+        for level in [0.3, 0.7, 0.9, 0.97, 0.999] {
+            scene
+                .painter
+                .set_tube(Some(xiu_core::overlay::Moment::from(level)));
+            scene.full_frame(&gpu, &text, Widgets::default());
+            let moving = scene.pixels(&gpu, false);
+            assert!(moving != shown, "{name} at {level}");
+            assert!(of_row(&moving) == bare, "{name} at {level}: over the row");
+            scene.full_frame(&gpu, &text, widgets);
+            assert!(of_row(&scene.pixels(&gpu, false)) == of_row(&still));
+        }
+    }
+}
+
+#[test]
+fn the_title_is_centred_moves_aside_is_cut_and_goes_before_the_symbols() {
+    use xiu_core::grid::CellSize;
+    let cell = CellSize {
+        width: 10,
+        height: 14,
+    };
+    let place = |width, text: &'static str| crate::title_place(width, cell, 35, 1., text);
+    let left = menu_target(1.).2.ceil() as u32 + 10;
+    // In the middle of the window, whatever stands at its left, and of a wide letter's two cells too.
+    for (text, cells) in [("notes", 5), ("修 notes", 8)] {
+        let (r, shown) = place(800, text).unwrap();
+        assert_eq!((r.x, r.width), ((800 - cells * 10) / 2, cells * 10));
+        assert_eq!((r.y, r.height, &*shown), (10, 14, text));
+    }
+    // Where it would touch the symbols it begins beside them, whole as long as there is room.
+    let long = "a title of thirty cells, whole";
+    let width = left + 30 * 10 + 10;
+    let (r, shown) = place(width, long).unwrap();
+    assert_eq!((r.x, r.width, &*shown), (left, 300, long));
+    // Then it is cut, and never reaches the end of the window.
+    for less in 1..=240 {
+        let (r, shown) = place(width - less, long).unwrap();
+        assert!(shown.ends_with('…') && shown.chars().count() >= 6, "{less}");
+        assert!(r.x == left && r.x + r.width + 10 <= width - less, "{less}");
+    }
+    // With less room there is none, however narrow the window is, but a short one that still fits.
+    for narrow in 0..=width - 241 {
+        assert_eq!(place(narrow, long), None, "{narrow}");
+    }
+    assert_eq!(place(left + 30 + 10, "vim").unwrap().1, "vim");
+    assert_eq!(place(left + 30 + 9, "vim"), None);
+    assert_eq!(place(800, ""), None);
 }
 
 /// What has the keys is told by a frame of its own, also on the tab in front and on its cross.

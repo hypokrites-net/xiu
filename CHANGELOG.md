@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The row of tabs belongs to the window: it stays and works while the text is hidden, a page ends where it begins, and
+  Xiu starts with the shell hidden (`λ`, the circle, `F13` or `` Ctrl+Shift+` `` bring it up; the setting `shell = "on"`
+  starts with it). The console is tab 0 in commands, and the title of what is in front stands in the window's first line.
 - A version has four numbers now, `MAJOR.MINOR.SUB.REVISION`, and a letter for an alpha: an odd third number is a build in
   development, an even one a release, and the fourth counts the builds. `1.0.1.8a` is one after 1.0.0a.
 - The window has a console of its own, your shell without a tab: `λ` at the left of the row or `Ctrl+Alt+Home` goes

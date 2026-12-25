@@ -321,7 +321,7 @@ impl RowColours {
 }
 
 /// The cells `text` takes, whole characters only, and at most `most`.
-fn cells(text: &str, most: u32) -> u32 {
+pub(super) fn cells(text: &str, most: u32) -> u32 {
     let widths = Widths::default();
     let mut cols = 0;
     for (_, label, _) in xiu_core::text::cells(text) {
@@ -335,7 +335,7 @@ fn cells(text: &str, most: u32) -> u32 {
 }
 
 /// `text` on at most `most` cells. What is left out has … in its place.
-fn cut(text: &str, most: u32) -> std::borrow::Cow<'_, str> {
+pub(super) fn cut(text: &str, most: u32) -> std::borrow::Cow<'_, str> {
     if cells(text, u32::MAX) <= most {
         return text.into();
     }

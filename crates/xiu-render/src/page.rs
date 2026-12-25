@@ -137,9 +137,9 @@ impl Page {
         scale: f64,
         format: wgpu::TextureFormat,
     ) -> Vec<glyphs::Strike> {
-        let top = xiu_core::grid::margins(scale).top;
+        let room = (xiu_core::grid::margins(scale).top, 0);
         if self
-            .layout_viewport(size, top, scale as f32, format)
+            .layout_viewport(size, room, scale as f32, format)
             .is_none()
         {
             return Vec::new();
@@ -153,11 +153,12 @@ impl Page {
     fn layout_viewport(
         &mut self,
         size: (u32, u32),
-        top: u32,
+        (top, bottom): (u32, u32),
         scale: f32,
         format: wgpu::TextureFormat,
     ) -> Option<[u32; 4]> {
-        let (width, height) = (size.0, size.1.saturating_sub(top));
+        let height = size.1.saturating_sub(top).saturating_sub(bottom);
+        let width = size.0;
         if width == 0 || height == 0 {
             return None;
         }
@@ -206,6 +207,7 @@ impl Page {
 
     /// Called after Painter::paint submitted the terminal. The frame's pins remain live
     /// through this submit. The caller can still present if layout or drawing failed.
+    /// `room` is what the page leaves free of the window at its top and at its bottom.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
         &mut self,
@@ -215,14 +217,14 @@ impl Page {
         view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
         size: (u32, u32),
-        top: u32,
+        room: (u32, u32),
         scale: f32,
         overlay: bool,
     ) -> Option<DrawReport> {
         if overlay {
             return None;
         }
-        let rect = self.layout_viewport(size, top, scale, format)?;
+        let rect = self.layout_viewport(size, room, scale, format)?;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Xiu page"),
         });

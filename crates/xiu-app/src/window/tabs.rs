@@ -113,6 +113,14 @@ impl Slot {
         self.program_title()
     }
 
+    /// What the window's first line says of the tab: the title that its program or a command set, else its name.
+    pub(super) fn front_title(&self) -> &str {
+        let commanded = self.command_title.as_ref().map(|(_, title)| title.as_str());
+        let set = self.pty.as_ref().map(|tab| tab.title.as_str());
+        let set = commanded.or(set.filter(|title| !title.trim().is_empty()));
+        set.unwrap_or_else(|| self.name())
+    }
+
     /// A name that the person gave the tab, by hand or with a command.
     fn given(&self) -> Option<&str> {
         let commanded = self.command_title.as_ref().map(|(_, title)| title.as_str());
@@ -334,10 +342,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
-    /// The row is looked after only while it is on the screen.
+    /// The row is looked after only while it is on the screen, with the text or without it.
     pub(super) fn sync_row(&mut self) {
-        let seen = self.shown() && !self.keyboard.page.active() && self.window_seen();
+        let seen = self.row_seen(self.window_seen());
         self.surfaces.sync_row(&self.widget_pointer.bars, seen);
+    }
+
+    fn row_seen(&self, window_seen: bool) -> bool {
+        window_seen && !self.keyboard.page.active()
     }
 }
 
@@ -443,8 +455,12 @@ impl Tabs {
         self.current_mut()?.pty.as_mut()
     }
 
+    /// The tab that a command calls by this number. The console is 0, the sessions go on from 1.
     fn numbered(&self, number: usize) -> Option<u64> {
-        self.order.get(number.checked_sub(1)?).map(|s| s.id)
+        let Some(at) = number.checked_sub(1) else {
+            return Some(CONSOLE);
+        };
+        self.order.get(at).map(|s| s.id)
     }
 
     /// The place of the selected tab, from one. Zero for the console.
@@ -891,8 +907,18 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.transfer_owner();
     }
 
+    /// What is chosen by hand or by a command comes to the front, and is shown where the text was hidden.
+    pub(super) fn choose(&mut self, id: u64) {
+        self.select_id(id);
+        if self.surfaces.active_id() == id {
+            // Before the console has started, its start would come in front.
+            self.surfaces.root_first = id == ROOT && !self.surfaces.attempted;
+            self.show_text();
+        }
+    }
+
     pub(super) fn cycle(&mut self, backwards: bool, with_console: bool) {
-        self.select_id(self.surfaces.adjacent(backwards, with_console));
+        self.choose(self.surfaces.adjacent(backwards, with_console));
     }
 
     /// Only the first reveal starts the console and runs the startup list, whose
@@ -956,6 +982,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             }
         } else {
             self.tell_in_root(&notices);
+        }
+        if std::mem::take(&mut self.surfaces.root_first) && self.surfaces.active_id() != ROOT {
+            let message = self.surfaces.message.take();
+            self.select_id(ROOT);
+            self.surfaces.message = message;
         }
     }
 
@@ -1143,6 +1174,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             self.surfaces.message = Some(format!("{text} Enter to retry"));
         }
         self.transfer_owner();
+        if !retry {
+            self.surfaces.root_first = false;
+            self.show_text();
+        }
     }
 
     pub(super) fn retry_start(&mut self, host: &Launchers<'_>) {
@@ -1167,7 +1202,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         match request {
             Next | Prev => self.cycle(request == Prev, false),
             Select(n) => match self.surfaces.tabs.numbered(n) {
-                Some(id) => self.select_id(id),
+                Some(id) => self.choose(id),
                 None => self.surfaces.message = unknown(),
             },
             Open(url) => self.open_address(&url, false, local, host),
@@ -1175,9 +1210,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 let title = xiu_term::clean_title(&title);
                 if title.trim().is_empty() {
                     self.surfaces.message = Some("Invalid tab title".into());
-                } else if let Some(slot) = n
-                    .checked_sub(1)
-                    .and_then(|i| self.surfaces.tabs.order.get_mut(i))
+                } else if let Some(slot) = self
+                    .surfaces
+                    .tabs
+                    .numbered(n)
+                    .and_then(|id| self.surfaces.tabs.by_id_mut(id))
                 {
                     slot.rename = Some(title);
                 } else {
@@ -1189,19 +1226,20 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 Some(id) => self.close_child(id),
                 None => self.surfaces.message = unknown(),
             },
-            Console => self.select_id(CONSOLE),
-            Root => self.select_id(ROOT),
+            Console => self.choose(CONSOLE),
+            Root => self.choose(ROOT),
         }
     }
 
     /// The name typed for tab `id`, wherever it stands now.
     pub(super) fn name_tab(&mut self, id: u64, name: String, host: &Launchers<'_>) {
+        // A tab that went meanwhile has no number, and 0 is the console's.
         let at = self.surfaces.tabs.order.iter().position(|s| s.id == id);
-        self.tab_request(
-            TabRequest::Rename(at.map_or(0, |i| i + 1), name),
-            true,
-            host,
-        );
+        let Some(at) = at else {
+            self.surfaces.message = Some("Tab unknown".into());
+            return;
+        };
+        self.tab_request(TabRequest::Rename(at + 1, name), true, host);
     }
 
     pub(super) fn dispatch_editor_tabs(&mut self, key: &Stroke, host: &Launchers<'_>) {
@@ -1213,9 +1251,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     pub(super) fn dispatch_tabs(&mut self, local: bool, host: &Launchers<'_>) {
+        // A program that shows the text has not told the person how to do it by hand.
+        let tip = !local && std::mem::take(&mut self.surfaces.tip);
         while let Some(request) = self.shell.as_mut().and_then(Shell::take_tab) {
             self.tab_request(request, local, host);
         }
+        self.surfaces.tip |= tip;
     }
 }
 

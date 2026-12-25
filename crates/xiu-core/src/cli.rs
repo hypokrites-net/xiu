@@ -101,8 +101,8 @@ pub fn help_text(version: &str, pages: bool) -> String {
         "liminal-xiu {version}: Liminal 修, a terminal in a window of its own
 
 Usage:
-  liminal-xiu                open the window with your shell in it. The profiles of the
-                             startup list open as tabs in front of it
+  liminal-xiu                open the window with your shell ready behind λ. The profiles of
+                             the startup list open as tabs, and are shown at once
   liminal-xiu --no-animation open it without the scheme moving behind the text{window}
   liminal-xiu --classic      draw Xiu as text inside this terminal (Classic mode)
   liminal-xiu --version      print the version and end
@@ -123,8 +123,8 @@ Usage:
                              character typed six times a second: drawn with --overlay), and print
                              what they cost
 
-The shell the window opens with is its console. It has no tab: λ at the left of the row of tabs goes
-there, and is red while it is in front. The tabs are the sessions you start or connect to.
+The window's own shell is its console. It has no tab: λ at the left of the row of tabs goes there, and
+is red while it is in front. As a tab number it is 0: xiu tab 0. The tabs are the sessions you start or connect to.
 Root is Xiu's own command line. Menu, Commands of Xiu opens it, and so does Ctrl+Shift+X or xiu root.
 Its commands include help, clear, echo, open, tab, profile, scheme, mystify and exit; help lists them
 all. From a shell in the window, the program xiu gives most of them: xiu --help.
@@ -132,7 +132,8 @@ The startup list holds the profiles that open with the window. It belongs to no 
 \"profile set NAME startup work,default\" sets it, whatever NAME is, and \"profile list\" prints it.
 Four symbols sit in the upper-left corner, left to right: a circle, a triangle, a square and an X.
 The red circle hides the text and the grey one shows it (click or tap it, or press F13 or
-Ctrl+Shift+`). The window opens with it shown; while it is hidden, nothing typed reaches the tab.
+Ctrl+Shift+`). The window opens with it hidden, and nothing typed then reaches a shell. The row of
+tabs stays: a click on λ or on a tab shows the text with it.
 The other three are the window's controls: the green triangle minimises the window, the blue square
 maximises it or restores it (two offset squares while maximised), and the yellow X closes it; the
 one under the mouse brightens. F14, F15 and F16 press these three. A finger held on the triangle,
@@ -416,7 +417,7 @@ mod tests {
             help.contains("\"profile set NAME startup work,default\" sets it, whatever NAME is")
         );
         assert!(help.contains("liminal-xiu --classic"));
-        assert!(help.contains("[--overlay]") && help.contains("The window opens with it shown"));
+        assert!(help.contains("[--overlay]") && help.contains("The window opens with it hidden"));
         assert!(help.contains("<folder>/window.toml") && help.contains("<folder>/profiles.txt"));
         // the four symbols, left to right
         assert!(help.contains("a circle, a triangle, a square and an X"));

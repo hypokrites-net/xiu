@@ -24,7 +24,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.1-alpha.9"
+version = "1.0.1-alpha.10"
 edition = "2024"
 # the newest floor in the locked graph: cosmic-text 0.19 needs 1.89 (CI's job "The lowest Rust")
 rust-version = "1.89"

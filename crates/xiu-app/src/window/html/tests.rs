@@ -361,7 +361,13 @@ fn the_keys_of_the_console_and_of_root_leave_a_page() {
         assert!(!x.shown());
         let mut k = stroke(code, logical);
         k.mods = mods;
-        assert_eq!(x.route_stroke(&k, false, false), want);
+        let route = x.route_stroke(&k, false, false);
+        assert_eq!(route, want);
+        // As `Xiu::key` goes on.
+        match route {
+            TabKey::Console => x.choose(CONSOLE),
+            _ => x.switch_root(),
+        }
         assert!(x.shown());
     }
 }
@@ -778,6 +784,71 @@ fn confirm_path_or_drop_and_return_to_the_terminal() {
 }
 
 #[test]
+fn a_page_is_called_by_its_title_while_it_is_seen_and_the_address_line_has_its_keys() {
+    let tmp = Folder::new();
+    let path = tmp.page(
+        "<html><head><title>\n Notes\n  of \u{202e}May </title></head><body><p>Here</p></body></html>",
+    );
+    let mut x = blank();
+    x.open_html(path);
+    finish(&mut x);
+    let title = x.front_title();
+    assert!(title.starts_with("Notes of ") && title.ends_with("May"));
+    assert!(!title.contains('\u{202e}'));
+    assert_eq!(x.page_title(), Some(tab_window_title(Some(&title), "")));
+    // The line of an address opens over it, and then the page gets no key and no click.
+    assert!(x.html_ready());
+    x.ask_address();
+    assert!(!x.shown() && x.html_visible() && !x.html_ready());
+    let mut a = stroke("KeyA", "a");
+    a.text = Some("a".into());
+    assert_eq!(x.route_stroke(&a, false, false), TabKey::Address);
+    assert!(x.html_at((100., 100.)).is_none());
+    x.address_key(&stroke("Escape", "Escape"), &tabs::Launchers::native());
+    assert!(x.html_ready());
+    // The text over it has its own title.
+    x.choose(ROOT);
+    assert_eq!(x.front_title(), "Commands of Xiu");
+    assert_eq!(x.page_title(), None);
+}
+
+/// A page has the room beside the row of tabs, wherever that is, and none of it lies under the row.
+#[test]
+fn a_page_is_opened_with_the_room_that_the_row_leaves() {
+    use xiu_core::controls::RowAt;
+    let tmp = Folder::new();
+    let path = tmp.page("<p>Here</p>");
+    let cell = xiu_core::grid::CellSize {
+        width: 8,
+        height: 16,
+    };
+    let title = margins(1.).top;
+    for (at, top) in [(RowAt::Bottom, title), (RowAt::Top, title + 16)] {
+        let mut x = blank();
+        let size @ (_, height) = x.pointer.layout().size;
+        x.widget_pointer.bars = xiu_render::TabHits::new(size, cell, 1., at, Default::default());
+        let row = x.widget_pointer.bars.strip().unwrap();
+        x.open_html(path.clone());
+        finish(&mut x);
+        let page = x.html.source.clone().unwrap();
+        assert_eq!(
+            page.lock().unwrap().viewport().height,
+            (height - title - 16) as f32
+        );
+        // A click reaches it from its first line to its last, and not on the row. The window's own edge, by which it
+        // is resized, keeps its clicks.
+        let last = match at {
+            RowAt::Bottom => row.y - 1,
+            RowAt::Top => height - 12,
+        };
+        for (y, hit) in [(top, true), (last, true), (row.y + 1, false)] {
+            let there = x.html_at((100., f64::from(y) + 0.5)).is_some();
+            assert_eq!(there, hit, "{at:?} {y}");
+        }
+    }
+}
+
+#[test]
 fn terminal_drop_defaults_to_quoted_paste_and_can_open_instead() {
     use crate::window::tests::{recv, ui};
     let tmp = Folder::new();
@@ -795,7 +866,11 @@ fn terminal_drop_defaults_to_quoted_paste_and_can_open_instead() {
         let menu = x.surfaces.widget().unwrap();
         assert_eq!(menu.items[menu.focus].action, menu::Action::Paste);
         assert!(h.writes.try_recv().is_err());
+        // Hidden under the question, the text comes back with what is pasted into it.
+        x.shell.as_mut().unwrap().set_overlay(false);
         assert!(x.html_answer(MenuOutcome::Activate(action)));
+        assert_eq!(x.shown(), action == menu::Action::Paste);
+        x.shell.as_mut().unwrap().set_overlay(true);
         if action == menu::Action::Paste {
             assert_eq!(recv(&h.writes), format!("'{}'", path.display()).as_bytes());
         }

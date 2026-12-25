@@ -56,6 +56,11 @@ pub(super) fn stop() {
     crate::tab::window_stops();
 }
 
+/// The title that a command gave Root.
+pub(super) fn root_title() -> Option<String> {
+    HOST.with_borrow(|host| host.root_title.clone())
+}
+
 pub(super) fn native_shell(info: xiu_core::shell::ShellInfo) -> Shell {
     Shell::new(info)
 }
@@ -139,13 +144,13 @@ fn sync_request<P: Clone + Send + Sync + 'static>(xiu: &mut Xiu<P>, target: Opti
             slot.set_title(title);
             xiu.update_title();
         }
+        // The frame for the key that gave the command may be drawn already, with the title before.
+        xiu.redraw_scene();
     }
+    let root = xiu.surfaces.front == Front::Root && !xiu.html_visible();
     let Some(window) = &xiu.window else { return };
     HOST.with_borrow(|host| {
-        if xiu.surfaces.front == Front::Root
-            && xiu.surfaces.page_name.is_none()
-            && let Some(title) = &host.root_title
-        {
+        if root && let Some(title) = &host.root_title {
             change_title(
                 &mut xiu.last_title,
                 tab_window_title(Some(title), ""),
@@ -260,7 +265,13 @@ mod tests {
         x.tab_wake(1);
         assert_eq!(x.surfaces.tabs.current().unwrap().title(), "demo");
         x.select_id(ROOT);
+        // The first line of the window has it at once: a frame is asked for.
+        x.misses.after(xiu_core::frame::FrameOutcome::Missed(
+            xiu_core::frame::Retry::Lost,
+        ));
+        assert_eq!(x.misses.in_a_row(), 1);
         request(&mut x, ROOT, "root");
+        assert_eq!((x.misses.in_a_row(), x.front_title()), (0, "root".into()));
         request(&mut x, 1, "hidden");
         // The console is a terminal like a tab's, and its title is its own.
         request(&mut x, 0, "tools");

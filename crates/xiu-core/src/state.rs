@@ -1,6 +1,6 @@
 //! Where the window's place is kept, per OS account: the registry on Windows
-//! (HKCU\Software\Liminal\Xiu, values `place`, `scheme`, `row`, `tabs`, `effect` and `opacity`), the XDG state folder
-//! on Linux (liminal-xiu/window.toml). `LIMINAL_XIU_STATE` names a folder that is used instead, on either
+//! (HKCU\Software\Liminal\Xiu, values `place`, `scheme`, `row`, `tabs`, `effect`, `opacity`, `shell` and `tip`), the
+//! XDG state folder on Linux (liminal-xiu/window.toml). `LIMINAL_XIU_STATE` names a folder that is used instead, on either
 //! OS, for checks and tests. Everything is behind [`PlaceStore`], with [`MemoryStore`] standing in
 //! for tests, and the registry behind [`Registry`], so no test writes the user's registry or
 //! folders.
@@ -61,6 +61,20 @@ pub trait PlaceStore {
     fn load_effect(&self) -> io::Result<Option<bool>> {
         Ok(None)
     }
+    /// Whether the window opens with the shell's text shown: the value `shell`, `on` or `off`. None when nothing
+    /// (readable) is kept: then it opens hidden.
+    fn load_shell(&self) -> io::Result<Option<bool>> {
+        Ok(None)
+    }
+    /// Whether a window without its text says how to bring it up: the value `tip`. None when nothing (readable) is
+    /// kept: then it does.
+    fn load_tip(&self) -> io::Result<Option<bool>> {
+        Ok(None)
+    }
+    /// The text was brought up once: the tip is no longer needed.
+    fn end_tip(&self) -> io::Result<()> {
+        Ok(())
+    }
     /// How see-through the window is, as [`xiu_command::Opacity::words`] gives it: the value
     /// `opacity`. None when nothing (readable) is kept: then it is solid.
     fn load_opacity(&self) -> io::Result<Option<String>> {
@@ -77,8 +91,8 @@ fn row_words(row: &str) -> bool {
     !row.is_empty() && row.len() <= 256 && row.bytes().all(word)
 }
 
-/// The value of `effect` as it is kept: `on` or `off`.
-fn effect_value(value: &str) -> Option<bool> {
+/// The value of `effect`, `shell` or `tip` as it is kept: `on` or `off`.
+fn switch_value(value: &str) -> Option<bool> {
     match value.trim().trim_matches('"') {
         "on" => Some(true),
         "off" => Some(false),
@@ -94,6 +108,7 @@ pub struct MemoryStore {
     row: Mutex<Option<String>>,
     tabs: Mutex<Option<RowAt>>,
     opacity: Mutex<Option<String>>,
+    tip_ended: Mutex<bool>,
 }
 
 impl MemoryStore {
@@ -103,6 +118,16 @@ impl MemoryStore {
 }
 
 impl PlaceStore for MemoryStore {
+    fn load_tip(&self) -> io::Result<Option<bool>> {
+        let ended = *self.tip_ended.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(ended.then_some(false))
+    }
+
+    fn end_tip(&self) -> io::Result<()> {
+        *self.tip_ended.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        Ok(())
+    }
+
     fn load_opacity(&self) -> io::Result<Option<String>> {
         let kept = self.opacity.lock().unwrap_or_else(|e| e.into_inner());
         Ok(kept.clone())
@@ -327,6 +352,14 @@ impl FolderStore {
         Ok(kept.filter(|words| row_words(words)).map(str::to_owned))
     }
 
+    /// The switch `name`, a line that somebody may have typed in, and often the last one without its end: it is read
+    /// all the same (a value that was cut off is neither `on` nor `off`).
+    fn load_switch(&self, name: &str) -> io::Result<Option<bool>> {
+        let text = self.read_state()?.unwrap_or_default();
+        let kept = text.lines().find_map(|line| value_line(line, name));
+        Ok(kept.and_then(switch_value))
+    }
+
     /// Puts `name = "words"` in the place of the line of that name. The others stay.
     fn save_words(&self, name: &str, words: &str) -> io::Result<()> {
         if !row_words(words) {
@@ -406,13 +439,19 @@ impl PlaceStore for FolderStore {
     }
 
     fn load_effect(&self) -> io::Result<Option<bool>> {
-        // A line somebody typed in, and often the last one without its end: it is read all
-        // the same (a value that was cut off is neither `on` nor `off`).
-        let text = self.read_state()?.unwrap_or_default();
-        Ok(text.lines().find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim() == "effect").then(|| effect_value(value))?
-        }))
+        self.load_switch("effect")
+    }
+
+    fn load_shell(&self) -> io::Result<Option<bool>> {
+        self.load_switch("shell")
+    }
+
+    fn load_tip(&self) -> io::Result<Option<bool>> {
+        self.load_switch("tip")
+    }
+
+    fn end_tip(&self) -> io::Result<()> {
+        self.save_words("tip", "off")
     }
 
     fn load_scheme(&self) -> io::Result<Option<String>> {
@@ -523,6 +562,11 @@ impl<R: Registry> RegistryStore<R> {
     pub fn new(registry: R) -> Self {
         RegistryStore { registry }
     }
+
+    fn load_switch(&self, name: &str) -> io::Result<Option<bool>> {
+        let kept = self.registry.read_string(name)?;
+        Ok(kept.as_deref().and_then(switch_value))
+    }
 }
 
 impl<R: Registry> PlaceStore for RegistryStore<R> {
@@ -560,10 +604,19 @@ impl<R: Registry> PlaceStore for RegistryStore<R> {
     }
 
     fn load_effect(&self) -> io::Result<Option<bool>> {
-        Ok(self
-            .registry
-            .read_string("effect")?
-            .and_then(|value| effect_value(&value)))
+        self.load_switch("effect")
+    }
+
+    fn load_shell(&self) -> io::Result<Option<bool>> {
+        self.load_switch("shell")
+    }
+
+    fn load_tip(&self) -> io::Result<Option<bool>> {
+        self.load_switch("tip")
+    }
+
+    fn end_tip(&self) -> io::Result<()> {
+        self.registry.write_string("tip", "off")
     }
 
     fn load_scheme(&self) -> io::Result<Option<String>> {
@@ -998,6 +1051,39 @@ mod tests {
             Some(false)
         );
         assert_eq!(MemoryStore::new().load_effect().unwrap(), None);
+    }
+
+    #[test]
+    fn the_shell_at_the_start_and_the_end_of_its_tip_are_kept_beside_the_rest() {
+        let temp = TempFolder::new();
+        let folder = FolderStore::new(&temp.0);
+        let registry = RegistryStore::new(InMemoryRegistry::default());
+        let memory = MemoryStore::new();
+        for store in [&folder as &dyn PlaceStore, &registry, &memory] {
+            // what was kept before there was such a setting says nothing of it
+            store.save(&place()).unwrap();
+            store.save_scheme("ball").unwrap();
+            assert_eq!(store.load_shell().unwrap(), None);
+            assert_eq!(store.load_tip().unwrap(), None);
+            store.end_tip().unwrap();
+            store.end_tip().unwrap();
+            assert_eq!(store.load_tip().unwrap(), Some(false));
+            assert_eq!(store.load().unwrap(), Some(place()));
+            assert_eq!(store.load_scheme().unwrap().as_deref(), Some("ball"));
+        }
+        let text = fs::read_to_string(folder.file()).unwrap();
+        assert_eq!(text.matches("tip = ").count(), 1);
+        for (line, shell) in [
+            ("shell = \"on\"", Some(true)),
+            ("shell = off\r\n", Some(false)),
+            ("shell = perhaps\n", None),
+        ] {
+            fs::write(folder.file(), format!("{text}{line}")).unwrap();
+            assert_eq!(folder.load_shell().unwrap(), shell, "{line:?}");
+            assert_eq!(folder.load_tip().unwrap(), Some(false));
+        }
+        registry.registry.write_string("shell", "on").unwrap();
+        assert_eq!(registry.load_shell().unwrap(), Some(true));
     }
 
     #[test]

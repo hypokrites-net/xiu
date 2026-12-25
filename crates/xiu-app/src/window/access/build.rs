@@ -14,7 +14,7 @@ use xiu_core::line::LineEditor;
 use xiu_core::menu::{Identity, Rect};
 use xiu_core::scene::{Camera, Grid};
 use xiu_core::shell::{LineKind, PROMPT, View};
-use xiu_render::{TabHits, find_band, status_band, title_band};
+use xiu_render::{TabHits, find_band, title_place};
 use xiu_term::access::Text;
 use xiu_term::layout::Layout as KeyLayout;
 
@@ -121,15 +121,15 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 Stop::NewTab => Key::NewTab,
             };
         }
+        if s.address.is_some() {
+            return Key::Address;
+        }
         #[cfg(feature = "page")]
         if let Some(key) = self.html_owner() {
             return key;
         }
         if !self.shown() {
             return Key::Window;
-        }
-        if s.address.is_some() {
-            return Key::Address;
         }
         match s.active_id() {
             ROOT if keys.exclusive || self.shell.is_none() => Key::Document(ROOT),
@@ -226,15 +226,15 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         window.allows = Allows::FOCUS;
         let window = d.add(None, Key::Window, window);
         self.controls_nodes(&mut d, window, keys);
+        self.title_node(&mut d, window, frame);
         let shown = self.shown();
         // What a click behind a question or a page does: nothing.
         let free = self.surfaces.owner().is_none() && !self.keyboard.page.active();
-        if shown {
-            if free && self.surfaces.front == Front::Tab {
-                self.find_node(&mut d, window, frame, keys);
-            }
-            self.tab_nodes(&mut d, window, frame, free);
+        if shown && free && self.surfaces.front == Front::Tab {
+            self.find_node(&mut d, window, frame, keys);
         }
+        // The row of tabs is the window's, not the text's.
+        self.tab_nodes(&mut d, window, frame, free);
         if self.keyboard.page.active() {
             self.page_nodes(&mut d, window, frame, keys);
         } else if self.html_visible() {
@@ -274,6 +274,20 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
+    /// The title of what is in front, on the line of the controls. The search field covers it.
+    fn title_node(&self, d: &mut Draft, window: usize, frame: &Frame) {
+        let title = self.front_title();
+        if title.is_empty() {
+            return;
+        }
+        let mut node = Node::new(Role::Label, &title);
+        let (width, top) = (frame.size.0, frame.title);
+        let place = title_place(width, frame.cell, top, frame.scale, &title);
+        let place = place.filter(|_| self.surfaces.find.is_none() || !self.shown());
+        node.area = place.and_then(|(place, _)| area(place));
+        d.add(Some(window), Key::Title, node);
+    }
+
     /// Behind a question or a menu a click reaches only the circle and the X.
     pub(super) fn control_acts(&self, symbol: Symbol) -> bool {
         self.surfaces.owner().is_none() || matches!(symbol, Symbol::Circle | Symbol::Cross)
@@ -309,7 +323,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     fn tab_nodes(&self, d: &mut Draft, window: usize, frame: &Frame, free: bool) {
         let console = self.surfaces.tabs.console_info();
         let mut node = Node::new(Role::Button, "Console");
-        let active = self.surfaces.active_id();
+        let active = self.surfaces.marked(self.shown());
         // What the red ground of λ says to the eye.
         let front = match active {
             CONSOLE => "selected",
@@ -432,23 +446,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     /// The line of an address with its suggestions while it is open, else the way to it. A message or a status
-    /// stands beside the row, or on the window's last line while the text is hidden.
+    /// stands beside the row. All of it is the window's, and there while the text is hidden.
     fn bar_nodes(&self, d: &mut Draft, window: usize, frame: &Frame, keys: Keys, free: bool) {
-        let shown = self.shown();
         let s = &self.surfaces;
-        if let Some(name) = s.page_name.as_deref().filter(|_| shown) {
-            let mut node = Node::new(Role::Label, name);
-            node.area = area(title_band(
-                frame.size.0,
-                frame.cell,
-                frame.title,
-                frame.scale,
-                name,
-            ))
-            .filter(|_| s.find.is_none());
-            d.add(Some(window), Key::PageName, node);
-        }
-        if let Some(address) = s.address.as_ref().filter(|_| shown) {
+        if let Some(address) = &s.address {
             let mut node = Node::new(Role::Field, address.name());
             let (line, words) = address.spoken();
             match line {
@@ -493,26 +494,20 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let words = s
             .message
             .as_deref()
-            .filter(|_| shown)
             .or(s.page_notice.as_deref())
-            .or(status);
+            .or(status)
+            .or(self.tip());
         if let Some(words) = words {
             let mut node = Node::new(Role::Message, words);
-            node.area = if shown {
-                frame.bars.message().and_then(area)
-            } else {
-                area(status_band(frame.size, frame.cell, frame.title))
-            };
+            node.area = frame.bars.message().and_then(area);
             d.add(Some(window), Key::Notice, node);
         }
-        if shown {
-            let mut node = Node::new(Role::Button, "New tab");
-            node.shortcut = Some("Ctrl+Shift+T");
-            node.area = frame.bars.new_tab().and_then(area);
-            node.state.disabled = !free;
-            node.allows = Allows::PRESS.when(free);
-            d.add(Some(window), Key::NewTab, node);
-        }
+        let mut node = Node::new(Role::Button, "New tab");
+        node.shortcut = Some("Ctrl+Shift+T");
+        node.area = frame.bars.new_tab().and_then(area);
+        node.state.disabled = !free;
+        node.allows = Allows::PRESS.when(free);
+        d.add(Some(window), Key::NewTab, node);
     }
 
     /// The menu or the question that has the keys, after the menus it was opened from: each

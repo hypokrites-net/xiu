@@ -21,7 +21,8 @@ pub struct Widgets<'a> {
     pub tabs: Option<TabBars<'a>>,
     pub menu: Option<(&'a Menu, &'a Layout)>,
     pub find: Option<&'a str>,
-    /// What the window shows in place of a tab, in the title strip where the search field is while it is open.
+    /// The title of what is in front, in the middle of the title strip ([`title_place`]). The search field covers it
+    /// while that is open.
     pub title: Option<&'a str>,
     /// Where the open field's own text is edited.
     pub caret: Option<Caret>,
@@ -125,17 +126,33 @@ pub fn find_band(width: u32, cell: CellSize, top: u32, scale: f64) -> Rect {
     }
 }
 
-/// `text` in the free part of the title strip: no wider than it needs, so that the rest of the strip stays free.
-pub fn title_band(width: u32, cell: CellSize, top: u32, scale: f64, text: &str) -> Rect {
-    let band = find_band(width, cell, top, scale);
-    let columns = Widths::default();
-    let cells: usize = xiu_core::text::cells(text)
-        .map(|(_, label, _)| columns.cluster_width(label))
-        .sum();
-    Rect {
-        width: band.width.min((cells as u32 + 2) * cell.width),
-        ..band
+/// The fewest cells a title that is cut still has. With less room there is none.
+const TITLE_CELLS: u32 = 6;
+
+/// Where the title stands in the title strip, `top` pixels high, and what of it has room. It is centred in the window.
+/// Where it would touch the symbols it moves aside, then it is cut, and a window too narrow for that has none.
+pub fn title_place(
+    width: u32,
+    cell: CellSize,
+    top: u32,
+    scale: f64,
+    text: &str,
+) -> Option<(Rect, std::borrow::Cow<'_, str>)> {
+    let free = find_band(width, cell, top, scale);
+    // As much is left free at the right end as beside the word Menu.
+    let room = free.width.checked_sub(cell.width)? / cell.width;
+    let wanted = tabs::cells(text, u32::MAX);
+    if wanted == 0 || top < cell.height || room < wanted.min(TITLE_CELLS) {
+        return None;
     }
+    let text = tabs::cut(text, room);
+    let taken = tabs::cells(&text, room) * cell.width;
+    let place = Rect {
+        x: (width.saturating_sub(taken) / 2).max(free.x),
+        width: taken,
+        ..free
+    };
+    Some((place, text))
 }
 
 /// The status line of a window without its row of tabs: the last line, never over the title strip.
@@ -511,11 +528,19 @@ impl Painter {
                 labels.fill(band, labels.palette.focus, 1.);
             }
             labels.label(band, find, Face::Regular, labels.palette.ink);
-        } else if let Some(title) = widgets.title {
-            let band = title_band(size.0, cell, top, self.scale, title);
-            labels.fill(band, labels.palette.panel, 1.);
-            let inside = labels.inset(band);
-            labels.label(inside, title, Face::Regular, labels.palette.ink);
+        } else if let Some((place, title)) = widgets
+            .title
+            .and_then(|title| title_place(size.0, cell, top, self.scale, title))
+        {
+            // On black, as the word Menu, and in the quiet colour: a program that sets its title cannot make it look
+            // like something of the window's own.
+            let ground = Rect {
+                x: place.x - cell.width / 2,
+                width: place.width + cell.width,
+                ..place
+            };
+            labels.fill(ground, [0; 3], 1.);
+            labels.label(place, &title, Face::Regular, labels.palette.dim);
         }
         if let Some(tabs) = tabs {
             let address = labels.tab_bars(&self.tab_hits, tabs);

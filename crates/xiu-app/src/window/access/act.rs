@@ -50,7 +50,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         };
         let keys = self.access_keys(now);
         // The conditions of a click on the bars.
-        let bars = self.shown() && !self.keyboard.page.active() && self.surfaces.owner().is_none();
+        let bars = !self.keyboard.page.active() && self.surfaces.owner().is_none();
         let page = self.keyboard.page.active() && self.surfaces.owner().is_none();
         if let Action::TextRange(request) = action {
             return done(self.apply_range(key, keys, request));
@@ -85,7 +85,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.click_bar(MouseButton::Left, Bar::Suggestion(at))
             }
             (Key::Document(tab), Action::Scroll(motion))
-                if bars && tab == self.surfaces.active_id() =>
+                if bars && self.shown() && tab == self.surfaces.active_id() =>
             {
                 self.scroll_document(*motion)
             }

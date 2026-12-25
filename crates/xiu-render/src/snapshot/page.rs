@@ -113,7 +113,15 @@ fn terminal_pins_and_symbol_pixels_survive_the_page_submit() {
     let below_row = top + cell.height;
     let report = page
         .draw(
-            device, queue, &mut cache, &target, FORMAT, SIZE, below_row, 1., false,
+            device,
+            queue,
+            &mut cache,
+            &target,
+            FORMAT,
+            SIZE,
+            (below_row, 0),
+            1.,
+            false,
         )
         .unwrap();
     let both = pixels();
@@ -143,12 +151,73 @@ fn terminal_pins_and_symbol_pixels_survive_the_page_submit() {
     }
     // Use the production margin and compare every symbol pixel to the original frame.
     page.draw(
-        device, queue, &mut cache, &target, FORMAT, SIZE, top, 1., false,
+        device,
+        queue,
+        &mut cache,
+        &target,
+        FORMAT,
+        SIZE,
+        (top, 0),
+        1.,
+        false,
     )
     .unwrap();
     let normal = pixels();
     assert!(normal[..band] == original[..band], "page overwrote chrome");
     assert_eq!(pixel(&normal, 18, top + 65), [51, 102, 204, 255]);
+}
+
+/// The row of tabs at the bottom: the page ends above it, in what it is laid out for and in what it draws.
+#[test]
+fn a_page_ends_where_the_row_of_tabs_begins() {
+    let Some(gpu) = headless_device() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut cache = GlyphCache::for_renderer(device, queue);
+    let texture = snapshot_texture(device, FORMAT, SIZE.0, SIZE.1);
+    let target = texture.create_view(&Default::default());
+    let mut draw = |room| {
+        let hello = Hello::load();
+        let calls = hello.calls.clone();
+        let mut page = Page::new(Box::new(hello), 0., device, queue);
+        // The window's own ground, which is not the page's.
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        queue.submit([encoder.finish()]);
+        cache.begin_frame();
+        page.draw(
+            device, queue, &mut cache, &target, FORMAT, SIZE, room, 1., false,
+        )
+        .unwrap();
+        let layouts = calls.lock().unwrap().layouts.clone();
+        let pixels = read_pixels(device, queue, &texture, SIZE.0, SIZE.1, gpu.backend).unwrap();
+        (layouts, pixels)
+    };
+    let red = [255, 0, 0, 255];
+    let height = SIZE.1 as f32;
+    for (top, bottom) in [(35, 0), (35, 14), (49, 0)] {
+        let (layouts, pixels) = draw((top, bottom));
+        let room = height - (top + bottom) as f32;
+        assert_eq!(layouts, [([SIZE.0 as f32, room], 1.)]);
+        for x in [0, SIZE.0 / 2, SIZE.0 - 1] {
+            for y in (0..top).chain(SIZE.1 - bottom..SIZE.1) {
+                assert_eq!(pixel(&pixels, x, y), red, "{x},{y}");
+            }
+            for y in [top, SIZE.1 - bottom - 1] {
+                assert_ne!(pixel(&pixels, x, y), red, "{x},{y}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -195,7 +264,7 @@ fn overlay_and_srgb_leave_the_painters_frame_intact() {
                 &target,
                 format,
                 SIZE,
-                painter.margins().top,
+                painter.page_room(),
                 1.,
                 overlay
             )
@@ -259,7 +328,15 @@ fn a_page_that_ends_during_a_frame_leaves_the_frame_as_it_was() {
         let original = pixels();
         cache.begin_frame();
         let report = page.draw(
-            device, queue, &mut cache, &target, FORMAT, SIZE, 20, 1., false,
+            device,
+            queue,
+            &mut cache,
+            &target,
+            FORMAT,
+            SIZE,
+            (20, 0),
+            1.,
+            false,
         );
         assert!(report.is_none());
         assert!(page.failed());
@@ -285,7 +362,15 @@ fn viewport_changes_relayout_and_clamp_the_css_origin() {
         let target = texture.create_view(&Default::default());
         cache.begin_frame();
         page.draw(
-            device, queue, &mut cache, &target, FORMAT, size, 20, scale, false,
+            device,
+            queue,
+            &mut cache,
+            &target,
+            FORMAT,
+            size,
+            (20, 0),
+            scale,
+            false,
         )
         .unwrap();
     }
@@ -354,7 +439,7 @@ fn second_launch_preloads_transformed_page_strikes_alongside_the_terminal() {
                 &target,
                 FORMAT,
                 SIZE,
-                top,
+                (top, 0),
                 scale as f32,
                 false,
             )

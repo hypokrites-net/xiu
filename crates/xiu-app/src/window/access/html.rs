@@ -7,7 +7,6 @@ use super::{
 };
 use crate::page::{input::Command, reading::Piece};
 use lhtml_engine::display_list::Rect;
-use xiu_core::grid::margins;
 
 impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     pub(super) fn html_owner(&self) -> Option<Key> {
@@ -24,7 +23,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         };
         let v = page.viewport();
         let s = f64::from(v.device_pixel_ratio);
-        let top = f64::from(margins(s).top);
+        let top = f64::from(self.page_room().0);
         let [x, y] = page.origin().unwrap_or_default();
         let mut root = Node::new(Role::Page, "Local HTML page");
         root.area = Some((
@@ -196,9 +195,10 @@ mod tests {
             x.html.source = Some(written(&tmp.page(&format!("<button>Test {i}</button>"))));
             x.surfaces.page_name = Some("index.html".into());
             show(&mut x);
-            assert!(tree(&x).as_text().contains("index.html"));
+            assert!(!tree(&x).as_text().contains("index.html"), "not seen");
             x.shell.as_mut().unwrap().set_overlay(false);
             show(&mut x);
+            assert!(tree(&x).as_text().contains("Label \"index.html\""));
             assert!(tree(&x).as_text().contains(&format!("Test {i}")));
             x.open_menu();
             show(&mut x);
@@ -394,10 +394,11 @@ mod tests {
         x.shell.as_mut().unwrap().set_overlay(false);
         show(&mut x);
         let now = tree(&x);
+        let page = now.nodes.iter().find(|n| n.role == Role::Page).unwrap();
         let labels: Vec<_> = now
             .nodes
             .iter()
-            .filter(|n| n.role == Role::Label)
+            .filter(|n| n.role == Role::Label && n.parent == Some(page.id))
             .map(|n| n.name.as_str())
             .collect();
         let long: Vec<_> = labels.iter().take_while(|n| **n != "A line").collect();

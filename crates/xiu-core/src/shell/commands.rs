@@ -741,7 +741,7 @@ mod tests {
             ))
         );
         assert!(root.submit_local().is_none());
-        enter(&mut root, "scroll 0 up");
+        enter(&mut root, "scroll x up");
         assert!(
             root.lines()
                 .last()
@@ -1174,10 +1174,12 @@ mod tests {
     }
 
     #[test]
-    fn tab_requests_are_one_based_and_addresses_reach_the_host_verbatim() {
+    fn tab_0_is_the_console_the_rest_count_from_one_and_addresses_reach_the_host_verbatim() {
         use TabRequest::*;
         let mut shell = shell();
         for (line, action) in [
+            ("tab 0", Select(0)),
+            ("tab rename 0 name", Rename(0, "name".into())),
             ("tab 12", Select(12)),
             ("tab next", Next),
             ("tab prev", Prev),
@@ -1223,15 +1225,12 @@ mod tests {
         let mut shell = shell();
         let registry = xiu_command::builtins();
         for words in [
-            &["tab", "0"][..],
-            &["tab", "-1"],
+            &["tab", "-1"][..],
             &["tab", "+1"],
             &["tab", "9999999999999999999999999999"],
             &["tab", "next", "extra"],
-            &["tab", "close", "0"],
             &["tab", "close", "1", "2"],
             &["tab", "new"],
-            &["tab", "rename", "0", "name"],
             &["tab", "rename", "1"],
             &["tab", "rename", "2", " "],
             &["tab", "rename", "1", "a\nb"],

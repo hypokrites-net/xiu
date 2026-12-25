@@ -139,6 +139,10 @@ pub(crate) struct Surfaces {
     /// The root's text as it was last drawn while shown: what is drawn of it while it goes off.
     root_shown: Option<xiu_core::shell::View>,
     attempted: bool,
+    /// Root was asked for before the console had started: it is what is seen first, then.
+    root_first: bool,
+    /// The text was never brought up by hand, so a window without it says how.
+    tip: bool,
     sessions: Sessions,
     menu: Option<Menu>,
     preferences_parent: Option<Menu>,
@@ -920,6 +924,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.shell = Some(shell);
                 self.restore_opacity();
                 self.restore_profiles();
+                self.start_text();
                 log::info!(
                     "the first frame at {}x{} (maximised {})",
                     size.width,
@@ -994,6 +999,42 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
+    /// What the window opens with: its row of tabs, and the shell's text only where the settings ask for it or
+    /// profiles are to open with the window. The console is in front, and starts when it is first shown.
+    fn start_text(&mut self) {
+        let kept = |name: &str, value: std::io::Result<Option<bool>>| {
+            value.unwrap_or_else(|e| {
+                log::warn!("cannot read the setting `{name}`: {e}");
+                None
+            })
+        };
+        let wanted = kept("shell", self.store.load_shell()).unwrap_or(false);
+        self.surfaces.tip = kept("tip", self.store.load_tip()).unwrap_or(true);
+        self.surfaces.front = Front::Tab;
+        if let Some(shell) = &mut self.shell {
+            let asked = !shell.profiles().startup().is_empty();
+            shell.set_overlay(wanted || asked);
+        }
+    }
+
+    /// Something in the row was chosen, by hand or by a command: the text is shown with it.
+    fn show_text(&mut self) {
+        if let Some(shell) = self.shell.as_mut().filter(|shell| !shell.overlay()) {
+            shell.set_overlay(true);
+            log::info!("the overlay is shown");
+            self.end_tip();
+        }
+    }
+
+    /// The text was brought up by hand once, so nobody needs to be told how.
+    fn end_tip(&mut self) {
+        if std::mem::take(&mut self.surfaces.tip)
+            && let Err(e) = self.store.end_tip()
+        {
+            log::warn!("cannot keep that the tip was followed: {e}");
+        }
+    }
+
     /// Shows or hides the shell's text (the circle, its shortcut; the `overlay` command does it
     /// in the shell).
     fn toggle_overlay(&mut self, event_loop: &ActiveEventLoop) {
@@ -1009,8 +1050,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.keyboard.dismiss();
         let shell = self.shell.as_mut()?;
         let effect = shell.toggle_overlay();
-        let shown = if shell.overlay() { "shown" } else { "hidden" };
-        log::info!("the overlay is {shown}");
+        let shown = shell.overlay();
+        log::info!("the overlay is {}", if shown { "shown" } else { "hidden" });
+        if shown {
+            self.end_tip();
+        }
         if page {
             self.end_tube();
         }
@@ -1019,19 +1063,21 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     /// The input method follows the shell's text: off while it is hidden, so nothing is composed
     /// for a shell that takes nothing (however it was hidden: the circle, its shortcut, the
-    /// `overlay` command).
+    /// `overlay` command). The row of tabs does not follow it: the line of an address stays open, and has the input
+    /// method.
     fn follow_overlay(&mut self) {
         self.settle_focus();
         self.sync_html();
         let now = self.started.elapsed().as_millis() as u64;
         let (layout, exclusive, _) = self.key_state(now);
-        if !self.shown()
-            || (self.surfaces.owner().is_some() && self.pointer.focus.current().is_none())
-        {
+        if self.surfaces.owner().is_some() && self.pointer.focus.current().is_none() {
             self.surfaces.address = None;
         }
-        if !self.shown() || self.surfaces.owner().is_some() || self.keyboard.page.active() {
+        let covered = self.surfaces.owner().is_some() || self.keyboard.page.active();
+        if covered || !self.shown() {
             self.cancel_pointer();
+        }
+        if covered {
             self.widget_pointer.over_block(None, now);
         }
         let shown = self.ime_enabled(layout, exclusive);
@@ -1053,7 +1099,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             } else if self.html_ready() {
                 self.html_composes()
             } else {
-                self.shown()
+                (self.shown() || self.surfaces.address.is_some())
                     && (!self.tab_visible() || self.focused)
                     && !exclusive
                     && layout == xiu_term::layout::Layout::System
@@ -1062,6 +1108,55 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     fn shown(&self) -> bool {
         self.shell.as_ref().is_some_and(Shell::overlay)
+    }
+
+    /// What the window's first line says of what is in front: the title of a page that is seen, else of the tab, the
+    /// console or Root, whose text may be hidden. Control characters, and what reorders text, are left out.
+    fn front_title(&self) -> String {
+        let page = self.surfaces.page_name.as_deref();
+        let title = match page.filter(|_| self.html_visible()) {
+            Some(page) => page.to_owned(),
+            None => match self.surfaces.tabs.current() {
+                Some(slot) if self.surfaces.front == Front::Tab => slot.front_title().to_owned(),
+                _ => commands::root_title().unwrap_or_else(|| "Commands of Xiu".into()),
+            },
+        };
+        xiu_term::clean_title(&title).trim().to_owned()
+    }
+
+    /// What a frame shows of the window's own.
+    fn front(&self) -> widget_input::Look {
+        let shown = self.shown();
+        widget_input::Look {
+            shown,
+            focus: self.pointer.focus,
+            title: self.front_title(),
+            tip: self.tip(),
+        }
+    }
+
+    /// How the text is brought up, until that was done once. Not over a page, which it would cover.
+    fn tip(&self) -> Option<&'static str> {
+        (self.surfaces.tip && !self.shown() && !self.html_visible())
+            .then_some("λ or Ctrl+Shift+` shows the shell")
+    }
+
+    /// What a page leaves free of the window at its top and at its bottom.
+    #[cfg(feature = "page")]
+    fn page_room(&self) -> (u32, u32) {
+        match &self.renderer {
+            Some(renderer) => renderer.page_room(),
+            // While it is made anew the row is where the last frame had it.
+            None => {
+                let layout = self.pointer.layout();
+                let title = xiu_core::grid::margins(layout.scale).top;
+                match self.widget_pointer.bars.strip() {
+                    Some(row) if row.y + row.height < layout.size.1 => (row.y + row.height, 0),
+                    Some(row) => (title, row.height),
+                    None => (title, 0),
+                }
+            }
+        }
     }
 
     fn tab_visible(&self) -> bool {
@@ -1458,7 +1553,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .pointer
             .chrome(self.shell.as_ref().is_none_or(Shell::overlay));
         let shown = self.shown();
-        let bars = shown.then_some(self.pointer.focus);
+        // The row of tabs is the window's: it is there whether the text is or not.
+        let look = self.front();
         let flash_at = visuals.flash_at;
         let pose = self.scene_pose();
         let drop_hover = self
@@ -1491,7 +1587,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     renderer,
                     &mut self.widget_pointer,
                     flash_at,
-                    bars,
+                    &look,
                     drop_hover.or(self.motion.hover.as_deref()),
                     |renderer, widgets| match &self.shell {
                         Some(shell) if self.keyboard.page.floats() && widgets.menu.is_none() => {
@@ -1535,7 +1631,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     renderer,
                     &mut self.widget_pointer,
                     flash_at,
-                    bars,
+                    &look,
                     None,
                     |renderer, widgets| {
                         if self.keyboard.page.floats() && widgets.menu.is_none() {
@@ -1911,7 +2007,6 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         });
         let route = if self.surfaces.address.is_some()
             && widget.is_none()
-            && ctx.shown
             && !ctx.page
             && !matches!(
                 route,
@@ -1994,14 +2089,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
-    /// To Root, and from there back to where one was: the console or a tab.
+    /// To Root, and from there back to where one was: the console or a tab. Where Root is hidden it is shown.
     fn switch_root(&mut self) {
         let back = self.surfaces.tabs.selected();
-        self.select_id(if self.surfaces.front == Front::Root {
-            back
-        } else {
-            ROOT
-        });
+        let seen = self.surfaces.front == Front::Root && self.shown();
+        self.choose(if seen { back } else { ROOT });
     }
 
     fn open_menu(&mut self) {
@@ -2036,18 +2128,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return;
         }
         match self.window_choice(outcome) {
-            Some(menu::Action::Root) => {
-                if !self.shown() {
-                    self.toggle_overlay(event_loop);
-                }
-                self.select_id(ROOT);
-            }
-            Some(menu::Action::NewTab) => {
-                if !self.shown() {
-                    self.toggle_overlay(event_loop);
-                }
-                self.ask_address();
-            }
+            Some(menu::Action::Root) => self.choose(ROOT),
+            Some(menu::Action::NewTab) => self.ask_address(),
             Some(menu::Action::ToggleText) => self.toggle_overlay(event_loop),
             Some(menu::Action::CloseWindow) => self.close(event_loop),
             Some(_) => {}
@@ -2100,6 +2182,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         && self.widget_pointer.shows_question(&self.surfaces, expected))
                 {
                     return;
+                }
+                if action == menu::Action::Paste {
+                    // The text may have been hidden under the question. Nothing is pasted unseen.
+                    self.show_text();
                 }
                 if let Some(tab) = self.surfaces.tabs.as_mut() {
                     if action == menu::Action::AllowKeyboard {
@@ -2235,7 +2321,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::Console => {
-                self.select_id(CONSOLE);
+                self.choose(CONSOLE);
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::Commands => {
@@ -2822,6 +2908,8 @@ pub(crate) mod tests {
         let restart = |x: &mut Xiu<()>| {
             let mut shell = test_shell();
             crate::schemes::start(&mut shell, &registry, x.store.as_ref());
+            assert!(!shell.overlay(), "the window starts without the text");
+            shell.set_overlay(true);
             shell.resize(100, 24);
             x.shell = Some(shell);
         };
@@ -2832,7 +2920,6 @@ pub(crate) mod tests {
             x.sync_console();
         };
         restart(&mut x);
-        assert!(x.shown());
         assert_eq!(x.shell.as_ref().unwrap().scheme(), None);
         assert_eq!(x.animation_time(os::VisualPreferences::default()), None);
         enter(&mut x, "scheme set BALL");

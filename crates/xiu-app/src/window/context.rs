@@ -121,7 +121,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     pub(super) fn tab_choice(&mut self, id: u64, choice: Action) {
         self.pointer.focus = controls::Focus::default();
         match choice {
-            Action::Root => self.select_id(ROOT),
+            Action::Root => self.choose(ROOT),
             Action::NewTab => self.ask_address(),
             Action::RenameTab => self.ask_name(id),
             Action::CloseTab => self.close_child(id),
@@ -249,7 +249,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         if matches!(operation, Scroll(_)) && tab.state.with(|s| s.term.alt_screen()) {
             return Err("Expected the primary screen for scrolling");
         }
-        self.select_id(id);
+        self.choose(id);
         if self.surfaces.active_id() != id {
             return Err("Could not select the requested tab");
         }

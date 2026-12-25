@@ -22,8 +22,14 @@ This guide is for somebody who has just built Xiu ([how](../README.md#building))
 
 ## First start
 
-Start `liminal-xiu`. A window opens with your shell in it: Windows PowerShell on Windows, the shell of your account on
-Linux. This is [the console](#the-console) of the window. What you open beside it gets a [tab](#tabs).
+Start `liminal-xiu`. A window opens with [the row of tabs](#the-row-of-tabs) as its last line, and nothing else yet:
+your shell is there, but hidden. Click the `λ` at the left of the row or the circle at the top left, or press
+`` Ctrl+Shift+` `` or `F13`, and it comes up: Windows PowerShell on Windows, the shell of your account on Linux. This is
+[the console](#the-console) of the window. What you open beside it gets a [tab](#tabs). A line above the row says how
+to bring the shell up, until you have done it once.
+
+If you want the shell on from the start, [set it so](#where-the-settings-are). It is also on where a
+[profile](#profiles) is set to open with the window, and `--page` shows its page.
 
 At the top left are four symbols and a word. Each symbol has a key, if your keyboard has it:
 
@@ -35,7 +41,11 @@ At the top left are four symbols and a word. Each symbol has a key, if your keyb
 | Yellow X | `F16` | Closes the window |
 | **Menu** | | New tab, settings, help and more |
 
-While the text is hidden, nothing you type reaches the shell.
+In the middle of that line stands the title of what is in front: the one that its program sets, or the name of the tab,
+or the title of a [page](#html-pages). A narrow window leaves it out.
+
+While the text is hidden, nothing you type reaches the shell. The programs go on, and the row of tabs stays: a click on
+a tab or on `λ`, or a key that chooses one, brings the text back with it.
 
 The text comes on and goes off as an old tube television does, in under half a second: a bright dot in the middle, a
 thin line that is brighter where the text is denser, then the picture opening to its full size, its letters sharp at
@@ -85,12 +95,13 @@ Xiu has no blur on Linux; some desktops can blur windows themselves.
 
 ## The console
 
-Every window has one terminal of its own, the console. It runs the shell of your default profile, is there from the
-start and stays as long as the window. It has no tab and no number, and `Ctrl+Shift+W` does not close it. If you want
-several shells in it, run `tmux` or the like there.
+Every window has one terminal of its own, the console. It runs the shell of your default profile, starts when you first
+show it and stays as long as the window. It has no tab, and `Ctrl+Shift+W` does not close it. In commands it is number 0:
+`tab 0` goes there. If you want several shells in it, run `tmux` or the like there.
 
 **Go to the console** with a click on `λ` at the left of [the row of tabs](#the-row-of-tabs), with `Ctrl+Alt+Home`, or
-with `Ctrl+Tab` past the first or the last tab. While it is in front, the `λ` is bold on a red ground. Its state shows
+with `Ctrl+Tab` past the first or the last tab. There is no `Ctrl+0` for it: that key puts the text back to its size.
+While the console is in front and its text is shown, the `λ` is bold on a red ground. Its state shows
 when the mouse rests on `λ`, and a right click shows its address too.
 
 **When its shell ends**, the console says so, and `Enter` starts it again. When you close the last tab, the console is
@@ -148,6 +159,9 @@ number is the one of `Ctrl+1` to `Ctrl+9`. The selected tab stands on a block of
 front, the ground of `λ` is red and no tab is selected. `+` behind the last tab opens a new one. Without a tab the row
 has only `λ`, `+` and its right side.
 
+**The row belongs to the window, not to the text.** It stays when you hide the text, goes on showing names, load and
+time, and works as before: a tab or `λ` that you choose is shown at once, and you can open, rename and close tabs.
+
 **The row is the last line of the window.** If you want it below the strip at the top, choose `top` for **Row of tabs**
 under **Sessions & Preferences**, or type `row at top` in Root. `row at bottom` brings it back. Xiu keeps the choice.
 
@@ -169,7 +183,7 @@ the row, over the text, and goes again.
 **A tab is named by the program that runs in it now**, such as `bash`, `powershell`, `vim` or `htop`, and by its shell
 again when that program ends. Xiu looks once a second. A name that you gave the tab stays. Xiu cannot see into WSL or
 into another computer: a WSL tab has the name of its profile, and an `ssh://` tab the `user@host` of its address. The
-title that a program sets is the title of the window.
+title that a program sets is the title of the window, and stands in the middle of its first line.
 
 On Linux that program is the one that has the terminal. Windows does not say which one has it. There Xiu names `ssh`,
 `mosh` or `mosh-client` if the tab started one, otherwise the last program that the tab started and that is not a
@@ -214,7 +228,7 @@ tab, as in `xiu row at top`.
 | --- | --- |
 | `help`, `help tab` | lists the commands, or explains one |
 | `console`, `root` | goes to [the console](#the-console), to Root |
-| `tab` or `tab list` | lists the console by its name, then the tabs by their numbers. Also `tab 2`, `tab next`, `tab prev`, `tab new shell://`, `tab close 2`, `tab rename 2 build` |
+| `tab` or `tab list` | lists the console as 0, then the tabs from 1. Also `tab 0`, `tab 2`, `tab next`, `tab prev`, `tab new shell://`, `tab close 2`, `tab rename 2 build` |
 | `open ssh://me@server` | opens an address in a new tab |
 | `profile` | shows and changes [profiles](#profiles) |
 | `scheme list`, `scheme set ball`, `scheme set none` | the moving picture behind the text: `ball`, `mystify` or none |
@@ -228,8 +242,8 @@ tab, as in `xiu row at top`.
 | `backend` | says what draws the window |
 | `version` | the version of Xiu |
 
-These work in Root only. Where one takes the number of a tab, `console` in its place means the console, as in
-`copy console`:
+These work in Root only. Where one takes the number of a tab, `0` or `console` in its place means the console, as in
+`copy 0`:
 
 | Command | What it does |
 | --- | --- |
@@ -524,7 +538,9 @@ the window, or start `liminal-xiu --page FILE.html`. Pages run no scripts and us
 folder. Use them for files that you trust.
 
 The circle at the top left, `F13` or `` Ctrl+Shift+` `` changes between the page and the terminal. The terminal
-comes and goes over the page [as it does elsewhere](#first-start).
+comes and goes over the page [as it does elsewhere](#first-start). The page ends where [the row of tabs](#the-row-of-tabs)
+begins, so nothing of it lies under the row, and a tab or `λ` that you choose there shows the terminal. The title of the
+page, or its file name if it has none, stands in the middle of the window's first line.
 
 | Keys | What they do |
 | --- | --- |
@@ -591,7 +607,7 @@ xiu help
 | What | Windows | Linux |
 | --- | --- | --- |
 | profiles, and Root's keyboard layout | `%LOCALAPPDATA%\Liminal\Xiu\profiles.txt` | `~/.local/state/liminal-xiu/profiles.txt` |
-| place of the window, moving picture, row of tabs, opacity, the text's switch-on effect | registry, `HKEY_CURRENT_USER\Software\Liminal\Xiu` | `window.toml` beside it, on Wayland `window-wayland.toml` |
+| place of the window, moving picture, row of tabs, opacity, the text's switch-on effect, whether the shell is on at the start | registry, `HKEY_CURRENT_USER\Software\Liminal\Xiu` | `window.toml` beside it, on Wayland `window-wayland.toml` |
 | drawn letters, to start faster | `%LOCALAPPDATA%\xiu\cache\glyphs` | `~/.cache/xiu/glyphs` |
 
 On Linux `XDG_STATE_HOME` and `XDG_CACHE_HOME` are followed if they are set. If you set `LIMINAL_XIU_STATE` to a folder,
@@ -601,6 +617,10 @@ To turn off the effect with which the text comes on and goes off, close Xiu and 
 of the window: on Windows with `reg add HKCU\Software\Liminal\Xiu /v effect /d off`, on Linux with the line
 `effect = "off"` in that file, on a line of its own that ends with a line break like the others (Xiu does not
 write to a file whose last line has none). `on`, or no such value, turns it on again.
+
+To have the shell shown as soon as the window opens, set `shell` to `on` in the same way: with
+`reg add HKCU\Software\Liminal\Xiu /v shell /d on`, or with the line `shell = "on"`. `off`, or no such value, starts
+with the shell hidden. Beside it Xiu keeps `tip` as `off` once you have brought the shell up, and then no longer says how.
 
 Xiu writes no passwords or keys into them. To begin again with the settings Xiu came with, close it and delete
 `profiles.txt`. To remove all traces, delete all three. The letters can be deleted at any time; Xiu makes them again.
@@ -669,8 +689,8 @@ These variables are read at the start:
   $env:LIMINAL_XIU_STATE = "$PWD\xiu-trial"; liminal-xiu
   ```
 
-- **The text is gone and typing does nothing.** The text is hidden. Click the circle at the top left or press
-  `` Ctrl+Shift+` `` or `F13`.
+- **There is no text and typing does nothing.** The text is hidden, as it is when Xiu starts. Click `λ` or a tab in the
+  row, or the circle at the top left, or press `` Ctrl+Shift+` `` or `F13`.
 - **The text stands askew.** Press `Ctrl+Shift+0`.
 - **A key does something else than you expect.** `keyscan` in Root shows what the key sends. Under **Menu**,
   **Sessions & Preferences**, **Keyboard** is a picture of the layout.

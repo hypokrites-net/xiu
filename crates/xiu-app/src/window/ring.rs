@@ -19,13 +19,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// What Tab goes over, in the order of the screen. None is the open field that has the keys.
     fn ring(&self) -> Vec<Option<Stop>> {
         let mut ring: Vec<_> = Layout::stops().collect();
-        if !self.shown() {
-            return ring;
-        }
         let (s, bars) = (&self.surfaces, &self.widget_pointer.bars);
         // Composed text is not left half done.
         let field = (!self.composing).then_some(None);
-        if s.find.is_some() && s.address.is_none() {
+        // The search is the text's, the row is the window's.
+        if self.shown() && s.find.is_some() && s.address.is_none() {
             ring.extend(field);
         }
         let seen = |id: &u64| bars.button(*id).is_some();

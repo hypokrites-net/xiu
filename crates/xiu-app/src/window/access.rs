@@ -67,8 +67,8 @@ pub(crate) enum Key {
     Suggestion(usize),
     NewTab,
     Notice,
-    /// The name of a page that stands in place of a tab.
-    PageName,
+    /// The title of what is in front, in the window's first line.
+    Title,
     /// A menu, one of its panels, or a question. Never the same for two questions.
     Panel(Panel),
     Words(Panel),

@@ -257,7 +257,7 @@ pub fn snapshot(
     let texture = snapshot_texture(&device, FORMAT, width, height);
     let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
     #[cfg(feature = "page")]
-    let (top, page_scale) = (painter.margins().top, painter.scale() as f32);
+    let (room, page_scale) = (painter.page_room(), painter.scale() as f32);
     #[cfg(feature = "page")]
     {
         painter.defer_symbols = page.is_some();
@@ -273,7 +273,7 @@ pub fn snapshot(
             &target,
             FORMAT,
             (width, height),
-            top,
+            room,
             page_scale,
             chrome.overlay,
         )?;

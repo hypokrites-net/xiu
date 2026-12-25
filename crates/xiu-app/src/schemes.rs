@@ -81,7 +81,7 @@ fn mystify(seed: u64) -> Box<dyn Scheme> {
     })
 }
 
-/// Show the terminal immediately, even when there is no background to animate.
+/// The schemes that there are, with the one that was kept. What was wrong with that is answered.
 pub fn start(
     shell: &mut xiu_core::shell::Shell,
     registry: &Registry,
@@ -103,7 +103,6 @@ pub fn start(
         }
     };
     shell.set_schemes(&registry.names(), selected);
-    shell.set_overlay(true);
     notice
 }
 

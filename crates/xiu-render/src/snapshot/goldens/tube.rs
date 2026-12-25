@@ -870,6 +870,43 @@ fn over_a_scheme_only_the_lit_area_is_dimmed_and_as_much_as_under_still_text() {
     );
 }
 
+/// The strip of the title, also above a row of tabs at the top, is part of what the effect dims, so that it does not
+/// change at once when the effect ends. The lines of the row are not, at either end of the window.
+#[test]
+fn over_a_scheme_the_effect_dims_the_strip_and_not_the_row() {
+    use xiu_core::controls::RowAt;
+    let Some(gpu) = headless_device() else { return };
+    let text = shell_text();
+    for at in [RowAt::Bottom, RowAt::Top] {
+        let mut scene = TestConsole::new(&gpu, &text, 1., 5 * 512 * 512);
+        blue_scheme::<255>(&mut scene, &gpu);
+        scene.painter.set_tab_bars(true);
+        scene.painter.set_row_at(at);
+        let (w, h) = scene.size;
+        let strip = scene.painter.header_margins().top;
+        let cell = scene.painter.cell().height;
+        let row = match at {
+            RowAt::Bottom => h - cell,
+            RowAt::Top => strip,
+        };
+        let mut paint = |level: Option<f64>| {
+            scene.painter.set_tube(level.map(Moment::from));
+            over_scheme(&mut scene, &gpu, &text)
+        };
+        let still = paint(None);
+        let moving = paint(Some(0.999));
+        let (rest, last) = (
+            pixel(&still, w, w / 2, strip - 3),
+            pixel(&moving, w, w / 2, strip - 3),
+        );
+        assert!(rest[2] < 100, "{at:?}: {rest:?}");
+        assert!(last[2].abs_diff(rest[2]) < 12, "{at:?}: {last:?}, {rest:?}");
+        for y in [row, row + cell / 2, row + cell - 1] {
+            assert_eq!(pixel(&moving, w, w / 2, y), [0, 0, 255, 255], "{at:?} {y}");
+        }
+    }
+}
+
 #[test]
 fn a_tab_with_a_light_ground_is_not_driven_to_white() {
     let Some(gpu) = headless_device() else { return };

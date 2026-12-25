@@ -11,7 +11,8 @@
 //! restore, close); what the pointer (a mouse, a pen, a finger) does to them is [`crate::controls`]'s. The overlay's
 //! state, and the gate that keeps keys from the shell while it is hidden, are the shell's (`Shell::overlay`).
 //!
-//! Visibility is local to each window, which shows the terminal on startup.
+//! Visibility is local to each window, which opens with the text hidden unless its settings or its start ask for it.
+//! The row of tabs is the window's and stays while the text is hidden.
 
 /// Initial state before a host attaches the shell and enables input.
 /// Snapshots keep the text hidden unless requested.

@@ -381,6 +381,8 @@ fn a_session_that_a_command_opened_before_the_window_was_seen_stays_in_front() {
     let shell = some();
     let host = desktop(&shell);
     x.open_address("shell://", false, false, &host);
+    assert!(x.shown(), "a new session is seen");
+    x.shell.as_mut().unwrap().set_overlay(false);
     x.startup(&host);
     assert_eq!(shell.calls(), 1);
     assert_eq!(x.surfaces.tabs.console_info().state, "not started");
@@ -412,13 +414,268 @@ fn root_and_the_console_are_reached_by_commands_and_keys() {
     assert_eq!(x.surfaces.active_id(), ROOT);
     x.switch_root();
     assert_eq!(x.surfaces.active_id(), CONSOLE);
-    // The console is listed, and has no number.
+    // The console is listed as number 0, and that chooses, names and does not close it.
     run(&mut x, "tab list", &host);
     let shell = x.shell.as_ref().unwrap();
     let rows = shell.lines().map(|l| l.text.clone()).collect::<Vec<_>>();
     let listed = &rows[rows.len() - 2..];
-    assert!(listed[0].trim_start().starts_with("console  "), "{rows:?}");
+    assert!(listed[0].trim_start().starts_with("0  "), "{rows:?}");
     assert!(listed[1].trim_start().starts_with("1  "), "{rows:?}");
+    run(&mut x, "tab 1", &host);
+    assert_eq!(x.surfaces.active_id(), 1);
+    run(&mut x, "tab 0", &host);
+    assert_eq!(x.surfaces.active_id(), CONSOLE);
+    x.tab_request(Rename(0, "mine".into()), true, &host);
+    assert_eq!(x.surfaces.tabs.console_info().title, "mine");
+    assert_ne!(x.surfaces.tabs.order[0].title(), "mine");
+    x.tab_request(TabRequest::Close(Some(0)), true, &host);
+    let said = x.surfaces.message.as_deref();
+    assert_eq!(said, Some("The console stays as long as the window"));
+    // The name that was typed for a tab that went meanwhile is not the console's.
+    x.name_tab(99, "lost".into(), &host);
+    assert_eq!(x.surfaces.message.as_deref(), Some("Tab unknown"));
+    assert_eq!(x.surfaces.tabs.console_info().title, "mine");
+}
+
+/// Settings in which somebody has the shell on.
+struct ShellOn;
+
+impl xiu_core::state::PlaceStore for ShellOn {
+    fn load(&self) -> std::io::Result<Option<xiu_core::WindowPlace>> {
+        Ok(None)
+    }
+
+    fn save(&self, _: &xiu_core::WindowPlace) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn load_scheme(&self) -> std::io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn save_scheme(&self, _: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn load_shell(&self) -> std::io::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+}
+
+/// A window as `Xiu::open` leaves it.
+fn opened(commands: &[&str], shell_on: bool) -> Xiu<()> {
+    let mut x = with_profiles(commands);
+    if shell_on {
+        x.store = std::rc::Rc::new(ShellOn);
+    }
+    x.shell.as_mut().unwrap().set_overlay(false);
+    x.start_text();
+    x
+}
+
+#[test]
+fn a_window_starts_with_its_row_and_shows_the_shell_when_asked() {
+    let (starter, _ports) = stand_in(Kind::Linux, std::io::sink());
+    let host = desktop(&starter);
+    // Settings that say nothing of it: an old file, or none.
+    let mut x = opened(&["set default size 20"], false);
+    x.startup(&host);
+    assert!(!x.shown() && !x.surfaces.attempted);
+    assert_eq!(starter.calls(), 0, "the shell waits until it is seen");
+    assert_eq!(x.surfaces.active_id(), CONSOLE);
+    assert_eq!(x.surfaces.marked(x.shown()), ROOT, "λ is not red");
+    assert!(x.tip().unwrap().contains("Ctrl+Shift+`"));
+    // λ brings it up, it starts, and nobody is told how again.
+    x.use_bar(Bar::Select(CONSOLE), &host);
+    x.startup(&host);
+    assert!(x.shown() && x.tab_visible());
+    assert_eq!((starter.calls(), x.surfaces.active_id()), (1, CONSOLE));
+    assert_eq!(x.surfaces.marked(x.shown()), CONSOLE);
+    x.shell.as_mut().unwrap().set_overlay(false);
+    assert_eq!(x.tip(), None);
+    x.start_text();
+    assert_eq!((x.shown(), x.tip()), (false, None), "the next start");
+
+    // The circle and its keys are one way.
+    let mut x = opened(&["set default size 20"], false);
+    x.switch_overlay();
+    assert!(x.shown() && x.surfaces.front == Front::Tab);
+    assert_eq!(x.store.load_tip().unwrap(), Some(false));
+
+    // Who wants the shell on has it, and so has who names a profile for the start.
+    let mut x = opened(&["set default size 20"], true);
+    assert!(x.shown());
+    x.switch_overlay();
+    assert!(x.tip().is_some(), "it was never brought up by hand");
+    x.shell.as_mut().unwrap().set_overlay(true);
+    assert_eq!(x.tip(), None, "nobody needs it while the text is shown");
+    // The row is looked after either way, but not in a window that is not seen.
+    for shown in [true, false] {
+        x.shell.as_mut().unwrap().set_overlay(shown);
+        assert!(x.row_seen(true) && !x.row_seen(false));
+    }
+    let x = opened(&["set default startup default"], false);
+    assert!(x.shown());
+}
+
+#[test]
+fn a_program_that_shows_the_text_does_not_end_the_tip() {
+    use xiu_command::Context;
+    let (starter, _ports) = stand_in(Kind::Linux, std::io::sink());
+    let host = desktop(&starter);
+    for (local, kept) in [(false, None), (true, Some(false))] {
+        let mut x = opened(&["set default size 20"], false);
+        x.shell.as_mut().unwrap().request_tab(Select(0));
+        x.dispatch_tabs(local, &host);
+        assert!(x.shown());
+        assert_eq!(x.store.load_tip().unwrap(), kept);
+        x.shell.as_mut().unwrap().set_overlay(false);
+        assert_eq!(x.tip().is_some(), !local);
+    }
+}
+
+/// The text goes, and the question of a paste stays: its keys that reach the program do so no longer, and who
+/// chooses to paste sees the text again.
+#[test]
+fn a_paste_question_over_hidden_text_sends_nothing_unseen() {
+    use menu::{Action, MenuOutcome};
+    let h = Harness::new(Kind::Linux);
+    let mut x = ui(h.tab);
+    x.clipboard.writes = Some(vec!["one\ntwo".into()]);
+    x.paste_in_tab(0, "one\ntwo");
+    let mut interrupt = stroke("KeyC", "c");
+    interrupt.mods = ModifiersState::CONTROL;
+    let mut paste = stroke("KeyV", "V");
+    paste.mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    assert_eq!(
+        x.route_stroke(&interrupt, false, false),
+        TabKey::InterruptPaste
+    );
+    assert_eq!(x.route_stroke(&paste, false, false), TabKey::Paste);
+    x.shell.as_mut().unwrap().set_overlay(false);
+    x.sync_surfaces();
+    assert!(x.surfaces.widget().is_some());
+    for key in [&interrupt, &paste] {
+        assert_eq!(x.route_stroke(key, false, false), TabKey::Widget);
+    }
+    assert!(h.writes.try_recv().is_err());
+    x.answer_widget(1, MenuOutcome::Activate(Action::Paste));
+    assert!(x.tab_visible());
+    assert_eq!(recv(&h.writes), b"one\rtwo");
+}
+
+#[test]
+fn root_that_is_asked_for_first_stays_in_front_of_the_console_that_starts() {
+    let (starter, _ports) = stand_in(Kind::Linux, std::io::sink());
+    let host = desktop(&starter);
+    let mut x = opened(&["set default size 20"], false);
+    x.switch_root();
+    x.startup(&host);
+    assert_eq!((starter.calls(), x.surfaces.active_id()), (1, ROOT));
+    x.switch_root();
+    assert_eq!(x.surfaces.active_id(), CONSOLE);
+}
+
+#[test]
+fn while_the_text_is_hidden_the_row_works_and_the_shell_gets_nothing() {
+    let (starter, _ports) = stand_in(Kind::Linux, std::io::sink());
+    let host = desktop(&starter);
+    let hide = |x: &mut Xiu<()>| {
+        x.shell.as_mut().unwrap().set_overlay(false);
+        x.sync_surfaces();
+        assert!(!x.shown());
+    };
+    let h = Harness::numbered(CONSOLE, Kind::Linux);
+    let mut x = with_console(h.tab);
+    x.open_address("shell://", false, true, &host);
+    // The tab in front, another one and λ: each is shown.
+    for id in [1, 1, CONSOLE, CONSOLE, 1] {
+        hide(&mut x);
+        x.use_bar(Bar::Select(id), &host);
+        assert!(x.tab_visible(), "{id}");
+        assert_eq!(x.surfaces.active_id(), id);
+    }
+    // So do the commands and the next tab.
+    for (request, id) in [
+        (Select(1), 1),
+        (Select(0), CONSOLE),
+        (TabRequest::Next, 1),
+        (TabRequest::Console, CONSOLE),
+        (TabRequest::Root, ROOT),
+    ] {
+        hide(&mut x);
+        x.tab_request(request, true, &host);
+        assert_eq!((x.shown(), x.surfaces.active_id()), (true, id));
+    }
+    // Root that is hidden is shown, and not left.
+    hide(&mut x);
+    x.switch_root();
+    assert_eq!((x.shown(), x.surfaces.active_id()), (true, ROOT));
+    // A name that is wrong shows nothing.
+    hide(&mut x);
+    x.tab_request(Select(9), true, &host);
+    assert!(!x.shown());
+
+    // A new tab is asked for in the row, with the text still hidden, and what is typed goes into the line.
+    x.select_id(CONSOLE);
+    x.use_bar(Bar::NewTab, &host);
+    x.sync_surfaces();
+    assert!(!x.shown() && x.surfaces.address.is_some());
+    assert!(x.ime_enabled(xiu_term::layout::Layout::System, false));
+    let mut a = stroke("KeyA", "a");
+    a.text = Some("a".into());
+    assert_eq!(x.route_stroke(&a, false, false), TabKey::Address);
+    x.address_key(&a, &host);
+    assert_eq!(x.surfaces.address.as_ref().unwrap().edit.text(), "a");
+    x.address_key(&stroke("Escape", "Escape"), &host);
+    assert!(x.surfaces.address.is_none() && !x.shown());
+    // Without it nothing that is typed, pasted or composed arrives anywhere.
+    for (code, name) in [("KeyA", "a"), ("Enter", "Enter"), ("KeyV", "v")] {
+        let mut key = stroke(code, name);
+        key.text = (name == "a").then(|| "a".into());
+        assert_eq!(x.route_stroke(&key, false, false), TabKey::Consumed);
+    }
+    assert!(!x.ime_enabled(xiu_term::layout::Layout::System, false));
+    x.ime_event(Ime::Commit("か".into()));
+    assert!(h.writes.try_recv().is_err());
+    assert_eq!(x.shell.as_ref().unwrap().input().0, "");
+
+    // Closing a tab behind it does not show the text.
+    x.use_bar(Bar::Close(1), &host);
+    let closed = x.poll_tabs(6000, &mut false, &mut None);
+    assert_eq!(closed, Some((1, CloseTarget::Tab)));
+    x.retire(1);
+    assert!(!x.shown() && x.surfaces.tabs.order.is_empty());
+    // A session that opens is seen.
+    let (again, _ports) = stand_in(Kind::Linux, std::io::sink());
+    x.open_address("shell://", false, true, &desktop(&again));
+    assert!(x.tab_visible());
+}
+
+#[test]
+fn the_first_line_says_the_title_of_the_program_else_the_name() {
+    let h = Harness::new(Kind::Linux);
+    let mut x = ui(h.tab);
+    let slot = x.surfaces.tabs.current_mut().unwrap();
+    slot.set_program(Some("zeta"));
+    assert_eq!(x.front_title(), "zeta");
+    let set = |x: &mut Xiu<()>, title: &str| {
+        x.surfaces.tabs.as_mut().unwrap().title = title.into();
+    };
+    set(&mut x, "~/src  \u{1b}[31m\u{202e}make\n");
+    let title = x.front_title();
+    assert!(title.starts_with("~/src") && title.contains("make"));
+    assert!(!title.chars().any(|c| c.is_control() || c == '\u{202e}'));
+    // Hidden it is the same, and it follows what is in front.
+    x.shell.as_mut().unwrap().set_overlay(false);
+    assert_eq!(x.front_title(), title);
+    x.select_id(ROOT);
+    assert_eq!(x.front_title(), "Commands of Xiu");
+    x.select_id(CONSOLE);
+    assert_eq!(x.front_title(), "Shell");
+    x.select_id(1);
+    set(&mut x, "  ");
+    assert_eq!(x.front_title(), "zeta");
 }
 
 fn run(x: &mut Xiu<()>, line: &str, host: &Launchers<'_>) {

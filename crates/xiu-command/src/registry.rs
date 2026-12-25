@@ -371,13 +371,15 @@ mod tests {
                 );
             }
         }
-        // The console has no number, only its name.
-        let words = ["zoom", "console", "in"].map(str::to_owned);
-        let (cmd, rest) = local.lookup_handler(&words).unwrap();
-        assert_eq!(
-            cmd.parse(rest),
-            Ok(LocalAction::Terminal(crate::CONSOLE, Larger))
-        );
+        // The console goes by its name and by the number 0.
+        for name in ["console", "0"] {
+            let words = ["zoom", name, "in"].map(str::to_owned);
+            let (cmd, rest) = local.lookup_handler(&words).unwrap();
+            assert_eq!(
+                cmd.parse(rest),
+                Ok(LocalAction::Terminal(crate::CONSOLE, Larger))
+            );
+        }
         assert_eq!(
             complete(local.help(), "copy ", &values),
             ["console", "1", "2"]
@@ -389,7 +391,7 @@ mod tests {
         for line in [
             "preferences extra",
             "copy",
-            "zoom 0 in",
+            "zoom -1 in",
             "zoom +1 out",
             "scroll 1 sideways",
             "mark 1 extra",

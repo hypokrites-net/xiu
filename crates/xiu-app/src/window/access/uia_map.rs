@@ -473,7 +473,11 @@ mod tests {
     fn a_change_is_told_where_it_is_and_the_focus_after_it() {
         let (mut x, _h) = named();
         let before = tree(&x);
-        let find = |tree: &Tree, name: &str| tree.nodes.iter().find(|n| n.name == name).unwrap().id;
+        // The title in the first line says the name of the tab in front too.
+        let find = |tree: &Tree, name: &str| {
+            let mut named = tree.nodes.iter().filter(|n| n.name == name);
+            named.find(|n| n.role != Role::Label).unwrap().id
+        };
         let (one, close) = (find(&before, "one"), find(&before, "Close one"));
         x.surfaces.access.take_changes();
         x.surfaces.remove_tab(1);

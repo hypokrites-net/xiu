@@ -22,6 +22,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     /// The mouse is here. With the button down it selects from where that was pressed.
     pub(super) fn html_drag(&mut self, to: (f64, f64)) {
+        let (top, _) = self.page_room();
         let Some((MouseButton::Left, press)) = &mut self.html.mouse else {
             return;
         };
@@ -30,7 +31,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .source
             .as_ref()
             .and_then(|s| s.lock().ok())
-            .map(|p| p.point(to))
+            .map(|p| p.point(to, top))
         else {
             return;
         };
@@ -142,7 +143,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let v = page.viewport();
         let [left, up] = page.origin()?;
         let scale = v.device_pixel_ratio;
-        let top = margins(f64::from(scale)).top;
+        let (top, _) = self.page_room();
         let x = (b.x - left).clamp(0., v.width) * scale;
         let y = (b.y - up).clamp(0., v.height) * scale;
         Some(xiu_core::menu::Rect {

@@ -76,6 +76,65 @@ fn the_row_is_the_last_line_and_an_address_takes_its_place_and_nothing_elses() {
     }
 }
 
+/// With a picture behind and with a page: what is on the row is the row's, and what is right beside it is not.
+#[test]
+fn the_row_stays_and_is_used_by_mouse_and_finger_while_the_text_is_hidden() {
+    let tmp = Folder::new();
+    let host = OnceStarter::unavailable();
+    let host = launchers(&host);
+    for (at, page) in [(0, false), (1, false), (0, true), (1, true)] {
+        let start = || {
+            let (mut x, h) = row_at(PLACES[at]);
+            let before = x.widget_pointer.bars.strip().unwrap();
+            if page {
+                load(&mut x, &tmp, PAGE);
+            }
+            x.shell.as_mut().unwrap().set_overlay(false);
+            show(&mut x);
+            assert_eq!(x.widget_pointer.bars.strip(), Some(before));
+            (x, h, before)
+        };
+        // The tab in front, the other one and λ.
+        for id in [2, 1, CONSOLE] {
+            let (mut x, h, _) = start();
+            let on = centre(x.widget_pointer.bars.button(id).unwrap());
+            click(&mut x, on, MouseButton::Left);
+            assert!(x.shown() && x.surfaces.active_id() == id, "{id}");
+            // A finger too: it opens no menu where no tab is seen in front.
+            let (mut x, _h, _) = start();
+            for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                let event = WindowEvent::Touch(Touch {
+                    device_id: DeviceId::dummy(),
+                    phase,
+                    location: on.into(),
+                    force: None,
+                    id: 1,
+                });
+                assert!(x.bar_event(&event, &host));
+            }
+            assert!(x.shown() && x.surfaces.owner().is_none());
+            assert_eq!(x.surfaces.active_id(), id);
+            assert!(h.iter().all(|h| h.writes.try_recv().is_err()));
+        }
+        // The menu of a block and its cross do not show the text.
+        let (mut x, _h, row) = start();
+        let on = centre(x.widget_pointer.bars.button(1).unwrap());
+        click(&mut x, on, MouseButton::Right);
+        assert!(!x.shown() && x.surfaces.owner() == Some(Owner::Menu));
+        send(&mut x, "Esc", None);
+        click(&mut x, on, MouseButton::Middle);
+        assert!(!x.shown() && x.surfaces.tabs.order.len() <= 2);
+        // Right beside the row nothing of it is hit.
+        let edge = match PLACES[at] {
+            RowAt::Bottom => f64::from(row.y) - 1.,
+            RowAt::Top => f64::from(row.y + row.height) + 1.,
+        };
+        x.widget_pointer.point = Some((on.0, edge));
+        let press = mouse(MouseButton::Left, ElementState::Pressed);
+        assert!(!x.bar_event(&press, &host) && !x.shown());
+    }
+}
+
 #[test]
 fn a_click_elsewhere_or_a_finger_brings_the_row_back_and_does_nothing_else() {
     for at in PLACES {
@@ -493,9 +552,11 @@ fn what_the_window_says_stands_beside_the_row_and_covers_nothing_of_it() {
             x.surfaces.message = None;
             x.surfaces.page_notice = None;
         }
-        // The name of a page has the title strip, and the row still says what the tabs are.
+        // The title of a page has the title strip, and the row still says what the tabs are.
+        load(&mut x, &Folder::new(), PAGE);
         x.surfaces.page_name = Some("index.html".into());
         show(&mut x);
+        assert!(x.widget_pointer.bars.button(1).is_some());
         let name = node(&x, Role::Label, "index.html");
         let ((_, top), (_, bottom)) = name.area.unwrap();
         let title = f64::from(margins(1.).top);

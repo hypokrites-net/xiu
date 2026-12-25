@@ -784,6 +784,30 @@ impl Painter {
         base
     }
 
+    /// What a page leaves free of the window at its top and at its bottom, in physical pixels: the title strip and
+    /// the row of tabs.
+    pub fn page_room(&self) -> (u32, u32) {
+        use xiu_core::controls::RowAt;
+        let strip = self.header_margins().top;
+        match self.row_at {
+            _ if !self.tab_bars => (strip, 0),
+            RowAt::Bottom => (strip, self.cell().height),
+            RowAt::Top => (self.margins().top, 0),
+        }
+    }
+
+    /// The lines of the window from the top that the text's picture has while it is switched on or off: all but those
+    /// of the row of tabs. The title strip above a row at the top is dimmed with the rest.
+    fn tube_lines(&self, height: u32) -> [std::ops::Range<u32>; 2] {
+        use xiu_core::controls::RowAt;
+        let row = match self.row_at {
+            _ if !self.tab_bars => height..height,
+            RowAt::Bottom => height.saturating_sub(self.cell().height)..height,
+            RowAt::Top => self.header_margins().top..self.margins().top,
+        };
+        [0..row.start.min(height), row.end.min(height)..height]
+    }
+
     pub fn scale(&self) -> f64 {
         self.scale
     }
@@ -1355,6 +1379,8 @@ impl Painter {
         flat: bool,
         tube: bool,
     ) {
+        let (width, height) = self.depth.as_ref().unwrap().size;
+        let lines = self.tube_lines(height);
         self.scene.record(encoder, target, |encoder, target| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("console panel"),
@@ -1381,7 +1407,12 @@ impl Painter {
             }
             let console = self.console.as_ref().unwrap();
             match &self.tube_pass {
-                Some(switching) if tube => switching.draw(&mut pass),
+                Some(switching) if tube => {
+                    for lines in lines.iter().filter(|lines| !lines.is_empty()) {
+                        pass.set_scissor_rect(0, lines.start, width, lines.end - lines.start);
+                        switching.draw(&mut pass);
+                    }
+                }
                 _ => self.panel.draw(&mut pass, console, flat),
             }
         });

@@ -14,7 +14,6 @@ use lhtml_engine::elements::{Input, Key};
 pub(super) use lifecycle::is_page;
 use text::Drag;
 use winit::event::{MouseButton, MouseScrollDelta, TouchPhase};
-use xiu_core::grid::margins;
 use xiu_core::menu::{Identity, MenuItem, Scope};
 
 #[derive(Default)]
@@ -47,7 +46,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     pub(super) fn html_ready(&self) -> bool {
-        self.html_visible() && self.focused && self.surfaces.owner().is_none()
+        // The line of an address has the keys and the clicks while it is open.
+        self.html_visible()
+            && self.focused
+            && self.surfaces.owner().is_none()
+            && self.surfaces.address.is_none()
     }
 
     fn html_redraw(&mut self) {
@@ -211,9 +214,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             | TabKey::Commands
             | TabKey::NewTab
             | TabKey::Close => {
-                if let Some(shell) = &mut self.shell {
-                    shell.set_overlay(true);
-                }
+                // What it chooses in the row shows the text.
                 self.cancel_html_press();
                 self.chrome_keys
                     .insert(stroke.code.clone(), RepeatIn::Never);
@@ -306,7 +307,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
         let p = self.html.source.as_ref()?.lock().ok()?;
         let v = p.viewport();
-        let [x, y] = p.point(at);
+        // The row of tabs is not over the page but beside it.
+        let [x, y] = p.point(at, self.page_room().0);
         let [left, top] = p.origin()?;
         if !(left..left + v.width).contains(&x) || !(top..top + v.height).contains(&y) {
             return None;

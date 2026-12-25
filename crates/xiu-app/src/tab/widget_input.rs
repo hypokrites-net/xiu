@@ -17,14 +17,35 @@ pub(super) enum Owner {
     Window,
 }
 
+/// What a frame shows of the window's own that the surfaces do not know.
+#[derive(Default)]
+pub(super) struct Look {
+    /// Whether the text is.
+    pub(super) shown: bool,
+    /// Where the keys stand.
+    pub(super) focus: controls::Focus,
+    /// The title of what is in front.
+    pub(super) title: String,
+    /// How the text is brought up.
+    pub(super) tip: Option<&'static str>,
+}
+
 impl Surfaces {
-    /// `bars` is the place of the keys, while the text and with it the bars are shown.
+    /// What stands in front in the row. λ, which is no tab, is red only while the console's text is seen.
+    pub(super) fn marked(&self, shown: bool) -> u64 {
+        match self.active_id() {
+            CONSOLE if !shown => ROOT,
+            id => id,
+        }
+    }
+
+    /// The row, the title and what the window says, with the text and without it.
     pub(super) fn draw_chrome(
         &self,
         renderer: &mut Renderer,
         pointer: &mut WidgetPointer,
         flash_at: Option<u64>,
-        bars: Option<controls::Focus>,
+        look: &Look,
         hover: Option<&str>,
         draw: impl FnOnce(&mut Renderer, xiu_render::Widgets<'_>) -> FrameOutcome,
     ) -> FrameOutcome {
@@ -46,14 +67,14 @@ impl Surfaces {
             })
             .collect();
         let cols = renderer.size().0 / renderer.cell().width.max(1);
-        let focus = bars.unwrap_or_default();
+        let focus = look.focus;
         let (prompt, bar, caret) = self.fields((cols as usize).saturating_sub(2), focus);
         let suggestions = self.address.as_ref().map(address::Address::suggestions);
         let hint = self.hint(pointer, focus);
         let widgets = xiu_render::Widgets {
-            tabs: bars.map(|focus| xiu_render::TabBars {
+            tabs: Some(xiu_render::TabBars {
                 tabs: &labels,
-                active: self.active_id(),
+                active: self.marked(look.shown),
                 address: prompt.as_deref(),
                 suggestions: suggestions.as_deref().unwrap_or_default(),
                 chosen: self.address.as_ref().and_then(address::Address::chosen),
@@ -64,14 +85,15 @@ impl Surfaces {
                 right: &right,
             }),
             menu: menu.zip(layout.as_ref()),
-            find: bar.as_deref(),
-            title: self.page_name.as_deref(),
+            find: bar.as_deref().filter(|_| look.shown),
+            title: Some(&look.title),
             caret,
             status: self
                 .page_notice
                 .as_deref()
                 .or_else(|| tab.and_then(Tab::status))
-                .or(hover),
+                .or(hover)
+                .or(look.tip),
             sign: self.sign.as_ref().map(|(sign, _)| sign.as_str()),
             flash: flash_at.is_some_and(|now| tab.is_some_and(|t| t.flashing(now))),
         };
@@ -178,7 +200,9 @@ impl Surfaces {
             },
             || false,
         );
-        let trust = owner == Owner::Tab
+        // Beside the question's own choices these reach the program, so not while its text is hidden.
+        let trust = ctx.shown
+            && owner == Owner::Tab
             && self
                 .widget()
                 .is_some_and(|w| w.identity == Identity::Reserved(Reserved::Trust));

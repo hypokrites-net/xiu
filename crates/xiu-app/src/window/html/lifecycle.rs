@@ -98,6 +98,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         MenuOutcome::Activate(Action::OpenLink) => self.open_html(q.path),
                         MenuOutcome::Activate(Action::Paste) => {
                             if let Some(batch) = q.paste {
+                                // The text may have been hidden under the question.
+                                self.show_text();
                                 self.paste_drop(batch, self.started.elapsed().as_millis() as u64);
                             }
                         }
@@ -203,10 +205,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
+    /// The window's title while the page is what is seen of it.
     pub(in crate::window) fn page_title(&self) -> Option<String> {
         self.surfaces
             .page_name
             .as_deref()
+            .filter(|_| !self.shown())
             .map(|name| tab_window_title(Some(name), ""))
     }
 
@@ -232,7 +236,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         };
         let layout = self.pointer.layout();
         let (w, h) = layout.size;
-        let height = h.saturating_sub(xiu_core::grid::margins(layout.scale).top);
+        let (top, bottom) = self.page_room();
+        let height = h.saturating_sub(top + bottom);
         if w > 0 && height > 0 {
             let scale = layout.scale as f32;
             request.viewport =
@@ -287,8 +292,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         }
                     }
                     self.reset_page_input();
+                    let title = source.lock().ok().and_then(|page| page.title());
                     self.html.source = Some(source);
-                    self.surfaces.page_name = Some(pending.name.clone());
+                    self.surfaces.page_name = Some(title.unwrap_or_else(|| pending.name.clone()));
                     self.surfaces.page_notice = None;
                     self.surfaces.message = None;
                     if let Some(shell) = &mut self.shell {

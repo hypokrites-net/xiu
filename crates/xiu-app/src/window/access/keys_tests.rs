@@ -48,7 +48,7 @@ fn ways(key: Key, node: &Node) -> &'static [&'static str] {
         | Key::Input
         | Key::Address
         | Key::Suggestions
-        | Key::PageName
+        | Key::Title
         | Key::Notice
         | Key::Panel(_)
         | Key::Words(_)
@@ -739,12 +739,15 @@ fn tab_goes_over_what_is_seen_in_the_order_of_the_screen() {
             format!("{CONTROLS}, URL or profile"),
         ),
         (
+            // The search in it is hidden too.
             "hidden text",
             |x| {
+                x.open_find();
                 x.shell.as_mut().unwrap().set_overlay(false);
                 x.sync_surfaces();
             },
-            CONTROLS.into(),
+            // The row is the window's.
+            format!("{CONTROLS}, {TABS}, New tab"),
         ),
     ];
     for (what, open, order) in cases {
@@ -758,6 +761,26 @@ fn tab_goes_over_what_is_seen_in_the_order_of_the_screen() {
         assert_eq!(back.join(", "), order, "{what}, back");
         assert!(h[1].writes.try_recv().is_err());
     }
+    // The text hidden with the keys on the circle: the search waits with it, and the title has its place again.
+    let (mut x, _h) = named();
+    x.open_find();
+    show(&mut x);
+    send(&mut x, "Ctrl+Shift+F6", None);
+    let title = |x: &Ui| {
+        tree(x)
+            .nodes
+            .iter()
+            .find(|n| n.role == Role::Label && n.name == x.front_title())
+            .unwrap()
+            .area
+    };
+    assert_eq!(title(&x), None);
+    x.shell.as_mut().unwrap().set_overlay(false);
+    x.sync_surfaces();
+    show(&mut x);
+    assert!(x.surfaces.find.is_some() && title(&x).is_some());
+    let order = format!("{CONTROLS}, {TABS}, New tab");
+    assert_eq!(walk(&mut x, "Tab").join(", "), order);
     // Of many tabs only those that the strip shows, and the cross at the end of its tab.
     let (mut x, _h) = named();
     for _ in 0..20 {

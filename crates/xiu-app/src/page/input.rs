@@ -120,9 +120,12 @@ pub(crate) trait Interactive: PageSource {
     /// The caret of the focused field in the document, or else the field.
     fn caret(&self) -> Option<Rect>;
 
-    fn point(&self, (x, y): (f64, f64)) -> [f32; 2] {
+    /// The title that the document gives itself.
+    fn title(&self) -> Option<String>;
+
+    /// The point of the document that is seen at a point of the window, whose page begins `top` pixels down.
+    fn point(&self, (x, y): (f64, f64), top: u32) -> [f32; 2] {
         let s = self.viewport().device_pixel_ratio;
-        let top = xiu_core::grid::margins(f64::from(s)).top;
         let [left, up] = self.origin().unwrap_or_default();
         [left + x as f32 / s, up + (y as f32 - top as f32) / s]
     }
@@ -208,6 +211,17 @@ impl<T: TextSystem + GlyphRasterizer + Send> Interactive for LocalPage<T> {
             .as_ref()?
             .text(&self.session.rendered().display_list, &self.widths);
         (!text.is_empty()).then_some(text)
+    }
+
+    fn title(&self) -> Option<String> {
+        let doc = self.session.document();
+        let mut nodes = (0..doc.len()).filter_map(|i| doc.node_id(i));
+        let title = nodes.find(|&n| doc.is_html_element(n, "title"))?;
+        // As browsers show it: each run of white space is one space.
+        let words = doc.text_content(title);
+        let words: Vec<_> = words.split_whitespace().collect();
+        let title = xiu_term::clean_title(&words.join(" "));
+        Some(title.trim().to_owned()).filter(|title| !title.is_empty())
     }
 
     fn composes(&self) -> bool {

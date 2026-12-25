@@ -218,7 +218,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn open_field(&mut self, names: Option<u64>) {
-        if self.surfaces.owner().is_some() || self.keyboard.page.active() || !self.shown() {
+        if self.surfaces.owner().is_some() || self.keyboard.page.active() {
             return;
         }
         if self.key_state(self.started.elapsed().as_millis() as u64).1 {
@@ -343,9 +343,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
-    /// Whether the row is what a click would reach there.
+    /// Whether the row is what a click would reach there. It is the window's, so also while the text is hidden.
     fn row_free(&self) -> bool {
-        self.shown() && !self.keyboard.page.active() && self.surfaces.owner().is_none()
+        !self.keyboard.page.active() && self.surfaces.owner().is_none()
     }
 
     /// The pointer moves over the row, or away from it, or it presses: then no hint is in the way.
@@ -410,9 +410,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 Bar::hit(button, bars.tab_hit(x, y), bars.new_tab_hit(x, y))
             }
         });
-        // A finger has no right button and does not rest: on the tab in front it opens the menu.
+        // A finger has no right button and does not rest: on the tab in front it opens the menu. While the text is
+        // hidden no tab is seen in front, and it shows it.
         let hit = match (event, hit) {
-            (WindowEvent::Touch(_), Some(Bar::Select(id))) if id == self.surfaces.active_id() => {
+            (WindowEvent::Touch(_), Some(Bar::Select(id)))
+                if id == self.surfaces.active_id() && self.shown() =>
+            {
                 Some(Bar::Menu(id))
             }
             _ => hit,
@@ -460,7 +463,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     pub(super) fn use_bar(&mut self, action: Bar, host: &tabs::Launchers<'_>) {
         self.pointer.focus = controls::Focus::default();
         match action {
-            Bar::Select(id) => self.select_id(id),
+            Bar::Select(id) => self.choose(id),
             // λ is no tab.
             Bar::Close(CONSOLE) => {}
             Bar::Close(id) => self.close_child(id),

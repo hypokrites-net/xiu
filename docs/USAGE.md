@@ -12,7 +12,7 @@ This page is for looking things up. How to use Xiu is in the [guide](GUIDE.md).
 
 | Command | What it does |
 | --- | --- |
-| `liminal-xiu` | opens the window |
+| `liminal-xiu` | opens the window, with the shell [hidden](GUIDE.md#first-start) |
 | `liminal-xiu --no-animation` | opens it without movement behind the text |
 | `liminal-xiu --page FILE.html` | opens it with a local [page](PAGES.md); also together with `--no-animation` |
 | `liminal-xiu --classic` | draws one shell as text in the terminal it is started from; no other switch goes with it |
@@ -71,8 +71,8 @@ A value of several words is one word for your shell: `xiu profile set ubuntu arg
 | `xiu backend` | what draws the window |
 | `xiu root` | goes to [Root](GUIDE.md#root-xius-own-command-line), Xiu's own command line |
 | `xiu console` | goes to [the console](GUIDE.md#the-console), the terminal of the window that has no tab |
-| `xiu tab`, `xiu tab list` | lists the console, by the word `console`, and then the tabs by their numbers |
-| `xiu tab N`, `xiu tab next`, `xiu tab prev` | goes to a tab |
+| `xiu tab`, `xiu tab list` | lists the console as 0, and then the tabs from 1 |
+| `xiu tab N`, `xiu tab next`, `xiu tab prev` | goes to a tab, or with 0 to the console, and shows the text if it is hidden |
 | `xiu tab new URL`, `xiu open URL` | opens a tab with an address such as `shell://` |
 | `xiu tab close [N]`, `xiu tab rename N TITLE` | closes, renames a tab |
 | `xiu title TEXT` | sets the title until a program changes it |
