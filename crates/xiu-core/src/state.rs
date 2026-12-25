@@ -1,6 +1,7 @@
 //! Where the window's place is kept, per OS account: the registry on Windows
-//! (HKCU\Software\Liminal\Xiu, values `place`, `scheme`, `row`, `tabs`, `effect`, `opacity`, `shell` and `tip`), the
-//! XDG state folder on Linux (liminal-xiu/window.toml). `LIMINAL_XIU_STATE` names a folder that is used instead, on either
+//! (HKCU\Software\Liminal\Xiu, values `place`, `scheme`, `row`, `tabs`, `right-click`, `effect`, `opacity`, `shell`
+//! and `tip`), the XDG
+//! state folder on Linux (liminal-xiu/window.toml). `LIMINAL_XIU_STATE` names a folder that is used instead, on either
 //! OS, for checks and tests. Everything is behind [`PlaceStore`], with [`MemoryStore`] standing in
 //! for tests, and the registry behind [`Registry`], so no test writes the user's registry or
 //! folders.
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::WindowPlace;
-use crate::controls::RowAt;
+use crate::controls::{RightClick, RowAt};
 
 /// The environment variable naming a folder that keeps the window's place instead of the OS's
 /// own place.
@@ -53,6 +54,14 @@ pub trait PlaceStore {
         Ok(None)
     }
     fn save_tabs(&self, _at: RowAt) -> io::Result<()> {
+        Ok(())
+    }
+    /// What a right click does over a program that takes the mouse: the value `right-click`, `menu` or `program`.
+    /// None when nothing (readable) is kept: then it is the menu.
+    fn load_right_click(&self) -> io::Result<Option<RightClick>> {
+        Ok(None)
+    }
+    fn save_right_click(&self, _to: RightClick) -> io::Result<()> {
         Ok(())
     }
     /// Whether the text is switched on and off as a tube television does it
@@ -107,6 +116,7 @@ pub struct MemoryStore {
     scheme: Mutex<Option<String>>,
     row: Mutex<Option<String>>,
     tabs: Mutex<Option<RowAt>>,
+    right_click: Mutex<Option<RightClick>>,
     opacity: Mutex<Option<String>>,
     tip_ended: Mutex<bool>,
 }
@@ -147,6 +157,15 @@ impl PlaceStore for MemoryStore {
 
     fn save_tabs(&self, at: RowAt) -> io::Result<()> {
         *self.tabs.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+        Ok(())
+    }
+
+    fn load_right_click(&self) -> io::Result<Option<RightClick>> {
+        Ok(*self.right_click.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn save_right_click(&self, to: RightClick) -> io::Result<()> {
+        *self.right_click.lock().unwrap_or_else(|e| e.into_inner()) = Some(to);
         Ok(())
     }
 
@@ -422,6 +441,18 @@ impl PlaceStore for FolderStore {
         self.write_state(text, None)
     }
 
+    fn load_right_click(&self) -> io::Result<Option<RightClick>> {
+        let text = self.read_state()?.unwrap_or_default();
+        Ok(text
+            .lines()
+            .find_map(|line| value_line(line, "right-click"))
+            .and_then(RightClick::named))
+    }
+
+    fn save_right_click(&self, to: RightClick) -> io::Result<()> {
+        self.save_words("right-click", to.name())
+    }
+
     fn load_row(&self) -> io::Result<Option<String>> {
         self.load_words("row")
     }
@@ -577,6 +608,15 @@ impl<R: Registry> PlaceStore for RegistryStore<R> {
 
     fn save_tabs(&self, at: RowAt) -> io::Result<()> {
         self.registry.write_string("tabs", at.name())
+    }
+
+    fn load_right_click(&self) -> io::Result<Option<RightClick>> {
+        let kept = self.registry.read_string("right-click")?;
+        Ok(kept.as_deref().and_then(RightClick::named))
+    }
+
+    fn save_right_click(&self, to: RightClick) -> io::Result<()> {
+        self.registry.write_string("right-click", to.name())
     }
 
     fn load_row(&self) -> io::Result<Option<String>> {
@@ -979,6 +1019,9 @@ mod tests {
         for store in [&folder as &dyn PlaceStore, &registry, &memory] {
             assert_eq!(store.load_tabs().unwrap(), None);
             assert_eq!(store.load_opacity().unwrap(), None);
+            assert_eq!(store.load_right_click().unwrap(), None);
+            store.save_right_click(RightClick::Menu).unwrap();
+            store.save_right_click(RightClick::Program).unwrap();
             store.save_opacity("70 cells").unwrap();
             store.save_tabs(RowAt::Bottom).unwrap();
             store.save_tabs(RowAt::Top).unwrap();
@@ -992,6 +1035,8 @@ mod tests {
             store.save_tabs(RowAt::Bottom).unwrap();
             assert_eq!(store.load_tabs().unwrap(), Some(RowAt::Bottom));
             assert_eq!(store.load_opacity().unwrap().as_deref(), Some("85"));
+            let right = store.load_right_click().unwrap();
+            assert_eq!(right, Some(RightClick::Program));
             assert_eq!(store.load_row().unwrap().as_deref(), Some("vivid"));
             assert_eq!(store.load_scheme().unwrap().as_deref(), Some("ball"));
             assert_eq!(store.load().unwrap(), Some(place()));
@@ -999,6 +1044,7 @@ mod tests {
         let text = fs::read_to_string(folder.file()).unwrap();
         assert_eq!(text.matches("opacity = ").count(), 1);
         assert_eq!(text.matches("tabs = ").count(), 1);
+        assert_eq!(text.matches("right-click = ").count(), 1);
         // As somebody types it in, and a word that is no place.
         for (line, at) in [
             ("tabs = top", Some(RowAt::Top)),
@@ -1007,6 +1053,14 @@ mod tests {
         ] {
             fs::write(folder.file(), line).unwrap();
             assert_eq!(folder.load_tabs().unwrap(), at, "{line:?}");
+        }
+        for (line, to) in [
+            ("right-click = program", Some(RightClick::Program)),
+            ("right-click = \"menu\"\n", Some(RightClick::Menu)),
+            ("right-click = both\n", None),
+        ] {
+            fs::write(folder.file(), line).unwrap();
+            assert_eq!(folder.load_right_click().unwrap(), to, "{line:?}");
         }
     }
 

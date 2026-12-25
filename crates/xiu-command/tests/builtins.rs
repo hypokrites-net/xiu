@@ -30,6 +30,7 @@ struct Fake {
     solid: Option<&'static str>,
     sharp: Option<&'static str>,
     row_on_top: bool,
+    right_to_program: bool,
 }
 
 impl Fake {
@@ -59,8 +60,9 @@ impl Fake {
     /// Anything a command could have changed, for the Query check.
     fn changes(&self) -> String {
         format!(
-            "{:?} {} {:?} {} {:?} {} {} {:?} {:?} {:?} {:?} {}",
+            "{:?} {} {} {:?} {} {:?} {} {} {:?} {:?} {:?} {:?} {}",
             self.opacity,
+            self.right_to_program,
             self.row_on_top,
             self.row,
             self.row_colours,
@@ -154,6 +156,20 @@ impl Context for Fake {
         let known = matches!(place, "bottom" | "top");
         if known {
             self.row_on_top = place == "top";
+        }
+        known
+    }
+    fn right_click(&self) -> &str {
+        if self.right_to_program {
+            "program"
+        } else {
+            "menu"
+        }
+    }
+    fn set_right_click(&mut self, to: &str) -> bool {
+        let known = matches!(to, "menu" | "program");
+        if known {
+            self.right_to_program = to == "program";
         }
         known
     }
@@ -364,6 +380,19 @@ fn every_builtin_answers_each_argument_shape_with_one_status_and_text() {
         (&["tab", "list", "x"], Usage, "", &usage(TAB)),
         (&["root"], Done, "", ""),
         (&["root", "x"], Usage, "", &usage("root")),
+        (&["right-click"], Done, "right-click: menu\n", ""),
+        (
+            &["right-click", "program"],
+            Done,
+            "right-click: program\n",
+            "",
+        ),
+        (
+            &["right-click", "both"],
+            Usage,
+            "",
+            &usage("right-click [menu|program]"),
+        ),
         (&["console"], Done, "", ""),
         (&["console", "1"], Usage, "", &usage("console")),
         (&["tab", "new", "shell://"], Done, "", ""),
@@ -478,7 +507,7 @@ fn help_for_an_unknown_command_lists_the_valid_ones_without_echoing_controls() {
     assert_eq!(
         out.stderr,
         "help: no such command: zap\u{fffd}; commands: backend, console, help, mystify, opacity, open, \
-         overlay, profile, root, row, scene, scheme, tab, times, title, version\n"
+         overlay, profile, right-click, root, row, scene, scheme, tab, times, title, version\n"
     );
 }
 

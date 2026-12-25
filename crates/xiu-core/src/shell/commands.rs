@@ -618,6 +618,16 @@ impl Context for Shell {
         }
         at.is_some()
     }
+    fn right_click(&self) -> &str {
+        self.right_click.name()
+    }
+    fn set_right_click(&mut self, to: &str) -> bool {
+        let to = crate::controls::RightClick::named(to);
+        if let Some(to) = to {
+            self.choose_right_click(to);
+        }
+        to.is_some()
+    }
     fn mystify(&self) -> bool {
         self.animation()
     }
@@ -791,6 +801,7 @@ mod tests {
                         "opacity"
                     }
                     "window.tabs" => "row",
+                    "window.right-click" => "right-click",
                     "profile.pick" | "profile.cycle" => "profile show",
                     "profile.done" | "profile.back" | "profile.save" | "profile.cancel"
                     | "profile.apply" => continue,
@@ -869,6 +880,7 @@ mod tests {
             ("profile new".into(), Act),
             ("profile set".into(), Act),
             ("profile show".into(), Act),
+            ("right-click".into(), Act),
             ("root".into(), Act),
             ("row".into(), Act),
             ("scene".into(), Act),

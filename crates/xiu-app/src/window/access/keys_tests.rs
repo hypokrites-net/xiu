@@ -29,6 +29,8 @@ fn ways(key: Key, node: &Node) -> &'static [&'static str] {
         // Would start a session: what a click on one opens has a test of its own.
         Key::Suggestion(_) => &["Down… Enter"],
         Key::Item(..) | Key::Row(..) => &["Down… Enter", "Up… Space"],
+        Key::Arrow(_, _, false) => &["Down… Left"],
+        Key::Arrow(_, _, true) => &["Down… Right", "Up… Right"],
         Key::Offer(Choice::Layout(_)) => &["Down…"],
         Key::Offer(Choice::Preferences) => &["Esc"],
         Key::Offer(_) => &["Down… Enter"],
@@ -82,6 +84,7 @@ fn send(x: &mut Ui, keys: &str, to: Option<Key>) -> String {
             "Esc" => "Escape",
             "Up" => "ArrowUp",
             "Down" => "ArrowDown",
+            "Left" => "ArrowLeft",
             "Right" => "ArrowRight",
             other => other,
         };
@@ -167,6 +170,18 @@ const PLACES: &[Place] = &[
         "a setting",
         |_, _, _| {},
         "Ctrl+Shift+F6 End Enter s Enter Down Enter",
+    ),
+    (
+        "the see-through window",
+        |x, _, _| {
+            let shell = x.shell.as_mut().unwrap();
+            let opacity = xiu_command::Opacity {
+                percent: 70,
+                ..xiu_command::Opacity::SOLID
+            };
+            xiu_command::Context::set_opacity(shell, opacity);
+        },
+        "Ctrl+Shift+F6 End Enter s Enter Down Down Down Down Down Down Down Enter",
     ),
     (
         "the program of a profile",
@@ -284,9 +299,10 @@ fn left(x: &mut Ui, h: &[Harness], did: String, writes: bool) -> String {
     let out = (&x.viewer_actions, &x.clipboard.writes);
     // The keyboard's page shows the last keys, which a click does not press.
     let page = "Page \"Keyboard\"";
+    // After a click the rows stay where they are, and the keys scroll to theirs.
     let cut = |line: &str| match line.split_once(page) {
         Some((depth, _)) => format!("{depth}{page}"),
-        None => line.into(),
+        None => line.replace(" unseen", ""),
     };
     let window: Vec<_> = tree(x).as_text().lines().map(cut).collect();
     format!("{did} {sent:?} {out:?}\n{}", window.join("\n"))
@@ -332,24 +348,39 @@ fn every_click_has_keys_that_do_the_same() {
                 Key::CloseTab(_) => MouseButton::Middle,
                 _ => MouseButton::Left,
             };
+            // The arrows in a row change its value, and a click on its name only chooses it.
+            // Behind the first one is a panel.
+            let arrows =
+                matches!(key, Key::Row(..)) && t.nodes.iter().any(|n| n.parent == Some(node.id));
+            let chooses = arrows && !matches!(key, Key::Row(_, "profile.pick"));
             let did = match node.area {
+                Some(((l, t), (_, b))) if arrows => click(&mut x, (l + 20., (t + b) / 2.), button),
                 Some(area) => click(&mut x, middle(area), button),
+                None if chooses => ask(&mut x, node.role, &node.name, Action::Focus).into(),
                 // Out of sight, a reader's press is what a click after a scroll would be.
                 None => ask(&mut x, node.role, &node.name, Action::Press).into(),
             };
             let clicked = left(&mut x, &h, did, writes);
-            if node.state.selected != Some(true) {
+            if node.state.selected != Some(true) && !(chooses && t.focus == Some(node.id)) {
                 let (mut x, h) = at(place, &tmp);
                 let before = left(&mut x, &h, String::new(), false);
                 assert_ne!(before, clicked, "{what}: the click does nothing");
             }
-            let ways = ways(key, node);
+            let ways = if chooses {
+                &["Down…", "Up…"]
+            } else {
+                ways(key, node)
+            };
+            let row = match key {
+                Key::Arrow(stage, id, _) => Key::Row(stage, id),
+                key => key,
+            };
             if ways.is_empty() {
                 wrong.push(format!("{what} has no keys"));
             }
             for keys in ways {
                 let (mut x, h) = at(place, &tmp);
-                let did = send(&mut x, keys, Some(key));
+                let did = send(&mut x, keys, Some(row));
                 let typed = left(&mut x, &h, did, writes);
                 if typed != clicked {
                     wrong.push(format!("{what} by {keys}\n{typed}\nclicked:\n{clicked}"));

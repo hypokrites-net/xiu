@@ -49,6 +49,106 @@ fn at(page: &KeyboardPage, field: Field) -> PhysicalPosition<f64> {
     PhysicalPosition::new(f64::from(row.x + 2), f64::from(row.y + 2))
 }
 
+fn arrow(page: &KeyboardPage, field: Field, more: bool) -> PhysicalPosition<f64> {
+    let panel = page.panel.as_ref().unwrap();
+    let action = Action::Preference(field);
+    let mut rows = panel.state.menu.items.iter();
+    let i = rows.position(|row| row.action == action).unwrap();
+    let pair = panel.presented.as_ref().unwrap().arrows(i).unwrap();
+    let target = pair[usize::from(more)].target;
+    PhysicalPosition::new(
+        f64::from(target.x + target.width / 2),
+        f64::from(target.y + target.height / 2),
+    )
+}
+
+#[test]
+fn ten_clicks_on_an_arrow_are_ten_steps_and_a_click_beside_it_none() {
+    let mut kb = Keyboard::default();
+    let mut shell = shell();
+    kb.page.preferences();
+    let button = |state| WindowEvent::MouseInput {
+        device_id: DeviceId::dummy(),
+        button: MouseButton::Left,
+        state,
+    };
+    let click = |kb: &mut Keyboard, shell: &mut Shell, position| {
+        for event in [
+            WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position,
+            },
+            button(ElementState::Pressed),
+            button(ElementState::Released),
+        ] {
+            send(kb, shell, event);
+        }
+    };
+    let percent = |shell: &Shell| xiu_command::Context::opacity(shell).percent;
+    for size in [(900, 620), (300, 120)] {
+        kb.page.preferences();
+        kb.page.panel = None;
+        xiu_command::Context::set_opacity(&mut shell, xiu_command::Opacity::SOLID);
+        for _ in 0..7 {
+            press(&mut kb, &mut shell, "ArrowDown");
+        }
+        press(&mut kb, &mut shell, "Enter");
+        // With and without a frame between the clicks.
+        for drawn in [true, false] {
+            let before = percent(&shell);
+            draw(&mut kb.page, &shell, FrameOutcome::Presented, size);
+            let less = arrow(&kb.page, Field::Opacity, false);
+            let more = arrow(&kb.page, Field::Opacity, true);
+            for n in 1..=10 {
+                click(&mut kb, &mut shell, less);
+                assert_eq!(percent(&shell), before - 5 * n);
+                if drawn {
+                    draw(&mut kb.page, &shell, FrameOutcome::Presented, size);
+                }
+            }
+            for _ in 0..5 {
+                click(&mut kb, &mut shell, more);
+            }
+            for _ in 0..12 {
+                click(&mut kb, &mut shell, less);
+            }
+            assert_eq!(percent(&shell), 30);
+            assert!(!kb.page.over_arrow(), "it leads nowhere");
+            for _ in 0..20 {
+                click(&mut kb, &mut shell, more);
+            }
+            assert_eq!(percent(&shell), 100);
+            assert!(!kb.page.over_arrow());
+            // The value between them and the name: the row, and no change.
+            let mut between = less;
+            between.x = (less.x + more.x) / 2.;
+            for at in [between, at(&kb.page, Field::Opacity)] {
+                press(&mut kb, &mut shell, "End");
+                draw(&mut kb.page, &shell, FrameOutcome::Presented, size);
+                if size.0 == 300 {
+                    press(&mut kb, &mut shell, "Home");
+                    draw(&mut kb.page, &shell, FrameOutcome::Presented, size);
+                }
+                click(&mut kb, &mut shell, at);
+                assert_eq!(kb.page.panel.as_ref().unwrap().state.menu.focus, 0);
+                assert_eq!(percent(&shell), 100);
+            }
+            let hand = |kb: &mut Keyboard, shell: &mut Shell, position| {
+                draw(&mut kb.page, shell, FrameOutcome::Presented, size);
+                let device_id = DeviceId::dummy();
+                let moved = WindowEvent::CursorMoved {
+                    device_id,
+                    position,
+                };
+                send(kb, shell, moved);
+                kb.page.over_arrow()
+            };
+            assert!(hand(&mut kb, &mut shell, less));
+            assert!(!hand(&mut kb, &mut shell, between));
+        }
+    }
+}
+
 fn send(kb: &mut Keyboard, shell: &mut Shell, event: WindowEvent) {
     kb.pointer(
         5,
@@ -191,7 +291,28 @@ fn profile_arrows_cycle_in_place_and_touch_edits_the_selected_font() {
         assert!(kb.page.panel.as_ref().unwrap().presented.is_none());
     };
     touch(&mut kb, &mut shell, Field::Details);
-    touch(&mut kb, &mut shell, Field::Profile);
+    // The name chooses the row, and a finger on the arrow is one on.
+    let tap = |kb: &mut Keyboard, shell: &mut Shell, location| {
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            send(
+                kb,
+                shell,
+                WindowEvent::Touch(Touch {
+                    device_id: DeviceId::dummy(),
+                    phase,
+                    location,
+                    force: None,
+                    id: 5,
+                }),
+            );
+        }
+    };
+    draw(&mut kb.page, &shell, FrameOutcome::Presented, (900, 620));
+    let name = at(&kb.page, Field::Profile);
+    tap(&mut kb, &mut shell, name);
+    assert!(selected(&kb, "default"));
+    let next = arrow(&kb.page, Field::Profile, true);
+    tap(&mut kb, &mut shell, next);
     assert!(selected(&kb, "work"));
     touch(&mut kb, &mut shell, Field::Font);
     assert!(kb.page.editing());

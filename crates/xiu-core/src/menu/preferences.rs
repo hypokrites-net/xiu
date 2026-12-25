@@ -43,6 +43,8 @@ pub enum Field {
     Startup,
     /// Where the window's row of tabs stands.
     Tabs,
+    /// Whose a right click is over a program that takes the mouse.
+    RightClick,
     Keyboard,
     New,
     Delete,
@@ -75,11 +77,13 @@ pub struct Stage {
     details: Option<Inner>,
 }
 
-/// Where the row of tabs stands, how see-through the window is, and what the system does not do of that, as the
-/// rows show it.
+/// What the rows show beside the profiles: where the row of tabs stands, what a right click does, how see-through
+/// the window is and what the system does not do of that, and the columns of the longest scheme.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Window {
     row_at: RowAt,
+    right_click: crate::controls::RightClick,
+    schemes: usize,
     opacity: xiu_command::Opacity,
     solid: Option<String>,
     sharp: Option<String>,
@@ -90,6 +94,13 @@ impl Window {
         let (solid, sharp) = shell.opacity_limits();
         Self {
             row_at: shell.row_at(),
+            right_click: shell.right_click(),
+            schemes: widest(
+                PALETTES
+                    .into_iter()
+                    .chain(shell.schemes().iter().map(|(name, _)| name.as_str()))
+                    .chain([WINDOW]),
+            ),
             opacity: Context::opacity(shell),
             solid: solid.map(str::to_owned),
             sharp: sharp.map(str::to_owned),
@@ -111,6 +122,8 @@ pub struct Preferences {
     error: Option<&'static str>,
     /// The offers in the rows, while the program is edited.
     offers: Option<Vec<Offer>>,
+    /// The panel whose settings were shown last. An editor or a question is none.
+    shown: Stage,
 }
 
 /// The rows of the offers. No more are shown: a name or a path can be typed.
@@ -165,37 +178,85 @@ fn plain(id: &'static str, name: &'static str, value: impl Into<String>, field: 
     setting(id, name, value.clone(), value, field)
 }
 
-/// A setting that Left and Right go through.
-fn cycle(id: &'static str, name: &'static str, value: &str, field: Field) -> MenuItem {
-    setting(id, name, format!("‹ {value} ›"), value, field)
+/// A setting that the arrows go through. `longest` is the columns of the longest value.
+fn cycle(
+    id: &'static str,
+    name: &'static str,
+    value: &str,
+    longest: usize,
+    after: &str,
+    field: Field,
+) -> MenuItem {
+    MenuItem::with_arrows(id, name, value, longest, after, Action::Preference(field))
 }
+
+fn widest<'a>(values: impl IntoIterator<Item = &'a str>) -> usize {
+    values.into_iter().map(str_width).max().unwrap_or(0)
+}
+
+/// A setting from less to more, which stops at its ends.
+fn ends(mut item: MenuItem, less: bool, more: bool) -> MenuItem {
+    if let Some(arrows) = &mut item.arrows {
+        arrows.ordered = true;
+        arrows.less = less;
+        arrows.more = more;
+    }
+    item
+}
+
+/// What a profile without a value of its own follows.
+const WINDOW: &str = "Window";
 
 fn panel(lines: Vec<String>, rows: Vec<MenuItem>, focus: usize) -> Menu {
     Menu::new(Identity::Reserved(Reserved::Root), lines, rows, focus)
 }
 
 fn picker(id: &'static str, profiles: &Profiles, selected: &str, field: Field) -> MenuItem {
-    let shown = format!("‹ {selected} ›   ({} available)", profiles.all().len());
-    setting(id, "Profile", shown, selected, field)
+    let count = profiles.all().len();
+    let longest = widest(profiles.all().iter().map(|p| p.name.as_str()));
+    let after = format!("   ({count} available)");
+    let mut item = cycle(id, "Profile", selected, longest, &after, field);
+    if let Some(arrows) = &mut item.arrows {
+        arrows.less = count > 1;
+        arrows.more = count > 1;
+    }
+    item
+}
+
+/// A panel that is as wide for every profile as for the one that needs most. `rows` are those of one.
+fn for_all(
+    lines: Vec<String>,
+    profiles: &Profiles,
+    selected: &str,
+    focus: usize,
+    rows: impl Fn(&crate::profiles::Profile) -> Vec<MenuItem>,
+) -> Menu {
+    let columns = |p| {
+        let rows = rows(p);
+        rows.iter().map(|r| str_width(&r.row_label())).max()
+    };
+    let most = profiles.all().iter().filter_map(columns).max();
+    let mut menu = panel(lines, rows(profiles.get(selected).unwrap()), focus);
+    menu.columns = most.unwrap_or(0);
+    menu
 }
 
 fn details(profiles: &Profiles, selected: &str, focus: usize, error: Option<&str>) -> Menu {
     use Field::*;
-    let p = profiles.get(selected).unwrap();
-    let font = p.font.as_deref().unwrap_or("Automatic");
-    let size = p.size.map_or_else(
-        || format!("{DEFAULT_SIZE} px (default)"),
-        |n| format!("{n} px"),
-    );
-    panel(
+    let lines = vec![
+        "Font & size".into(),
+        error
+            .unwrap_or("Enter changes a setting   ·   Esc goes back")
+            .into(),
+    ];
+    for_all(lines, profiles, selected, focus, |p| {
+        let font = p.font.as_deref().unwrap_or("Automatic");
+        let size = p.size.map_or_else(
+            || format!("{DEFAULT_SIZE} px (default)"),
+            |n| format!("{n} px"),
+        );
         vec![
-            "Font & size".into(),
-            error
-                .unwrap_or("Enter changes a setting   ·   Esc goes back")
-                .into(),
-        ],
-        vec![
-            picker("profile.cycle", profiles, selected, Profile),
+            picker("profile.cycle", profiles, &p.name, Profile),
             plain("profile.font", "Font", font, Font),
             plain("profile.size", "Size", size, Size),
             plain(
@@ -217,14 +278,13 @@ fn details(profiles: &Profiles, selected: &str, focus: usize, error: Option<&str
                 Padding,
             ),
             row("profile.back", "Back", Back),
-        ],
-        focus,
-    )
+        ]
+    })
 }
 
 fn percent(value: Option<u8>) -> String {
     match value {
-        None => "Window".into(),
+        None => WINDOW.into(),
         Some(100) => "100 % (solid)".into(),
         Some(n) => format!("{n} %"),
     }
@@ -239,47 +299,64 @@ fn ground(
     error: Option<&str>,
 ) -> Menu {
     use Field::*;
-    let p = profiles.get(selected).unwrap();
     let Window {
         opacity,
         solid,
         sharp,
         ..
     } = window;
-    let asked = p.opacity.unwrap_or(opacity.percent) < 100;
+    // The reason stands there at 100 % too: a line that comes and goes would move the rows.
     let line = match (error, solid) {
         (Some(error), _) => error.into(),
-        (None, Some(why)) if asked => format!("The window stays solid: {why}"),
+        (None, Some(why)) => format!("The window stays solid: {why}"),
         _ => "Left and Right change a value   ·   Esc goes back".into(),
     };
     let on = |on| if on { "On" } else { "Off" };
-    let blur = match sharp {
-        Some(why) => format!("{}   ·   {why}", on(opacity.blur)),
-        None => on(opacity.blur).into(),
+    let behind = |blur| match sharp {
+        Some(why) => format!("{}   ·   {why}", on(blur)),
+        None => on(blur).into(),
     };
-    panel(
-        vec!["See-through window".into(), line],
+    let blur = behind(opacity.blur);
+    let least = xiu_command::Opacity::LEAST;
+    let longest = str_width(&percent(Some(100)));
+    let lines = vec!["See-through window".into(), line];
+    let mut menu = for_all(lines, profiles, selected, focus, |p| {
         vec![
-            cycle(
-                "window.opacity",
-                "Opacity",
-                &percent(Some(opacity.percent)),
-                Opacity,
+            ends(
+                cycle(
+                    "window.opacity",
+                    "Opacity",
+                    &percent(Some(opacity.percent)),
+                    longest,
+                    "",
+                    Opacity,
+                ),
+                opacity.percent > least,
+                opacity.percent < 100,
             ),
-            setting(
-                "profile.opacity",
-                "In this profile",
-                format!("‹ {} ›   ({})", percent(p.opacity), p.name),
-                percent(p.opacity),
-                ProfileOpacity,
+            // The window's own value stands beyond 100 %.
+            ends(
+                cycle(
+                    "profile.opacity",
+                    "In this profile",
+                    &percent(p.opacity),
+                    longest,
+                    &format!("   ({})", p.name),
+                    ProfileOpacity,
+                ),
+                p.opacity.is_none_or(|n| n > least),
+                p.opacity.is_some(),
             ),
             plain("window.cells", "Coloured cells", on(opacity.cells), Cells)
                 .switches("Coloured cells see-through", opacity.cells),
-            plain("window.blur", "Blur behind", blur, Blur).switches("Blur behind", opacity.blur),
+            plain("window.blur", "Blur behind", blur.as_str(), Blur)
+                .switches("Blur behind", opacity.blur),
             row("profile.back", "Back", Back),
-        ],
-        focus,
-    )
+        ]
+    });
+    // Nor does the panel change with the switch.
+    menu.columns = menu.columns.max(16 + str_width(&behind(false)));
+    menu
 }
 
 fn main(
@@ -290,7 +367,6 @@ fn main(
     error: Option<&str>,
 ) -> Menu {
     use Field::*;
-    let p = profiles.get(selected).unwrap();
     let startup = if profiles.startup().is_empty() {
         "None".into()
     } else {
@@ -303,16 +379,18 @@ fn main(
             s.to_owned()
         }
     };
-    let mut title = vec!["Sessions & Preferences".into()];
-    title.push(
+    let lines = vec![
+        "Sessions & Preferences".into(),
         error
             .unwrap_or("Enter changes a setting   ·   Esc closes")
             .into(),
-    );
-    panel(
-        title,
+    ];
+    let layouts = widest(xiu_term::layout::Layout::ALL.iter().map(|l| l.label()));
+    // A profile may name a scheme that this Xiu does not have.
+    let schemes = widest(profiles.all().iter().map(|p| p.scheme.as_str())).max(window.schemes);
+    for_all(lines, profiles, selected, focus, |p| {
         vec![
-            picker("profile.pick", profiles, selected, Details),
+            picker("profile.pick", profiles, &p.name, Details),
             plain("profile.name", "Name", p.name.as_str(), Name),
             plain("profile.url", "Session URL", p.url.as_str(), Url),
             plain(
@@ -334,12 +412,16 @@ fn main(
                 "profile.layout",
                 "Keyboard layout",
                 p.layout.label(),
+                layouts,
+                "",
                 Layout,
             ),
             cycle(
                 "profile.scheme",
                 "Colour scheme",
-                &standard(&p.scheme, "Window"),
+                &standard(&p.scheme, WINDOW),
+                schemes,
+                "",
                 Scheme,
             ),
             plain(
@@ -371,8 +453,23 @@ fn main(
                 },
                 Default,
             ),
-            plain("profile.startup", "Startup tabs", startup, Startup),
-            cycle("window.tabs", "Row of tabs", window.row_at.name(), Tabs),
+            plain("profile.startup", "Startup tabs", startup.as_str(), Startup),
+            cycle(
+                "window.tabs",
+                "Row of tabs",
+                window.row_at.name(),
+                widest([RowAt::Bottom, RowAt::Top].map(RowAt::name)),
+                "",
+                Tabs,
+            ),
+            cycle(
+                "window.right-click",
+                "Right click",
+                window.right_click.label(),
+                widest(crate::controls::RightClick::ALL.map(|to| to.label())),
+                "",
+                RightClick,
+            ),
             plain(
                 "profile.keyboard",
                 "Keyboard",
@@ -382,9 +479,8 @@ fn main(
             row("profile.new", "New profile…", New),
             row("profile.delete", format!("Delete {}…", p.name), Delete),
             row("profile.done", "Done", Done),
-        ],
-        focus,
-    )
+        ]
+    })
 }
 
 impl Preferences {
@@ -403,6 +499,10 @@ impl Preferences {
             opened: 0,
             error: None,
             offers: None,
+            shown: Stage {
+                editor: None,
+                details: None,
+            },
         }
     }
 
@@ -471,6 +571,7 @@ impl Preferences {
         if self.snapshot.get(&self.selected).is_none() {
             self.selected = self.snapshot.default_name().into();
         }
+        let top = self.menu.top;
         self.edit = None;
         self.window = Window::of(shell);
         self.menu = match self.details {
@@ -492,6 +593,31 @@ impl Preferences {
                 self.error.take(),
             ),
         };
+        // The rows stay where they are, as long as it is the same panel.
+        self.menu.top = top.filter(|_| self.shown == self.stage());
+        self.shown = self.stage();
+    }
+
+    /// One less, or one `more`, in the row at `index`, as its arrows say. An arrow that leads
+    /// nowhere only takes the focus there. False where the row has none.
+    pub fn step(&mut self, shell: &mut Shell, index: usize, more: bool) -> bool {
+        let Some(row) = self.menu.items.get(index) else {
+            return false;
+        };
+        let (action, Some(arrows)) = (row.action, &row.arrows) else {
+            return false;
+        };
+        let leads = arrows.leads(more);
+        self.menu.focus = index;
+        if !leads {
+            return true;
+        }
+        if action == Action::Preference(Field::Details) {
+            self.cycle_profile(shell, !more);
+        } else {
+            self.answer(shell, MenuOutcome::Activate(action), !more);
+        }
+        true
     }
 
     /// Arrow keys cycle the picker in either panel. Enter or touch on the
@@ -688,21 +814,17 @@ impl Preferences {
                 match field {
                     Cells => wanted.cells = !wanted.cells,
                     Blur => wanted.blur = !wanted.blur,
-                    // Right is more; past either end it goes on at the other.
-                    _ if reverse && wanted.percent <= xiu_command::Opacity::LEAST => {
-                        wanted.percent = 100;
-                    }
-                    _ if !reverse && wanted.percent >= 100 => {
-                        wanted.percent = xiu_command::Opacity::LEAST;
-                    }
+                    // Right is more, and it stops at either end.
                     _ => wanted = wanted.stepped(!reverse),
                 }
-                shell.set_opacity(wanted);
+                if wanted != Context::opacity(shell) {
+                    shell.set_opacity(wanted);
+                }
                 self.reset(shell);
                 return Flow::Stay;
             }
             ProfileOpacity => {
-                // The window's own value stands between the two ends.
+                // The window's own value stands beyond 100 %.
                 let least = xiu_command::Opacity::LEAST;
                 let at = |percent| xiu_command::Opacity {
                     percent,
@@ -710,8 +832,9 @@ impl Preferences {
                 };
                 let value = match p.opacity {
                     None if reverse => "100".into(),
-                    None => least.to_string(),
-                    Some(n) if (reverse && n <= least) || (!reverse && n >= 100) => "-".into(),
+                    None => return Flow::Stay,
+                    Some(n) if reverse && n <= least => return Flow::Stay,
+                    Some(n) if !reverse && n >= 100 => "-".into(),
                     Some(n) => at(n).stepped(!reverse).percent.to_string(),
                 };
                 set("opacity", &value)
@@ -745,6 +868,11 @@ impl Preferences {
             }
             Tabs => {
                 shell.choose_row_at(self.window.row_at.other());
+                self.reset(shell);
+                return Flow::Stay;
+            }
+            RightClick => {
+                shell.choose_right_click(self.window.right_click.other());
                 self.reset(shell);
                 return Flow::Stay;
             }

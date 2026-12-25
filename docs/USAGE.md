@@ -88,6 +88,7 @@ A value of several words is one word for your shell: `xiu profile set ubuntu arg
 | `xiu row at bottom\|top` | puts the row at the bottom of the window, or below the strip at the top |
 | `xiu opacity [30-100]` | shows and sets how [see-through](GUIDE.md#a-see-through-window) the window is, in percent |
 | `xiu opacity cells on\|off`, `xiu opacity blur on\|off` | lets coloured cells through too, blurs what is behind |
+| `xiu right-click [menu\|program]` | shows and sets what a [right click](GUIDE.md#the-mouse) does while a program takes the mouse |
 | `xiu profile list` | lists the profiles, the default and the startup list |
 | `xiu profile show NAME` | shows the settings of a profile, and the startup list |
 | `xiu profile set NAME FIELD VALUE` | changes a [setting](GUIDE.md#profiles) |

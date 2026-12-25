@@ -22,6 +22,15 @@ struct Asked {
     shown_at: Option<u64>,
 }
 
+impl Programs {
+    /// The question stays while another program is in front, and has to be read anew after that.
+    pub(super) fn out_of_sight(&mut self) {
+        if let Some(asked) = &mut self.asked {
+            asked.shown_at = None;
+        }
+    }
+}
+
 impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// Whether the panel in front is this question.
     pub(super) fn asks_program(&self) -> bool {
@@ -79,9 +88,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     /// After each frame on the screen.
     pub(super) fn program_shown(&mut self, now: u64) {
-        let whole = self
-            .widget_pointer
-            .shows_question(&self.surfaces, menu::Reserved::Program);
+        let whole = self.focused
+            && self
+                .widget_pointer
+                .shows_question(&self.surfaces, menu::Reserved::Program);
         if let Some(asked) = &mut self.programs.asked {
             asked.shown_at = asked.shown_at.filter(|_| whole).or(whole.then_some(now));
         }

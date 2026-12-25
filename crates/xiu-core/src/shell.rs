@@ -199,6 +199,8 @@ pub struct Shell {
     /// Where the row stands (`row at`), and whether that is still to be saved.
     row_at: crate::controls::RowAt,
     row_at_changed: bool,
+    right_click: crate::controls::RightClick,
+    right_click_changed: bool,
     /// Consumed once by the window, regardless of the input path.
     requested_title: Option<String>,
     requested_times: Option<bool>,
@@ -292,6 +294,8 @@ impl Shell {
             opacity_limits: (None, None),
             row_at: Default::default(),
             row_at_changed: false,
+            right_click: Default::default(),
+            right_click_changed: false,
             requested_title: None,
             requested_times: None,
             requested_scene: None,
@@ -461,6 +465,28 @@ impl Shell {
     /// The row's place to keep after somebody chose one.
     pub fn take_row_at_change(&mut self) -> Option<crate::controls::RowAt> {
         std::mem::take(&mut self.row_at_changed).then_some(self.row_at)
+    }
+
+    /// Whose a right click is over a program that takes the mouse.
+    pub fn right_click(&self) -> crate::controls::RightClick {
+        self.right_click
+    }
+
+    /// What was kept, which is nothing new to keep.
+    pub fn set_right_click(&mut self, to: crate::controls::RightClick) {
+        self.right_click = to;
+        self.right_click_changed = false;
+    }
+
+    /// What a person chose, in the settings or with `right-click`.
+    pub fn choose_right_click(&mut self, to: crate::controls::RightClick) {
+        self.right_click = to;
+        self.right_click_changed = true;
+    }
+
+    /// What to keep after somebody chose.
+    pub fn take_right_click_change(&mut self) -> Option<crate::controls::RightClick> {
+        std::mem::take(&mut self.right_click_changed).then_some(self.right_click)
     }
 
     /// Native window preference to save after an explicit, valid command.
@@ -1353,6 +1379,20 @@ mod tests {
         assert_eq!((s.row_at(), s.take_row_at_change()), (RowAt::Top, None));
         s.set_row_at(RowAt::Bottom);
         assert_eq!((s.row_at(), s.take_row_at_change()), (RowAt::Bottom, None));
+        use crate::controls::RightClick::{Menu, Program};
+        for (line, is, kept) in [
+            ("right-click", Menu, None),
+            ("right-click program", Program, Some(Program)),
+            ("right-click both", Program, None),
+            ("right-click menu", Menu, Some(Menu)),
+        ] {
+            type_line(&mut s, line);
+            assert_eq!((s.right_click(), s.take_right_click_change()), (is, kept));
+        }
+        s.choose_right_click(Menu);
+        s.set_right_click(Program);
+        assert_eq!(s.right_click(), Program);
+        assert_eq!(s.take_right_click_change(), None);
         // What was kept is taken whole or not at all.
         for (kept, row) in [
             ("vivid host time", "host time / vivid"),

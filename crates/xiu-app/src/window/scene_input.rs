@@ -255,12 +255,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.scene.input(Input::Cancel, Chord::Other, false);
         if let Some((row, col)) = self.motion.program_at {
             let modes = self.mouse_modes();
-            let mods = self.mouse_mods();
+            let held = std::mem::take(&mut self.motion.buttons);
+            let held: Vec<_> = held.into_iter().map(|b| (b, self.told_mods(b))).collect();
             if self.motion.tracking == Some((modes.mouse, modes.sgr_mouse, modes.pixel_mouse))
                 && let Some(tab) = self.surfaces.tabs.as_mut()
             {
                 let now = self.started.elapsed().as_millis() as u64;
-                for button in self.motion.buttons.drain(..) {
+                for (button, mods) in held {
                     tab.mouse(
                         now,
                         MouseInput {
@@ -304,6 +305,15 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             shift: self.modifiers.shift_key(),
             alt: self.modifiers.alt_key(),
             ctrl: self.modifiers.control_key(),
+        }
+    }
+
+    /// What the program is told with `button`. Where Shift only says for whom a right click is, it is a plain one.
+    fn told_mods(&self, button: Button) -> Mods {
+        let mods = self.mouse_mods();
+        Mods {
+            shift: mods.shift && (button != Button::Right || !self.right_click_opens_menu()),
+            ..mods
         }
     }
 
@@ -370,8 +380,15 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         camera.pixel_at(self.content_point()?, grid)
     }
 
-    fn pointer_icon(&self, presented: Presented) -> CursorIcon {
+    pub(super) fn pointer_icon(&self, presented: Presented) -> CursorIcon {
         if self.html_hover() {
+            return CursorIcon::Pointer;
+        }
+        if self.focused
+            && self.surfaces.owner().is_none()
+            && self.pointer.zone() == Zone::Content
+            && self.keyboard.page.over_arrow()
+        {
             return CursorIcon::Pointer;
         }
         if !self.tab_visible() {
@@ -422,12 +439,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     // Copy under the same lock as the endpoint lookup. A program cannot
     // substitute an unseen address between presentation and a gesture.
     fn link_here(&self, presented: Presented) -> Option<LinkPress> {
-        self.link_under(presented, viewer::Target::at)
+        self.link_under(presented, false, viewer::Target::at)
     }
 
+    /// `any` asks also where a program takes the mouse, for a menu that is Xiu's all the same.
     fn link_under(
         &self,
         presented: Presented,
+        any: bool,
         read: impl Fn(&xiu_term::Term, Endpoint) -> Option<viewer::Target>,
     ) -> Option<LinkPress> {
         let cell = self.hit(presented)?;
@@ -436,7 +455,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let tab = self.surfaces.tabs.as_ref()?;
         tab.state.with(|s| {
             if view.generation != s.term.generation()
-                || (tab.accepts_input()
+                || (!any
+                    && tab.accepts_input()
                     && s.term.modes().mouse() != MouseMode::Off
                     && !self.modifiers.shift_key())
             {
@@ -457,7 +477,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     fn update_hover(&mut self, presented: Presented) {
         let hover = self
-            .link_under(presented, viewer::Target::address)
+            .link_under(presented, false, viewer::Target::address)
             .map(|p| viewer::hover(&p.target.uri));
         if self.motion.hover != hover {
             self.motion.hover = hover;
@@ -486,6 +506,26 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.route_pointer(event, presented, now, self.mouse_modes());
         if matches!(event, WindowEvent::CursorMoved { .. }) {
             self.update_hover(presented);
+        }
+    }
+
+    /// Whether a right click opens Xiu's menu over a program that takes the mouse, and Shift gives it to the program.
+    fn right_click_opens_menu(&self) -> bool {
+        self.shell
+            .as_ref()
+            .is_none_or(|shell| shell.right_click() == controls::RightClick::Menu)
+    }
+
+    /// Whether the program in front has this event, given that it takes the mouse.
+    fn for_program(&self, action: MouseAction, button: Button) -> bool {
+        let shift = self.modifiers.shift_key();
+        match action {
+            _ if button != Button::Right || !self.right_click_opens_menu() => {
+                self.motion.drag == Some(Drag::Program) || !shift
+            }
+            MouseAction::Press => shift,
+            // Only with its press.
+            _ => self.motion.buttons.contains(&button),
         }
     }
 
@@ -518,10 +558,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             self.motion.capture_point = Some(at);
         }
         let selecting = matches!(self.motion.drag, Some(Drag::Select(_)));
-        if !selecting
-            && modes.mouse != MouseMode::Off
-            && (self.motion.drag == Some(Drag::Program) || !self.modifiers.shift_key())
-        {
+        if !selecting && modes.mouse != MouseMode::Off && self.for_program(action, button) {
             self.program_pointer(presented, modes, now, action, button);
             return;
         }
@@ -529,20 +566,27 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             self.motion.click = None;
             if action == MouseAction::Press
                 && self.motion.drag.is_none()
-                && self.tab_visible()
                 && self.hit(presented).is_some()
             {
                 match button {
-                    Button::Right => {
+                    Button::Right if self.tab_visible() => {
                         self.terminal_menu(
                             now,
                             self.content_point().unwrap(),
-                            self.link_here(presented).map(|p| p.target),
+                            self.link_under(presented, true, viewer::Target::at)
+                                .map(|p| p.target),
                         );
                         self.redraw_scene();
                     }
+                    // The text of Root has nothing of a terminal to offer.
+                    Button::Right => {
+                        self.open_menu();
+                        self.follow_overlay();
+                        self.redraw_scene();
+                    }
                     Button::Middle
-                        if self.surfaces.tabs.as_ref().is_some_and(Tab::accepts_input) =>
+                        if self.tab_visible()
+                            && self.surfaces.tabs.as_ref().is_some_and(Tab::accepts_input) =>
                     {
                         if let Some(text) = self.clipboard.read_primary() {
                             self.paste_in_tab(now, &text);
@@ -684,12 +728,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         if captured && action == MouseAction::Motion {
             self.motion.program_at = Some((row, col));
         }
+        let mods = self.told_mods(button);
         let event = MouseInput {
             button,
             row,
             col,
             action,
-            mods: self.mouse_mods(),
+            mods,
         };
         if self.motion.last_motion == Some(event) {
             return;

@@ -159,6 +159,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             WindowEvent::DroppedFile(path) => {
                 self.clear_drop_hover();
                 if self.file_drop.batch.is_none() {
+                    if self.popup_open() {
+                        // It may have been left open on the way to the files.
+                        let first = "Close what is open first, then drop the file again";
+                        self.surfaces.message = Some(first.into());
+                    }
                     self.file_drop.batch = Some(self.drop_target().map(Batch::new));
                     if html::is_page(path)
                         && self.surfaces.owner().is_none()

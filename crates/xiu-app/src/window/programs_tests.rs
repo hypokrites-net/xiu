@@ -167,15 +167,19 @@ fn it_waits_for_the_window_and_for_what_is_open_there() {
     // It came by itself: closing means the tab, not the window as for its menu.
     assert!(x.closes_tab());
 
-    // Lost from sight it is asked again, from the start.
+    // Behind another program it stays, and is to be read for a second after that.
     draw(&mut x, LARGE, 0);
     x.focus_lost();
     x.sync_surfaces();
-    assert!(!x.asks_program());
-    x.focused = true;
+    assert!(x.asks_program());
+    draw(&mut x, LARGE, 2_000);
+    x.focus_gained(5_000.);
     x.sync_surfaces();
     assert!(x.asks_program());
     press(&mut x, &["ArrowUp", "Enter"], 5_000);
+    assert!(profile(&x).program.is_empty());
+    draw(&mut x, LARGE, 5_000);
+    press(&mut x, &["Enter"], 5_999);
     assert!(profile(&x).program.is_empty());
 
     // A click beside it is no answer.

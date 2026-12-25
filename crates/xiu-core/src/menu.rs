@@ -1,5 +1,6 @@
 //! Xiu-owned commands, their keyboard navigation and their geometry in device pixels.
 use crate::grid::CellSize;
+use crate::text::str_width;
 pub mod preferences;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +81,36 @@ pub struct MenuItem {
     pub action: Action,
     pub children: Vec<MenuItem>,
     pub spoken: Spoken,
+    pub arrows: Option<Arrows>,
+}
+
+/// A value between two arrows, which go through the values the row can have. The label holds it
+/// after the columns of the name, as wide as the longest of them, so that `›` stays where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arrows {
+    value: String,
+    /// The columns of the longest value.
+    widest: usize,
+    /// What follows the second arrow.
+    after: String,
+    /// Whether `‹` leads anywhere, and `›`.
+    pub less: bool,
+    pub more: bool,
+    /// Whether the values go from less to more. Else they are a list that goes round.
+    pub ordered: bool,
+}
+
+/// The columns of the name before a value.
+const NAME_COLUMNS: usize = 16;
+
+/// `‹ ` before a value and ` ›` after it.
+const BESIDE_VALUE: usize = 4;
+
+impl Arrows {
+    /// Whether the one or the other leads anywhere.
+    pub fn leads(&self, more: bool) -> bool {
+        if more { self.more } else { self.less }
+    }
 }
 
 /// The parts of a label that is laid out in columns, or that names what a press will do instead
@@ -105,7 +136,36 @@ impl MenuItem {
             action,
             children: Vec::new(),
             spoken: Spoken::default(),
+            arrows: None,
         }
+    }
+
+    /// A row with a `value` between two arrows, both of which lead on. `widest` is the columns
+    /// of the longest value it can have, and `after` follows the second arrow.
+    pub fn with_arrows(
+        id: &'static str,
+        name: &str,
+        value: &str,
+        widest: usize,
+        after: &str,
+        action: Action,
+    ) -> Self {
+        // Four columns at least keep the two arrows apart for a finger.
+        let widest = widest.max(str_width(value)).max(4);
+        let gap = " ".repeat(widest - str_width(value));
+        let label = format!("{name:<NAME_COLUMNS$}‹ {value}{gap} ›{after}");
+        let mut item = Self::new(id, label, Scope::Window, action);
+        item.spoken.name = Some(name.into());
+        item.spoken.value = Some(value.into());
+        item.arrows = Some(Arrows {
+            value: value.into(),
+            widest,
+            after: after.into(),
+            less: true,
+            more: true,
+            ordered: false,
+        });
+        item
     }
 
     /// The row's name in plain words.
@@ -148,6 +208,11 @@ pub struct Menu {
     pub items: Vec<MenuItem>,
     pub focus: usize,
     pub default: usize,
+    /// The least columns of its text: those of what its rows can come to show.
+    pub columns: usize,
+    /// The first row to show, while the focus is in sight from there. Without it as many rows
+    /// as fit are shown from the focus on.
+    pub top: Option<usize>,
     parent: Option<Box<Menu>>,
     // First visible command in the Help document (title_lines[0] is its heading).
     help_line: Option<usize>,
@@ -252,6 +317,8 @@ impl Menu {
             items,
             default: focus,
             focus,
+            columns: 0,
+            top: None,
             parent: None,
             help_line: None,
             prefix: String::new(),
@@ -634,6 +701,9 @@ pub struct Layout {
     pub title_text: Vec<String>,
     pub rows: Vec<Rect>,
     pub row_text: Vec<Vec<String>>,
+    /// The two arrows of each drawn row that has them, `‹` first. One that leads nowhere is not
+    /// in the row's text.
+    pub arrows: Vec<Option<[Arrow; 2]>>,
     /// Rows per page even when the final Help page is only partly filled.
     pub page_rows: usize,
     pub first_item: usize,
@@ -654,6 +724,33 @@ impl Layout {
     pub fn row(&self, index: usize) -> Option<Rect> {
         self.rows.get(index.checked_sub(self.first_item)?).copied()
     }
+
+    /// The two arrows of the row at `index` of the menu, while it is among the drawn ones.
+    pub fn arrows(&self, index: usize) -> Option<&[Arrow; 2]> {
+        let row = index.checked_sub(self.first_item)?;
+        self.arrows.get(row)?.as_ref()
+    }
+
+    /// Whether the point is on an arrow of the row at `index`, and whether that is `›`.
+    pub fn arrow(&self, index: usize, point: (f64, f64)) -> Option<bool> {
+        let [less, more] = self.arrows(index)?;
+        if less.target.contains(point) {
+            Some(false)
+        } else {
+            more.target.contains(point).then_some(true)
+        }
+    }
+}
+
+/// `‹` or `›` of a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arrow {
+    /// Where it is drawn.
+    pub glyph: Rect,
+    /// Where a press is one on it.
+    pub target: Rect,
+    /// Whether it leads anywhere.
+    pub on: bool,
 }
 
 /// What of a chain of pop-ups lies under a point.
@@ -687,6 +784,52 @@ fn ellipsis(mut line: String, columns: usize, width: &impl Fn(char) -> usize) ->
     }
     line.push('…');
     line
+}
+
+/// The line of a row with arrows in `columns`, and the columns `‹` and `›` stand at. What is
+/// said after them goes first where there is no room, then the end of the value, then of the name.
+/// None where not even the arrows fit.
+fn arrow_line(
+    item: &MenuItem,
+    arrows: &Arrows,
+    columns: usize,
+    width: &impl Fn(char) -> usize,
+) -> Option<(String, [usize; 2])> {
+    const LEAST_VALUE: usize = 4;
+    let room = columns.checked_sub(BESIDE_VALUE + 1)? + 1;
+    let measure = |s: &str| s.chars().map(width).sum::<usize>();
+    let fitted = |s: &str, to: usize| {
+        let mut s = if measure(s) > to {
+            ellipsis(s.to_owned(), to, width)
+        } else {
+            s.to_owned()
+        };
+        s.push_str(&" ".repeat(to.saturating_sub(measure(&s))));
+        s
+    };
+    let value = arrows
+        .widest
+        .min(room.saturating_sub(NAME_COLUMNS).max(LEAST_VALUE).min(room));
+    let name = NAME_COLUMNS.min(room - value);
+    let mut line = String::new();
+    if name > 0 {
+        line = fitted(item.name(), name);
+    }
+    let less = name;
+    let more = name + value + BESIDE_VALUE - 1;
+    let glyph = |on, c| if on { c } else { ' ' };
+    line.push(glyph(arrows.less, '‹'));
+    line.push(' ');
+    line.push_str(&fitted(&arrows.value, value));
+    line.push(' ');
+    line.push(glyph(arrows.more, '›'));
+    let left = columns - more - 1;
+    if measure(&arrows.after) <= left {
+        line.push_str(&arrows.after);
+    } else if left > 0 {
+        line.push_str(&ellipsis(arrows.after.clone(), left, width));
+    }
+    Some((line, [less, more]))
 }
 
 /// Keep a disabled command and its explanation together. Prefer word breaks,
@@ -879,6 +1022,7 @@ fn place(
         )
         .max()
         .unwrap_or(0)
+        .max(menu.columns)
         .max(12)
         .min(text_cap);
     let wanted = content_cols as u32 * cw + 2 * pad + mark;
@@ -890,12 +1034,20 @@ fn place(
     };
     let panel_w = (wanted + cross).min(vw);
     let columns = (panel_w.saturating_sub(2 * pad) / cw) as usize;
+    let mut stand = vec![None; menu.items.len()];
     let all_text: Vec<_> = menu
         .items
         .iter()
         .zip(row_labels)
-        .map(|(item, label)| {
+        .zip(&mut stand)
+        .map(|((item, label), stand)| {
             let columns = columns.saturating_sub(arrow(item));
+            if let Some(arrows) = &item.arrows
+                && let Some((line, at)) = arrow_line(item, arrows, columns, &width)
+            {
+                *stand = Some(at);
+                return vec![line];
+            }
             if item.enabled.is_err() {
                 wrap_row(&label, columns, &width)
             } else if label.chars().map(width).sum::<usize>() > columns {
@@ -935,16 +1087,25 @@ fn place(
     let title_text = title_lines(menu, content_cols, title_limit, &width);
     let title_h = ch * title_text.len() as u32;
     let row_room = room.saturating_sub(title_h);
-    let mut first_item = menu.focus.min(heights.len().saturating_sub(1));
-    let mut past = first_item;
-    let mut used = 0;
-    for &h in &heights[first_item..] {
-        if used + h > row_room && past > first_item {
-            break;
+    // How many rows fit from `first` on, and their height.
+    let from = |first: usize| {
+        let (mut past, mut used) = (first, 0);
+        for &h in &heights[first..] {
+            if used + h > row_room && past > first {
+                break;
+            }
+            used += h.min(row_room);
+            past += 1;
         }
-        used += h.min(row_room);
-        past += 1;
-    }
+        (first, past, used)
+    };
+    let focus = menu.focus.min(heights.len().saturating_sub(1));
+    let (mut first_item, past, mut used) = menu
+        .top
+        .filter(|top| *top <= focus)
+        .map(from)
+        .filter(|(_, past, _)| *past > focus)
+        .unwrap_or_else(|| from(focus));
     while first_item > 0 && used + heights[first_item - 1] <= row_room {
         first_item -= 1;
         used += heights[first_item];
@@ -1007,8 +1168,18 @@ fn place(
         .get(menu.focus.saturating_sub(first_item))
         .copied()
         .unwrap_or_default();
+    let arrows = menu.items[first_item..past]
+        .iter()
+        .zip(&stand[first_item..past])
+        .zip(&rows)
+        .map(|((item, at), row)| {
+            let (arrows, at) = (item.arrows.as_ref()?, (*at)?);
+            Some(arrow_rects(arrows, at, *row, pad, cw, scale))
+        })
+        .collect();
     Layout {
         panel,
+        arrows,
         title,
         title_text,
         page_rows: if menu.help_line.is_some() {
@@ -1038,6 +1209,46 @@ fn place(
         close,
         parent: None,
     }
+}
+
+/// The arrows at the two columns `at` of the text of `row`, each in the middle of an area that a
+/// finger can hit: as high as the row, 24 pixels wide or two columns, and up to the other's.
+fn arrow_rects(
+    arrows: &Arrows,
+    at: [usize; 2],
+    row: Rect,
+    pad: u32,
+    cw: u32,
+    scale: f64,
+) -> [Arrow; 2] {
+    let wide = ((24. * scale).ceil() as u32).max(2 * cw);
+    let (left, right) = (row.x, row.x + row.width);
+    let glyph = at.map(|column| Rect {
+        x: (row.x + pad + column as u32 * cw).min(right),
+        width: cw,
+        ..row
+    });
+    let middle = (glyph[0].x + glyph[1].x + cw) / 2;
+    let target = |glyph: Rect, least: u32, most: u32| {
+        let x = (glyph.x + cw / 2).saturating_sub(wide / 2).max(least);
+        Rect {
+            x,
+            width: (x + wide).min(most).saturating_sub(x),
+            ..row
+        }
+    };
+    [
+        Arrow {
+            glyph: glyph[0],
+            target: target(glyph[0], left, middle),
+            on: arrows.less,
+        },
+        Arrow {
+            glyph: glyph[1],
+            target: target(glyph[1], middle, right),
+            on: arrows.more,
+        },
+    ]
 }
 
 pub fn hit(layout: &Layout, point: (f64, f64)) -> Option<usize> {

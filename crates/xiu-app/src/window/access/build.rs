@@ -657,7 +657,23 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     node.state.disabled = !free;
                     node.area = row(layout, i);
                     node.allows = (Allows::PRESS | Allows::FOCUS).when(free);
-                    d.add(Some(page), Key::Row(stage, item.id), node);
+                    let setting = d.add(Some(page), Key::Row(stage, item.id), node);
+                    let Some(arrows) = &item.arrows else { continue };
+                    let names = if arrows.ordered {
+                        ["less", "more"]
+                    } else {
+                        ["previous", "next"]
+                    };
+                    let places = layout.arrows(i);
+                    for (which, name) in names.into_iter().enumerate() {
+                        let more = which == 1;
+                        let on = free && arrows.leads(more);
+                        let mut node = Node::new(Role::Button, &format!("{}, {name}", item.name()));
+                        node.area = places.and_then(|pair| area(pair[which].target));
+                        node.state.disabled = !on;
+                        node.allows = Allows::PRESS.when(on);
+                        d.add(Some(setting), Key::Arrow(stage, item.id, more), node);
+                    }
                 }
             }
             Shown::Offers {

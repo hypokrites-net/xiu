@@ -310,6 +310,10 @@ pub trait Context {
     fn row_at(&self) -> &str;
     /// Put the row at `bottom` or `top`. Reject every other word.
     fn set_row_at(&mut self, place: &str) -> bool;
+    /// Whose a right click is while the program in front takes the mouse: `menu` or `program`.
+    fn right_click(&self) -> &str;
+    /// Give it to the `menu` or to the `program`. Reject every other word.
+    fn set_right_click(&mut self, to: &str) -> bool;
     fn mystify(&self) -> bool;
     fn set_mystify(&mut self, on: bool);
     fn overlay(&self) -> bool;

@@ -257,6 +257,13 @@ pub fn builtins() -> Registry {
         Act,
         |ctx, args, out| go(ctx, args, out, TabRequest::Console),
     );
+    add(
+        &["right-click"],
+        "shows or sets whose a right click is while a program takes the mouse; Shift gives it to the other",
+        RIGHT_CLICK_USAGE,
+        Act,
+        right_click,
+    );
     registry
 }
 
@@ -802,6 +809,17 @@ fn row(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
             ctx.row_colours()
         ),
     )
+}
+
+const RIGHT_CLICK_USAGE: &str = "right-click [menu|program]";
+
+fn right_click(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
+    match args {
+        [] => {}
+        [to] if ctx.set_right_click(to) => {}
+        _ => return wrong(),
+    }
+    line(out, &format!("right-click: {}", ctx.right_click()))
 }
 
 pub(crate) const OPACITY_VERBS: [&str; 2] = ["cells", "blur"];

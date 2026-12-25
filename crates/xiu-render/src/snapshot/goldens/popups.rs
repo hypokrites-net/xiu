@@ -212,6 +212,15 @@ fn a_panel_of_settings_lies_on_the_text_with_its_title_and_its_cross() {
     );
     let x = cross.x + cross.width.saturating_sub(cell.width) / 2 + cell.width / 2;
     assert_eq!(at(x, layout.title[0].y + cell.height / 2), INK);
+    // Both arrows of a setting are there. With one profile alone they lead nowhere: quiet.
+    let row = |id| prefs.menu.items.iter().position(|i| i.id == id).unwrap();
+    for (row, colour) in [(row("profile.pick"), DIM), (row("profile.layout"), INK)] {
+        for arrow in layout.arrows(row).unwrap() {
+            let glyph = arrow.glyph;
+            let (x, y) = (glyph.x + glyph.width / 2, glyph.y + glyph.height / 2);
+            assert_eq!(at(x, y), colour);
+        }
+    }
     // Around it the tab, with the panel's edge between.
     assert_eq!(at(panel.x - 1, panel.y + panel.height / 2), EDGE);
     assert_eq!(at(panel.x - 12, panel.y + panel.height / 2), GROUND);

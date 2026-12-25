@@ -27,6 +27,8 @@ pub(crate) enum Choice {
     Keyboard,
     Preferences,
     Item(usize),
+    /// `‹` of the row, or `›`, which is more.
+    Arrow(usize, bool),
     /// The cross of a panel, or a pop-up under it: one step back.
     Close,
     /// Beside every pop-up: all of them close.
@@ -47,7 +49,8 @@ pub struct KeyboardPage {
     panel: Option<Box<preferences::Panel>>,
     pub preedit: String,
     sessions_focused: bool,
-    clicked: Option<usize>,
+    /// What of the settings was clicked: a row, an arrow or the cross.
+    clicked: Option<Choice>,
     events: VecDeque<String>,
     mods: LayoutMods,
     held: Vec<String>,
@@ -91,6 +94,22 @@ impl KeyboardPage {
     /// Whether a click lay beside every pop-up of the page. Asked once.
     pub fn take_outside(&mut self) -> bool {
         std::mem::take(&mut self.outside)
+    }
+
+    /// Whether a pop-up of the page was last shown at `point`.
+    pub fn lies_at(&self, point: (f64, f64)) -> bool {
+        self.shown_over()
+            .is_some_and(|layout| xiu_core::menu::spot(layout, point).is_some())
+    }
+
+    /// The window lost the focus: what is held is let go, and the page stays as it is.
+    pub fn let_go(&mut self) {
+        self.pressed = None;
+        self.touch = None;
+        self.clicked = None;
+        self.outside = false;
+        self.held.clear();
+        self.mods = LayoutMods::default();
     }
 
     /// The pop-ups of the page that lies on the text, as they were last shown.
@@ -220,9 +239,8 @@ impl KeyboardPage {
                 self.sessions_focused |= self.page == Page::Menu;
                 self.preferences();
             }
-            Choice::Item(index) => self.clicked = Some(index),
             Choice::Close if self.page == Page::Keyboard => self.leave_keyboard(),
-            Choice::Close => self.clicked = Some(usize::MAX),
+            Choice::Item(_) | Choice::Arrow(..) | Choice::Close => self.clicked = Some(choice),
             Choice::Outside => self.outside = true,
             Choice::Layout(layout) => return Some(layout),
         }
@@ -239,7 +257,10 @@ impl KeyboardPage {
             match (xiu_core::menu::spot(layout, at), self.page) {
                 (None, _) => return Some(Choice::Outside),
                 (Some(Spot::Cross), _) => return Some(Choice::Close),
-                (Some(Spot::Row(0, row)), Page::Preferences) => return Some(Choice::Item(row)),
+                (Some(Spot::Row(0, row)), Page::Preferences) => {
+                    let arrow = layout.arrow(row, at);
+                    return Some(arrow.map_or(Choice::Item(row), |more| Choice::Arrow(row, more)));
+                }
                 (Some(Spot::Panel(0)), Page::Keyboard) => {
                     // The labels are in the lines under the heading, cell by cell.
                     let first = layout.title.get(1)?;

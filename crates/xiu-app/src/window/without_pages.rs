@@ -8,8 +8,6 @@ pub(super) struct Html {}
 
 impl Html {
     pub(super) fn open_first(&mut self, _: Option<PathBuf>) {}
-
-    pub(super) fn forget_question(&mut self) {}
 }
 
 /// Without pages a file with such a name is a file like any other.

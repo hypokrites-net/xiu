@@ -396,19 +396,27 @@ impl Tab {
         }
     }
 
+    /// Another tab comes to the front, or this one does.
     pub(crate) fn focus(&mut self, focused: bool) {
+        if !focused && self.io.keyboard_question.take().is_some() && self.asking_keyboard() {
+            self.clear_widget();
+        }
+        self.window_focus(focused);
+    }
+
+    /// The window lost the focus or has it again. A question about the keys waits meanwhile: nothing is captured
+    /// before its answer.
+    pub(crate) fn window_focus(&mut self, focused: bool) {
+        let release = !focused && self.io.keyboard_question.is_none();
         let modes = self.state.with(|s| {
             s.term.discard_pending_clipboard();
-            if !focused {
+            if release {
                 s.term.keyboard_release();
             }
             s.term.input_modes()
         });
         if !focused {
             self.io.closing_key = None;
-            if self.io.keyboard_question.take().is_some() && self.asking_keyboard() {
-                self.clear_widget();
-            }
         }
         if self.accepts_input() {
             self.flush_resize();

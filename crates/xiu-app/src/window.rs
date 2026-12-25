@@ -92,6 +92,7 @@ mod html;
 #[cfg(test)]
 mod ime_tests;
 mod programs;
+mod raise;
 mod ring;
 mod row;
 mod scene_input;
@@ -391,6 +392,7 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     shell: Option<Shell>,
     surfaces: Surfaces,
     focused: bool,
+    raise: raise::Raise,
     composing: bool,
     discard_ime_commit: bool,
     /// What is composed, to know it again if it is committed after it was cancelled.
@@ -486,6 +488,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             shell: None,
             surfaces: Surfaces::default(),
             focused: false,
+            raise: raise::Raise::default(),
             composing: false,
             discard_ime_commit: false,
             composed: String::new(),
@@ -915,6 +918,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     |e| {
                         log::warn!("cannot read the place of the row of tabs: {e}");
                         controls::RowAt::default()
+                    },
+                    Option::unwrap_or_default,
+                ));
+                shell.set_right_click(self.store.load_right_click().map_or_else(
+                    |e| {
+                        log::warn!("cannot read whose a right click is: {e}");
+                        controls::RightClick::default()
                     },
                     Option::unwrap_or_default,
                 ));
@@ -1777,27 +1787,24 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn focus_lost(&mut self) {
+        // Every pop-up, question and typed line is there on the way back. What is half done ends.
         self.focused = false;
-        self.html.forget_question();
+        self.raise.focus_went();
+        self.programs.out_of_sight();
         self.sync_html();
         self.surfaces.blink.restart();
         self.surfaces.access.blur();
         self.pointer.focus = controls::Focus::default();
-        self.surfaces.preferences_parent = None;
         self.bar_press = None;
-        self.surfaces.address = None;
-        self.surfaces.find = None;
         self.cancel_pointer();
-        self.surfaces.menu = None;
         self.widget_pointer.forget();
-        self.widget_pointer.point = None;
         self.cancel_composition();
         self.chrome_keys.clear();
         self.keyboard.focus_lost(&mut self.modifiers);
         if self.surfaces.front == Front::Tab
             && let Some(tab) = self.surfaces.tabs.as_mut()
         {
-            tab.focus(false);
+            tab.window_focus(false);
         }
     }
 
@@ -2225,6 +2232,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         if self.html_pointer(event, now as u64) {
             return Pointed::Page;
         }
+        if let Some(raised) = self.raising(event, now) {
+            return raised;
+        }
         if !self.captures_pointer() && self.bar_event(event, &tabs::Launchers::native()) {
             return Pointed::Taken;
         }
@@ -2236,6 +2246,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return Pointed::Widget(outcome);
         }
         if matches!(event, WindowEvent::CursorMoved { .. })
+            && self.focused
+            && !self.raise.takes()
             && self.widget_pointer.hover(&mut self.surfaces, now as u64)
         {
             self.redraw_scene();
@@ -2258,6 +2270,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 if beside {
                     // Beside the panel and all it lies on: they close, down to the text.
                     self.keyboard.dismiss();
+                }
+                if let WindowEvent::CursorMoved { position, .. } = event {
+                    // The buttons and the edges of the window learn that the mouse has left them.
+                    let left = self.pointer.moved(position.x, position.y);
+                    return Pointed::Window(Outcome {
+                        redraw: true,
+                        ..left
+                    });
                 }
                 return Pointed::Taken;
             }
@@ -2677,7 +2697,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 if let Some(desktop) = &mut self.desktop {
                     desktop.focused();
                 }
-                self.focused = true;
+                self.focus_gained(self.started.elapsed().as_secs_f64() * 1000.0);
                 // a compositing manager may have been started or ended meanwhile
                 #[cfg(target_os = "linux")]
                 self.ask_ground();
@@ -2685,7 +2705,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 if self.surfaces.front == Front::Tab
                     && let Some(tab) = self.surfaces.tabs.as_mut()
                 {
-                    tab.focus(true);
+                    tab.window_focus(true);
                 }
                 self.after(event_loop, Effect::Redraw);
             }
@@ -2725,30 +2745,8 @@ impl ApplicationHandler<UserEvent> for Xiu {
             }
             WindowEvent::CursorEntered { .. } => log::debug!("pointer entered"),
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                if self.surfaces.owner().is_some() {
-                    let rows = match delta {
-                        winit::event::MouseScrollDelta::LineDelta(_, y) => -f64::from(y),
-                        winit::event::MouseScrollDelta::PixelDelta(p) => {
-                            -p.y / (self.pointer.layout().scale * 24.)
-                        }
-                    };
-                    if self.widget_pointer.wheel(&mut self.surfaces, rows) {
-                        self.after(event_loop, Effect::Redraw);
-                    }
-                    return;
-                }
-                if self.keyboard.page.active() {
-                    if let (Some(r), Some(shell)) = (&self.renderer, &mut self.shell)
-                        && let Some((_, grid)) = r.last_presented()
-                    {
-                        self.keyboard.pointer(
-                            self.started.elapsed().as_millis() as u64,
-                            &event,
-                            grid.cell,
-                            grid.margins,
-                            shell,
-                        );
-                    }
+                let presented = self.renderer.as_ref().and_then(Renderer::last_presented);
+                if self.popup_wheel(&event, presented.map(|(_, grid)| grid)) {
                     self.after(event_loop, Effect::Redraw);
                     return;
                 }
@@ -3288,7 +3286,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn window_focus_loss_releases_a_tab_dead_key_and_dismisses_the_keyboard_page() {
+    fn window_focus_loss_releases_a_tab_dead_key_and_keeps_the_keyboard_page() {
         let h = Harness::new(Kind::Linux);
         let mut x = ui(h.tab);
         x.surfaces
@@ -3301,8 +3299,9 @@ pub(crate) mod tests {
         x.keyboard.menu();
         x.modifiers = ModifiersState::SHIFT;
         x.focus_lost();
-        assert!(!x.keyboard.page.active());
+        assert!(x.keyboard.page.active());
         assert!(x.modifiers.is_empty());
+        x.keyboard.dismiss();
         x.program_stroke(1, &stroke("KeyE", "e"));
         assert_eq!(recv(&h.writes), b"e");
     }
@@ -3807,7 +3806,8 @@ pub(crate) mod tests {
         assert!(x.surfaces.menu.is_none());
         x.surfaces.menu = Some(plain());
         x.focus_lost();
-        assert!(x.surfaces.menu.is_none());
+        assert!(x.surfaces.menu.is_some());
+        x.surfaces.menu = None;
         assert!(h.writes.try_recv().is_err());
         assert_eq!(h.forced.load(std::sync::atomic::Ordering::SeqCst), 0);
         x.surfaces.remove_tab(1);

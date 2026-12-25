@@ -72,7 +72,10 @@ The black ground of the window can let through what is behind it: the desktop an
 it 5 % weaker, `Ctrl+Shift+PgUp` 5 % stronger, and a line beside the row of tabs shows the new value for a moment. 100 %
 is solid, as Xiu comes, and 30 % is the least.
 
-The same is under **Menu**, **Sessions & Preferences**, **See-through**, and in Root:
+The same is under **Menu**, **Sessions & Preferences**, **See-through**. There a click on `‹` or the left arrow key makes
+the ground 5 % weaker, a click on `›` or the right arrow key 5 % stronger. Both stop at the ends, 30 % and 100 %, where
+the arrow that leads no further is drawn quiet. The second row is the value of the profile alone; one step above its
+100 % it is **Window**, which follows the window. In Root:
 
 | Command | What it does |
 | --- | --- |
@@ -235,6 +238,7 @@ tab, as in `xiu row at top`.
 | `mystify on`, `mystify off` | starts and stops its movement |
 | `row`, `row set time host`, `row set none`, `row colours vivid`, `row at top` | the right side, the colours and the place of [the row of tabs](#the-row-of-tabs) |
 | `opacity 80`, `opacity cells on`, `opacity blur on` | how [see-through](#a-see-through-window) the window is |
+| `right-click menu`, `right-click program` | what a [right click](#the-mouse) does over a program that takes the mouse |
 | `times on`, `times off` | shows at each row when it arrived |
 | `overlay on`, `overlay off`, `overlay toggle` | shows and hides the text |
 | `title TEXT` | sets the title until a program changes it |
@@ -264,6 +268,10 @@ These work in Root only. Where one takes the number of a tab, `0` or `console` i
 A profile is a named set of settings for a tab. There is one at the start, `default`. Change it under **Menu**, then
 **Sessions & Preferences**. The arrows move, `Enter` changes a setting, and `Esc` goes back. In the first row the left
 and right arrows change the profile, and `Enter` opens the page for font and size.
+
+A value between `‹` and `›` is changed by these: a click or a tap on `‹` goes one back, on `›` one on, as the left and
+right arrow keys do in that row. A click on the name or the value itself only chooses the row; in the first row,
+**Profile**, it opens the page for font and size, as `Enter` does.
 
 The same works in Root. In the console or a tab, write `xiu` in front, and quotes around a value of several words, as in
 `xiu profile set work font "DejaVu Sans Mono"`:
@@ -433,6 +441,13 @@ settings, it lies on them. What a panel was opened from stays under it, greyed, 
 `Esc` or the cross always goes exactly one step back, however a panel was opened: from **Keyboard** to the settings,
 from the settings or **Help** to the menu they were opened from, from the menu to the text. A panel that a command or a
 key shortcut opened, with no menu before it, goes back to the text. A click beside everything closes all of it at once.
+
+A click into another program or `Alt+Tab` closes nothing: menus, settings, questions, the search and the address line
+are there when you come back, on the same row and with what you typed. The click that brings the window to the front
+does nothing else to them; the next one counts. Only the symbols that minimise, maximise and close, the strip and the
+edges of the window take the first click too. Close what is open before you drop a file on a tab. A question whether a
+program may have the keys still ends after half a minute.
+
 Where the window is too small for a panel, the panel takes the room there is and its lines scroll. The page that
 `xiu menu` shows in Root is text in the terminal, and stays so.
 
@@ -473,7 +488,8 @@ something or to let a profile start something else, `Enter` alone means no.
 | double click, triple click | select a word, a line |
 | `Alt` and drag | select a rectangle |
 | `Shift` and click | extend the selection |
-| right click | menu: copy, paste, select all, find, row times, clear, and what fits the link under the mouse |
+| right click | menu: copy, paste, select all, find, row times, clear, what fits the link under the mouse, and **Menu**, the menu of the window; in Root the menu of the window at once |
+| `Shift` and right click | gives the click to a program that takes the mouse |
 | right click a tab in the row | its menu: address and state, rename, close, new tab |
 | rest on a tab in the row | shows its address and its state |
 | rest on a menu row with `›` | its submenu opens after a moment; a click opens it at once |
@@ -486,7 +502,10 @@ something or to let a profile start something else, `Enter` alone means no.
 | `Ctrl` and click | open a link |
 | `Ctrl` and wheel, `Ctrl` and drag | bring the text nearer, and turn it in space; `Ctrl+Shift+0` puts it flat again |
 
-Some programs take the mouse for themselves. Hold `Shift` to select or scroll all the same.
+Some programs take the mouse for themselves, such as `vim` or `mc`. Hold `Shift` to select or scroll all the same. The
+right click stays Xiu's: it opens the menu there too, and the program hears nothing of it. With `Shift` the program has
+it. To turn that round, set **Right click** under **Sessions & Preferences** to **To the program**, or give the command
+`right-click program`: then a right click goes to the program, and `Shift` and right click opens the menu.
 
 ## Copy and paste
 

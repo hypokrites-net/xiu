@@ -390,6 +390,14 @@ impl Labels<'_> {
                 self.palette.mark,
             );
         }
+        // An arrow that leads nowhere stays, quiet. The others are in the text of their rows.
+        for pair in layout.arrows.iter().flatten() {
+            for (arrow, shape) in pair.iter().zip(["‹", "›"]) {
+                if !arrow.on {
+                    self.label(arrow.glyph, shape, Face::Regular, self.palette.dim);
+                }
+            }
+        }
         for ((item, row), lines) in menu.items[layout.first_item..]
             .iter()
             .zip(&layout.rows)

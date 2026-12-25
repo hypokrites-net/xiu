@@ -142,9 +142,20 @@ impl KeyboardPage {
         panel.state.menu.items.iter().position(|row| row.id == id)
     }
 
-    /// As a click on the row.
+    /// As Enter on the row.
     pub fn press_row(&mut self, shell: &mut Shell, id: &str) -> bool {
-        self.clicked = self.row(id);
+        let Some(row) = self.row(id) else {
+            return false;
+        };
+        if !self.sync(shell) {
+            self.enter_row(shell, row);
+        }
+        true
+    }
+
+    /// As a click on `‹` of the row, or on `›`, which is more.
+    pub fn press_arrow(&mut self, shell: &mut Shell, id: &str, more: bool) -> bool {
+        self.clicked = self.row(id).map(|row| Choice::Arrow(row, more));
         let found = self.clicked.is_some();
         if found {
             self.click(shell);

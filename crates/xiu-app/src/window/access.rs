@@ -78,6 +78,8 @@ pub(crate) enum Key {
     /// The line that is edited in a panel of the preferences, and a row of it.
     Editor(Stage),
     Row(Stage, &'static str),
+    /// `‹` of a row, or `›`, which is more.
+    Arrow(Stage, &'static str, bool),
     Offer(Choice),
 }
 

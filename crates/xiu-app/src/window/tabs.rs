@@ -335,6 +335,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             let notice = "Could not save the place of the row of tabs";
             self.keyboard.root_notice(&[notice.into()]);
         }
+        if let Some(to) = shell.take_right_click_change()
+            && let Err(e) = self.store.save_right_click(to)
+        {
+            log::warn!("cannot save whose a right click is: {e}");
+            let notice = "Could not save the setting of the right click";
+            self.keyboard.root_notice(&[notice.into()]);
+        }
         // A shell that was not told what this Xiu has for the row has no setting of it.
         let (plugins, colours) = shell.row();
         if !colours.is_empty() {

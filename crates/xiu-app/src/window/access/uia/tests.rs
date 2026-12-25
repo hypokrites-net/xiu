@@ -553,7 +553,7 @@ fn each_role_has_its_type_its_patterns_and_its_properties() {
     assert_eq!(looks(&item), (id::MENU_ITEM, "Invoke".into()));
     has(&item, id::ACCELERATOR, Value::Text("Ctrl+Shift+F".into()));
     has(&item, id::POSITION, Value::Int(4));
-    has(&item, id::SET_SIZE, Value::Int(7));
+    has(&item, id::SET_SIZE, Value::Int(8));
     let switch = find(&menu, "Row times");
     assert_eq!(looks(&switch), (id::MENU_ITEM, "Toggle".into()));
     has(&switch, id::TOGGLE_STATE, Value::Int(0));

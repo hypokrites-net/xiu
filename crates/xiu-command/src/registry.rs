@@ -177,6 +177,7 @@ pub fn complete(
             ["scene"] => choices.push("reset"),
             ["row"] => choices.extend(crate::builtin::ROW_VERBS),
             ["opacity"] => choices.extend(crate::builtin::OPACITY_VERBS),
+            ["right-click"] => choices.extend(["menu", "program"]),
             ["opacity", "cells" | "blur"] => choices.extend(["on", "off"]),
             ["scheme", "set"] => {
                 choices.push("none");

@@ -118,6 +118,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     self.keyboard.page.go_to_row(id)
                 })
             }
+            (Key::Arrow(stage, id, more), Action::Press)
+                if page && self.keyboard.page.stage() == Some(stage) =>
+            {
+                let Some(shell) = &mut self.shell else {
+                    return Step::Nothing;
+                };
+                done(self.keyboard.page.press_arrow(shell, id, more))
+            }
             (Key::Editor(stage), Action::Focus | Action::SetValue(_))
                 if page && self.keyboard.page.stage() == Some(stage) && !self.composing =>
             {

@@ -11,6 +11,7 @@ fn terminal_menu(
     link: Option<ViewerAction>,
     times: bool,
     clipboard: bool,
+    window: Menu,
 ) -> Menu {
     let item = |id, label: &'static str, action| MenuItem::new(id, label, Scope::Tab, action);
     let mut copy = item("xiu.copy", "Copy", Action::Copy);
@@ -65,6 +66,9 @@ fn terminal_menu(
         );
     }
     items.push(item("xiu.clear", "Clear", Action::Clear));
+    let mut leads = MenuItem::new("xiu.menu", "Menu", Scope::Window, Action::Submenu);
+    leads.children = window.items;
+    items.push(leads);
     // Enter without navigation must never paste or grant permission.
     Menu::new(
         Identity::Menu,
@@ -146,6 +150,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             action,
             self.surfaces.times.is_some(),
             tab.osc52(),
+            self.window_menu(),
         );
         menu.at = Some((at.0 as u32, at.1 as u32));
         if exclusive && let Some(row) = menu.items.iter_mut().find(|i| i.action == Action::Find) {
@@ -369,7 +374,11 @@ mod tests {
             ViewerAction::Open(String::new()),
             ViewerAction::Reveal(String::new()),
         ] {
-            for item in terminal_menu(true, true, Some(link), false, false).items {
+            let menu = terminal_menu(true, true, Some(link), false, false, menu::window_menu());
+            let (last, items) = menu.items.split_last().unwrap();
+            assert_eq!((last.id, last.action), ("xiu.menu", Action::Submenu));
+            assert_eq!(last.children, menu::window_menu().items);
+            for item in items {
                 let command = match item.id {
                     "xiu.copy" => "copy",
                     "xiu.paste" => "paste",
@@ -446,17 +455,19 @@ mod tests {
 
     #[test]
     fn terminal_actions_default_to_selection_and_hide_unavailable_capabilities() {
-        let mut menu = terminal_menu(false, false, None, false, false);
+        let window = menu::window_menu;
+        let mut menu = terminal_menu(false, false, None, false, false, window());
         for i in 0..2 {
             assert_eq!(menu::activate(&mut menu, i), MenuOutcome::Stay);
         }
         assert_eq!(menu.items[menu.focus].action, Action::SelectAll);
-        assert!(menu.items.iter().all(|i| i.scope == Scope::Tab));
+        let own = &menu.items[..menu.items.len() - 1];
+        assert!(own.iter().all(|i| i.scope == Scope::Tab));
         assert!(!menu.items.iter().any(|i| matches!(
             i.action,
             Action::OpenLink | Action::RevealLink | Action::ToggleClipboard
         )));
-        let menu = terminal_menu(true, true, None, true, true);
+        let menu = terminal_menu(true, true, None, true, true, window());
         assert_eq!(menu.items[menu.focus].action, Action::Copy);
         assert!(
             menu.items

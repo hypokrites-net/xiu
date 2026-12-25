@@ -385,7 +385,13 @@ impl Keyboard {
     }
 
     pub fn focus_lost(&mut self, modifiers: &mut ModifiersState) {
-        self.dismiss();
+        if self.page.active() {
+            // The page is there on the way back, with what it tells.
+            self.release();
+            self.page.let_go();
+        } else {
+            self.dismiss();
+        }
         *modifiers = ModifiersState::empty();
         // Windows rereads the toggle on every edge. On Unix, the next cased
         // letter supplies a fresh observation; unknown caps behaves as off.
@@ -1116,14 +1122,14 @@ mod tests {
     }
 
     #[test]
-    fn focus_loss_dismisses_the_keyboard_page_and_releases_its_capture() {
+    fn focus_loss_keeps_the_keyboard_page_and_releases_its_capture() {
         let mut kb = Keyboard::default();
         kb.menu();
         kb.term.keyboard_command(0, "keyscan");
         assert!(kb.page.active());
         assert_eq!(kb.term.keyboard_activity(0), Activity::Scan);
         kb.focus_lost(&mut ModifiersState::empty());
-        assert!(!kb.page.active());
+        assert!(kb.page.active());
         assert_eq!(kb.term.keyboard_activity(1), Activity::Idle);
     }
 

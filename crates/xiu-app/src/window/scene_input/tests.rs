@@ -538,6 +538,8 @@ fn right_and_middle_report_before_local_actions_unless_shift_takes_them() {
     let h = Harness::new(Kind::Linux);
     let mut x = window(h.tab);
     x.set_modifiers(ModifiersState::empty());
+    let shell = x.shell.as_mut().unwrap();
+    shell.set_right_click(controls::RightClick::Program);
     x.clipboard.primary = Some("primary".into());
     x.clipboard.writes = Some(vec!["regular".into()]);
     let shown = turned();
@@ -573,6 +575,140 @@ fn right_and_middle_report_before_local_actions_unless_shift_takes_them() {
     press_at(&mut x, shown, at, MouseButton::Middle);
     x.surfaces.tabs.as_mut().unwrap().ime_commit("fence");
     assert_eq!(recv(&h.writes), b"fence", "no fallback to CLIPBOARD");
+}
+
+#[test]
+fn a_right_click_opens_the_menu_over_a_program_that_takes_the_mouse_and_shift_gives_it_away() {
+    // Clicks alone, with drags, and every motion, in cells and in pixels.
+    for modes in ["1000;1006", "1002;1006", "1003;1006", "1002;1016"] {
+        let h = Harness::new(Kind::Linux);
+        let mut x = window(h.tab);
+        x.set_modifiers(ModifiersState::empty());
+        let shown = frame(Pose::FLAT);
+        let at = cell(shown, 2, 4);
+        let state = x.surfaces.tabs.as_ref().unwrap().state.clone();
+        state.with(|s| {
+            let link = "\x1b[3;1H\x1b]8;;https://h.test/a\x07some words\x1b]8;;\x07";
+            s.term.advance(link.as_bytes());
+            s.term.advance(format!("\x1b[?{modes}h").as_bytes());
+        });
+        finish(&mut x, FrameOutcome::Presented);
+        send(&mut x, shown, moved(at));
+        if modes.starts_with("1003") {
+            assert!(recv(&h.writes).starts_with(b"\x1b[<35;"));
+        }
+        let fence = |x: &mut Xiu<()>| {
+            x.surfaces.tabs.as_mut().unwrap().ime_commit("fence");
+            assert_eq!(recv(&h.writes), b"fence", "{modes}: nothing before it");
+        };
+        let right = |state| named_button(MouseButton::Right, state);
+        send(&mut x, shown, right(ElementState::Pressed));
+        assert_eq!(x.surfaces.owner(), Some(Owner::Menu), "{modes}");
+        let menu = x.surfaces.widget().unwrap();
+        assert_eq!(menu.at, Some((at.0 as u32, at.1 as u32)));
+        // The link under the mouse is offered here too.
+        assert!(menu.items.iter().any(|i| i.id == "xiu.open"), "{modes}");
+        send(&mut x, shown, right(ElementState::Released));
+        x.answer_widget(1, MenuOutcome::Back);
+        // Closed between the press and the release, the release is nobody's either.
+        send(&mut x, shown, right(ElementState::Pressed));
+        x.answer_widget(1, MenuOutcome::Back);
+        send(&mut x, shown, right(ElementState::Released));
+        fence(&mut x);
+        // With Shift the program has all of it, also when Shift is let go first, as a plain click.
+        for early in [false, true] {
+            x.set_modifiers(ModifiersState::SHIFT);
+            send(&mut x, shown, right(ElementState::Pressed));
+            assert!(x.surfaces.owner().is_none(), "{modes}");
+            if early {
+                x.set_modifiers(ModifiersState::empty());
+            }
+            send(&mut x, shown, right(ElementState::Released));
+            for end in ["M", "m"] {
+                let told = String::from_utf8(recv(&h.writes)).unwrap();
+                assert!(told.starts_with("\x1b[<2;"), "{modes}: {told:?}");
+                assert!(told.ends_with(end), "{modes}: {told:?}");
+            }
+            assert!(x.surfaces.owner().is_none(), "{modes}");
+        }
+        // The same button is let go when something ends the press.
+        x.set_modifiers(ModifiersState::SHIFT);
+        send(&mut x, shown, right(ElementState::Pressed));
+        x.cancel_pointer();
+        for _ in 0..2 {
+            assert!(recv(&h.writes).starts_with(b"\x1b[<2;"), "{modes}");
+        }
+        send(&mut x, shown, right(ElementState::Released));
+        x.set_modifiers(ModifiersState::empty());
+        // While the program holds the left button, a right one is neither its nor a menu.
+        send(&mut x, shown, button(ElementState::Pressed));
+        assert!(recv(&h.writes).starts_with(b"\x1b[<0;"));
+        send(&mut x, shown, right(ElementState::Pressed));
+        send(&mut x, shown, right(ElementState::Released));
+        assert!(x.surfaces.owner().is_none(), "{modes}");
+        fence(&mut x);
+        send(&mut x, shown, button(ElementState::Released));
+        assert!(recv(&h.writes).starts_with(b"\x1b[<0;"));
+        // The other buttons are the program's as before.
+        send(
+            &mut x,
+            shown,
+            named_button(MouseButton::Middle, ElementState::Pressed),
+        );
+        assert!(recv(&h.writes).starts_with(b"\x1b[<1;"));
+    }
+}
+
+#[test]
+fn whose_a_right_click_is_is_kept_once_somebody_chose() {
+    use controls::RightClick::{Menu, Program};
+    let mut x = window(Harness::new(Kind::Linux).tab);
+    x.sync_surfaces();
+    assert_eq!(x.store.load_right_click().unwrap(), None);
+    for to in [Program, Menu] {
+        x.shell.as_mut().unwrap().choose_right_click(to);
+        x.sync_surfaces();
+        assert_eq!(x.store.load_right_click().unwrap(), Some(to));
+    }
+}
+
+#[test]
+fn the_menu_of_the_text_leads_to_the_menu_of_the_window_which_root_has_at_once() {
+    let mut x = window(Harness::new(Kind::Linux).tab);
+    x.set_modifiers(ModifiersState::empty());
+    let shown = frame(Pose::FLAT);
+    let at = cell(shown, 2, 4);
+    for id in ["xiu.sessions", "xiu.root", "xiu.help", "xiu.sessions.new"] {
+        press_at(&mut x, shown, at, MouseButton::Right);
+        let menu = x.surfaces.widget_mut().unwrap();
+        let last = menu.items.len() - 1;
+        assert_eq!(menu::activate(menu, last), MenuOutcome::Stay);
+        let menu = x.surfaces.widget_mut().unwrap();
+        let row = menu.items.iter().position(|i| i.id == id).unwrap();
+        let outcome = menu::activate(menu, row);
+        let choice = x.window_choice(outcome);
+        match id {
+            "xiu.sessions" => {
+                assert_eq!(choice, None);
+                x.answer_widget(1, outcome);
+                assert!(x.keyboard.page.in_preferences());
+                x.keyboard.dismiss();
+                x.sync_surfaces();
+            }
+            "xiu.root" => assert_eq!(choice, Some(menu::Action::Root)),
+            "xiu.help" => {
+                assert_eq!(choice, Some(menu::Action::Help));
+                assert_eq!(x.surfaces.widget().unwrap().depth(), 2);
+                x.surfaces.menu = None;
+            }
+            _ => assert_eq!(choice, Some(menu::Action::NewTab)),
+        }
+        assert!(x.surfaces.owner().is_none(), "{id}");
+    }
+    x.switch_root();
+    finish(&mut x, FrameOutcome::Presented);
+    press_at(&mut x, shown, at, MouseButton::Right);
+    assert_eq!(x.surfaces.widget(), Some(&x.window_menu()));
 }
 
 #[test]
@@ -905,6 +1041,8 @@ fn x10_then_normal_then_button_then_any_motion_reach_only_the_requested_reports(
     let h = Harness::new(Kind::Linux);
     let mut x = window(h.tab);
     x.set_modifiers(ModifiersState::empty());
+    let shell = x.shell.as_mut().unwrap();
+    shell.set_right_click(controls::RightClick::Program);
     let shown = turned();
     let tab = x.surfaces.tabs.as_ref().unwrap().state.clone();
     tab.with(|s| s.term.advance(b"\x1b[?9h"));

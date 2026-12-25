@@ -5,6 +5,15 @@
 - The row of tabs belongs to the window: it stays and works while the text is hidden, a page ends where it begins, and
   Xiu starts with the shell hidden (`λ`, the circle, `F13` or `` Ctrl+Shift+` `` bring it up; the setting `shell = "on"`
   starts with it). The console is tab 0 in commands, and the title of what is in front stands in the window's first line.
+- In the settings a click or a tap on `‹` is one step less and on `›` one step more; before, every click was one more.
+  The opacity stops at 30 % and at 100 % instead of going round, and an arrow that leads nowhere is drawn quiet. A click
+  on the name or the value changes nothing any more. The panel keeps its width and its place while a value in it
+  changes.
+- Menus, settings, questions, the search and the address line stay open when you go to another program, with the row and
+  the text you were at. The click that brings the window back to the front does nothing else to them.
+- A right click opens Xiu's menu also over a program that takes the mouse, such as `vim` or `mc`; with `Shift` it is the
+  program's. **Right click** in the settings, or the new command `right-click program`, turns that round. The menu of
+  the text ends in **Menu**, the menu of the window, and in Root a right click opens that one.
 - A version has four numbers now, `MAJOR.MINOR.SUB.REVISION`, and a letter for an alpha: an odd third number is a build in
   development, an even one a release, and the fourth counts the builds. `1.0.1.8a` is one after 1.0.0a.
 - The window has a console of its own, your shell without a tab: `λ` at the left of the row or `Ctrl+Alt+Home` goes

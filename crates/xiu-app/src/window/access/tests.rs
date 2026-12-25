@@ -563,6 +563,7 @@ fn a_terminals_menu_says_what_is_on_and_why_a_command_is_not_there() {
     Switch "Row times" off +press +focus
     Switch "OSC 52 clipboard writes" off +press +focus
     MenuItem "Clear" +press +focus
+    MenuItem "Menu" opens +press +focus
 "#;
     same(&mut x, &[BEHIND, TABS_BEHIND, under, NEW_BEHIND, menu]);
     assert_eq!(ask(&mut x, Role::Switch, "Row times", Action::Press), "");
@@ -612,29 +613,59 @@ fn preferences_are_names_and_values_and_the_editor_is_a_field() {
     x.open_preferences();
     let page = r#"  Page "Sessions & Preferences"
     >Setting "Profile" = "default" +press +focus
+      Button "Profile, previous" disabled
+      Button "Profile, next" disabled
     Setting "Name" = "default" +press +focus
     Setting "Session URL" = "shell://" +press +focus
     Setting "Program" = "Standard shell" +press +focus
     Setting "Starting folder" = "Home" +press +focus
     Setting "Keyboard layout" = "System" +press +focus
+      Button "Keyboard layout, previous" +press
+      Button "Keyboard layout, next" +press
     Setting "Colour scheme" = "Window" +press +focus
+      Button "Colour scheme, previous" +press
+      Button "Colour scheme, next" +press
     Setting "See-through" = "100 % (solid)" +press +focus
     Setting "Scrollback" = "10000 rows" +press +focus
     Switch "Bell" on +press +focus
     Setting "Default profile" = "default" +press +focus
     Setting "Startup tabs" = "None" +press +focus
     Setting "Row of tabs" = "bottom" unseen +press +focus
+      Button "Row of tabs, previous" unseen +press
+      Button "Row of tabs, next" unseen +press
+    Setting "Right click" = "Menu" unseen +press +focus
+      Button "Right click, previous" unseen +press
+      Button "Right click, next" unseen +press
     Setting "Keyboard" = "Layout chart and key scanner" unseen +press +focus
     Button "New profile…" unseen +press +focus
     Button "Delete default…" unseen +press +focus
     Button "Done" unseen +press +focus
 "#;
     same(&mut x, &[CLICKED, TABS_BEHIND, page, NEW_BEHIND]);
+    // A reader goes both ways, and an arrow that leads nowhere is off.
+    ask(&mut x, Role::Setting, "See-through", Action::Press);
+    show(&mut x);
+    let opacity = |x: &Ui| node(x, Role::Setting, "Opacity").value.unwrap();
+    let more = node(&x, Role::Button, "Opacity, more").allows;
+    assert!(!more.has(Action::Press.kind()));
+    for (name, value) in [
+        ("Opacity, less", "95 %"),
+        ("Opacity, less", "90 %"),
+        ("Opacity, more", "95 %"),
+    ] {
+        ask(&mut x, Role::Button, name, Action::Press);
+        show(&mut x);
+        assert_eq!(opacity(&x), value);
+    }
+    press(&mut x, "Escape", NONE);
+    press(&mut x, "Home", NONE);
     press(&mut x, "Enter", NONE);
     press(&mut x, "ArrowDown", NONE);
     let page = r#"  Page "Font & size"
     Message "Enter changes a setting   ·   Esc goes back"
     Setting "Profile" = "default" +press +focus
+      Button "Profile, previous" disabled
+      Button "Profile, next" disabled
     >Setting "Font" = "Automatic" +press +focus
     Setting "Size" = "16 px (default)" +press +focus
     Setting "Line height" = "130%" +press +focus
@@ -1021,6 +1052,13 @@ fn an_action_does_what_the_keys_do() {
             Role::MenuItem,
             "Clear",
             Press,
+            &[("End", NONE), ("ArrowUp", NONE), ("Enter", NONE)],
+        ),
+        (
+            context,
+            Role::MenuItem,
+            "Menu",
+            Press,
             &[("End", NONE), ("Enter", NONE)],
         ),
         (
@@ -1393,9 +1431,25 @@ fn every_place_is_the_drawn_one_at_each_scale() {
                 if let Key::Item(..) | Key::Row(..) = is.key(n.id).unwrap().0
                     && n.area.is_some()
                 {
-                    assert_eq!(is.hit(mid(n)), Some(n.id));
+                    // An arrow of the row may be there: it is in the row, where a click on it is one.
+                    let over = is.get(is.hit(mid(n)).unwrap()).unwrap();
+                    assert!(
+                        over.id == n.id || over.parent == Some(n.id),
+                        "{}",
+                        over.name
+                    );
                     assert_eq!(menu::hit(layout, mid(n)), Some(layout.first_item + rows));
                     rows += 1;
+                }
+                if let Key::Arrow(_, id, more) = is.key(n.id).unwrap().0
+                    && n.area.is_some()
+                {
+                    let at = mid(n);
+                    let row = menu::hit(layout, at).unwrap();
+                    assert_eq!(is.hit(at), Some(n.id));
+                    assert_eq!(layout.arrow(row, at), Some(more), "{id}");
+                    let ((l, t), (r, b)) = n.area.unwrap();
+                    assert!(r - l >= 24. * scale && b - t >= 24. * scale, "{id}");
                 }
             }
             assert_eq!(rows, layout.rows.len());

@@ -12,6 +12,9 @@ use xiu_core::text::str_width;
 use xiu_pty::lifecycle::Kind;
 use xiu_render::menu_layout;
 
+#[path = "raise_tests.rs"]
+mod raise_tests;
+
 type Ui = Xiu<()>;
 
 const SCALES: [f64; 3] = [1., 1.5, 2.];
@@ -102,6 +105,25 @@ fn check(menu: &Menu, top: &Layout, viewport: (u32, u32), cell: CellSize, what: 
                 lines.len() as u32 * cell.height <= rect.height,
                 "{what}: {lines:?} is higher than its row"
             );
+            if let Some(pair) = place.arrows(place.first_item + i) {
+                // The name, the value and what follows each end in the mark where they are cut,
+                // and both arrows are there.
+                let drawn: Vec<char> = lines[0].chars().collect();
+                let [less, more] =
+                    pair.map(|a| ((a.glyph.x - rect.x - inset) / cell.width) as usize);
+                let part = |range: &[char]| [range.iter().collect::<String>().trim().to_owned()];
+                let label = item.row_label();
+                let (_, after) = label.rsplit_once('›').unwrap();
+                let value = item.spoken.value.as_deref().unwrap();
+                assert!(whole_or_marked(&part(&drawn[..less]), item.name()));
+                assert!(whole_or_marked(&part(&drawn[less + 1..more]), value));
+                let rest = part(&drawn[more + 1..]);
+                assert!(rest[0].is_empty() || whole_or_marked(&rest, after));
+                for arrow in pair {
+                    assert!(inside(*rect, arrow.glyph) && inside(*rect, arrow.target));
+                }
+                continue;
+            }
             assert!(
                 whole_or_marked(lines, &item.row_label()),
                 "{what}: {lines:?} of {:?}",
@@ -238,10 +260,12 @@ fn every_row_of_every_menu_is_reached_by_keys_and_by_the_pointer_at_each_size() 
     }
     let menus: [(&str, usize, Make); 6] = [
         ("the window's menu", 7, Box::new(|| x.window_menu())),
-        ("the menu of a right click", 8, {
+        ("the menu of a right click", 15, {
             let link = link.clone();
+            let x = &x;
             Box::new(move || {
-                let mut menu = terminal_menu(true, true, link.clone(), false, false);
+                let window = x.window_menu();
+                let mut menu = terminal_menu(true, true, link.clone(), false, false, window);
                 menu.at = Some((400, 300));
                 menu
             })
@@ -250,7 +274,7 @@ fn every_row_of_every_menu_is_reached_by_keys_and_by_the_pointer_at_each_size() 
             "the menu of a right click on an ended tab",
             4,
             Box::new(|| {
-                let mut menu = terminal_menu(false, false, None, true, false);
+                let mut menu = terminal_menu(false, false, None, true, false, x.window_menu());
                 menu.at = Some((30, 4000));
                 menu
             }),

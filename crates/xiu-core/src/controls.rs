@@ -384,6 +384,46 @@ impl RowAt {
     }
 }
 
+/// What a right click on the text does while the program in front takes the mouse. `Shift` with
+/// it does the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RightClick {
+    #[default]
+    Menu,
+    Program,
+}
+
+impl RightClick {
+    pub const ALL: [Self; 2] = [Self::Menu, Self::Program];
+
+    /// As a person writes it and as it is kept.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Menu => "menu",
+            Self::Program => "program",
+        }
+    }
+
+    /// As the settings show it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Menu => "Menu",
+            Self::Program => "To the program",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|to| to.name() == name)
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Menu => Self::Program,
+            Self::Program => Self::Menu,
+        }
+    }
+}
+
 /// A place in the window that the keys can stand on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {

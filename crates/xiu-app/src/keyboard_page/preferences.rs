@@ -1,6 +1,6 @@
 //! The keyboard and the pointer share one preferences controller.
 //! Only a presented frame can publish new pointer targets.
-use super::{KeyboardPage, Page};
+use super::{Choice, KeyboardPage, Page};
 use crate::keyboard::Stroke;
 use winit::keyboard::ModifiersState;
 use xiu_core::frame::FrameOutcome;
@@ -201,22 +201,86 @@ impl KeyboardPage {
             return;
         }
         self.sync(shell);
-        let Some(index) = self.clicked.take() else {
-            return;
-        };
+        let clicked = self.clicked.take();
+        self.keep_rows();
         let state = &mut self.panel.as_mut().unwrap().state;
-        if index == usize::MAX {
-            // The cross is Esc by the pointer: one step back.
-            let answer = menu::key_in(&mut state.menu, MenuKey::Escape, None);
-            self.act(shell, answer, false);
-            return;
+        match clicked {
+            Some(Choice::Close) => {
+                // The cross is Esc by the pointer: one step back.
+                let answer = menu::key_in(&mut state.menu, MenuKey::Escape, None);
+                self.act(shell, answer, false);
+            }
+            Some(Choice::Arrow(index, more)) => self.step(shell, index, more),
+            Some(Choice::Item(index)) => {
+                // The arrows change a value, and a click beside them only chooses the row. The
+                // first row has a panel of its own behind it, which opens as with Enter.
+                let chooses = state.menu.items.get(index).is_some_and(|row| {
+                    row.arrows.is_some() && row.action != Action::Preference(Field::Details)
+                });
+                if chooses {
+                    state.menu.focus = index;
+                } else {
+                    self.enter_row(shell, index);
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// As Enter on the row.
+    pub(super) fn enter_row(&mut self, shell: &mut Shell, index: usize) {
+        let state = &mut self.panel.as_mut().unwrap().state;
         if index == 0 && state.editor().is_some() {
             state.menu.focus = 0;
             return;
         }
         let answer = menu::activate(&mut state.menu, index);
         self.act(shell, answer, false);
+    }
+
+    /// The rows stay where they were shown, whichever of them has the focus.
+    fn keep_rows(&mut self) {
+        if let Some(panel) = &mut self.panel
+            && let Some(shown) = &panel.presented
+        {
+            panel.state.menu.top = Some(shown.first_item);
+        }
+    }
+
+    /// One less or one more in a row with arrows.
+    fn step(&mut self, shell: &mut Shell, index: usize, more: bool) {
+        let shape = |state: &Preferences| {
+            let menu = &state.menu;
+            let rows: Vec<_> = menu.items.iter().map(|row| row.id).collect();
+            (state.stage(), menu.title_lines.clone(), rows)
+        };
+        self.keep_rows();
+        let panel = self.panel.as_mut().unwrap();
+        let before = shape(&panel.state);
+        let shown = panel.presented.take();
+        self.invalidate();
+        let panel = self.panel.as_mut().unwrap();
+        panel.state.step(shell, index, more);
+        // Such a step moves nothing, so the next click counts before this one is drawn.
+        panel.presented = shown.filter(|_| shape(&panel.state) == before);
+    }
+
+    /// Whether the mouse is over an arrow that leads anywhere.
+    pub fn over_arrow(&self) -> bool {
+        let Some(panel) = self.panel.as_ref().filter(|_| self.in_preferences()) else {
+            return false;
+        };
+        let (Some(at), Some(layout)) = (self.mouse, &panel.presented) else {
+            return false;
+        };
+        let Some(menu::Spot::Row(0, row)) = menu::spot(layout, at) else {
+            return false;
+        };
+        let items = &panel.state.menu.items;
+        let arrows = items.get(row).and_then(|item| item.arrows.as_ref());
+        arrows
+            .zip(layout.arrow(row, at))
+            .is_some_and(|(arrows, more)| arrows.leads(more))
     }
 
     pub fn input(&mut self, shell: &mut Shell, key: &Stroke, now: u64) {
@@ -251,31 +315,17 @@ impl KeyboardPage {
                 return;
             }
         }
-        let Some(mut nav) = key.menu_key(now) else {
+        let Some(nav) = key.menu_key(now) else {
             return;
         };
-        if matches!(nav, MenuKey::Left | MenuKey::Right) {
-            match state.menu.items[state.menu.focus].action {
-                Action::Preference(Field::Details) => {
-                    state.cycle_profile(shell, name == "ArrowLeft");
-                    self.invalidate();
-                    return;
-                }
-                Action::Preference(
-                    Field::Profile
-                    | Field::Layout
-                    | Field::Scheme
-                    | Field::Tabs
-                    | Field::Opacity
-                    | Field::ProfileOpacity,
-                ) => {
-                    nav = MenuKey::Enter;
-                }
-                _ => {}
-            }
+        let focus = state.menu.focus;
+        if matches!(nav, MenuKey::Left | MenuKey::Right) && state.menu.items[focus].arrows.is_some()
+        {
+            self.step(shell, focus, nav == MenuKey::Right);
+            return;
         }
         let answer = menu::key_in(&mut state.menu, nav, panel.presented.as_ref());
-        self.act(shell, answer, name == "ArrowLeft");
+        self.act(shell, answer, false);
     }
 }
 

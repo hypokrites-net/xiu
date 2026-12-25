@@ -67,7 +67,7 @@ fn a_setting_is_read_as_its_name_and_value_without_the_padding() {
         }
         assert_eq!(n, count);
     };
-    check(&ui, 14);
+    check(&ui, 15);
     let rows = &ui.prefs.menu.items;
     assert_eq!(rows[5].spoken.value.as_deref(), Some("System"));
     assert_eq!(rows[9].spoken.checked, Some(true));
@@ -97,7 +97,7 @@ fn keyboard_traverses_the_sections_and_escapes_one_level_at_a_time() {
     assert_eq!(ui.prefs.menu.focus, 0);
     for field in [
         Details, Name, Url, Program, Folder, Layout, Scheme, Ground, Scrollback, Bell, Default,
-        Startup, Tabs, Keyboard, New, Delete, Done,
+        Startup, Tabs, RightClick, Keyboard, New, Delete, Done,
     ] {
         let menu = &ui.prefs.menu;
         assert_eq!(menu.items[menu.focus].action, Action::Preference(field));
@@ -264,36 +264,60 @@ fn the_see_through_panel_changes_the_window_and_one_profile_and_says_why_not() {
     ui.choose(Ground, false);
     assert_ne!(ui.prefs.stage(), main);
     assert_eq!(ui.shell.take_opacity_change(), None);
-    // Left is less, Right is more, and past an end it goes on at the other
+    // Left is less, Right is more, and it stops at both ends, by the arrows and by Enter
+    let arrows = |ui: &Screen, row: usize| {
+        let arrows = ui.prefs.menu.items[row].arrows.as_ref().unwrap();
+        assert!(arrows.ordered);
+        (arrows.less, arrows.more)
+    };
+    assert_eq!(arrows(&ui, 0), (true, false));
+    assert_eq!(ui.press(MenuKey::Enter), Flow::Stay);
+    assert!(ui.prefs.step(&mut ui.shell, 0, true));
+    assert_eq!(value(&ui, Opacity), "100 % (solid)");
+    assert_eq!(ui.shell.take_opacity_change(), None, "nothing to keep");
+    for _ in 0..20 {
+        assert!(ui.prefs.step(&mut ui.shell, 0, false));
+    }
+    assert_eq!(value(&ui, Opacity), "30 %");
+    assert_eq!(arrows(&ui, 0), (false, true));
     ui.choose(Opacity, true);
-    ui.choose(Opacity, true);
-    assert_eq!(value(&ui, Opacity), "90 %");
-    ui.choose(Opacity, false);
+    assert_eq!(value(&ui, Opacity), "30 %");
+    for _ in 0..13 {
+        ui.choose(Opacity, false);
+        assert!(arrows(&ui, 0).0);
+    }
     assert_eq!(value(&ui, Opacity), "95 %");
+    assert_eq!(arrows(&ui, 0), (true, true));
     ui.choose(Cells, false);
     ui.choose(Blur, false);
     assert_eq!(
         ui.shell.take_opacity_change().as_deref(),
         Some("95 cells blur")
     );
-    ui.choose(Opacity, false);
-    ui.choose(Opacity, false);
-    assert_eq!(value(&ui, Opacity), "30 %");
-    ui.choose(Opacity, true);
-    assert_eq!(value(&ui, Opacity), "100 % (solid)");
-    // the profile follows the window until it has a value of its own
+    // the profile follows the window until it has a value of its own: that stands beyond 100 %
     assert_eq!(value(&ui, ProfileOpacity), "Window");
+    assert_eq!(arrows(&ui, 1), (true, false));
     for (reverse, expected, kept) in [
+        (false, "Window", None),
         (true, "100 % (solid)", Some(100)),
         (true, "95 %", Some(95)),
         (false, "100 % (solid)", Some(100)),
         (false, "Window", None),
-        (false, "30 %", Some(30)),
+        (false, "Window", None),
     ] {
         ui.choose(ProfileOpacity, reverse);
         assert_eq!(value(&ui, ProfileOpacity), expected);
         assert_eq!(ui.shell.profiles().get("default").unwrap().opacity, kept);
     }
+    for _ in 0..20 {
+        ui.choose(ProfileOpacity, true);
+    }
+    assert_eq!(value(&ui, ProfileOpacity), "30 %");
+    assert_eq!(arrows(&ui, 1), (false, true));
+    for _ in 0..15 {
+        ui.choose(ProfileOpacity, false);
+    }
+    assert_eq!(value(&ui, ProfileOpacity), "Window");
     // what the system does not do is said, and follows it while the panel is open
     assert!(ui.prefs.menu.title_lines[1].contains("Left and Right"));
     ui.shell
@@ -306,13 +330,155 @@ fn the_see_through_panel_changes_the_window_and_one_profile_and_says_why_not() {
     assert_eq!(value(&ui, Blur), "On   ·   not here");
     ui.press(MenuKey::Escape);
     assert_eq!(ui.prefs.stage(), main);
-    assert_eq!(value(&ui, Ground), "30 %");
+    assert_eq!(value(&ui, Ground), "95 %");
     // what the command asks to know whether a reason is due
     for (value, asked) in [("100", false), ("60", true), ("-", false)] {
         let args = ["set", "default", "opacity", value].map(String::from);
         ui.shell.profile_command(&args).unwrap();
         assert_eq!(ui.shell.see_through_profile(), asked, "{value}");
     }
+}
+
+const VIEWPORTS: [(u32, u32); 4] = [(1200, 800), (900, 300), (420, 200), (200, 120)];
+
+fn drawn(ui: &Screen, viewport: (u32, u32)) -> crate::menu::Layout {
+    let cell = crate::grid::CellSize {
+        width: 10,
+        height: 20,
+    };
+    let anchor = crate::menu::Anchor::Center;
+    crate::menu::layout(&ui.prefs.menu, viewport, cell, 1., anchor, |_| 1)
+}
+
+#[test]
+fn a_value_that_changes_moves_neither_the_panel_nor_what_is_under_the_mouse() {
+    let mut ui = Screen::new();
+    ui.enter(New, "a-profile-with-a-rather-long-name");
+    ui.enter(Url, "ssh://somebody@a-computer-with-a-long-name.example");
+    for limits in [(None, None), (Some("no compositor runs"), Some("not here"))] {
+        ui.shell.set_opacity_limits(limits.0, limits.1);
+        for panel in [Done, Details, Ground] {
+            ui.prefs = Preferences::new(&ui.shell);
+            if panel != Done {
+                ui.choose(panel, false);
+            }
+            for viewport in VIEWPORTS {
+                for row in 0..ui.prefs.menu.items.len() {
+                    if ui.prefs.menu.items[row].arrows.is_none() {
+                        continue;
+                    }
+                    ui.prefs.menu.top = None;
+                    ui.prefs.menu.focus = row.saturating_sub(1);
+                    let shown = drawn(&ui, viewport);
+                    if shown.row(row).is_none() {
+                        continue;
+                    }
+                    let mut values = std::collections::BTreeSet::new();
+                    // As a click does it: the rows stay from the first that is shown.
+                    ui.prefs.menu.top = Some(shown.first_item);
+                    for click in 0..40 {
+                        assert!(ui.prefs.step(&mut ui.shell, row, click >= 20));
+                        values.insert(ui.prefs.menu.items[row].spoken.value.clone());
+                        let now = drawn(&ui, viewport);
+                        assert_eq!(now.panel, shown.panel);
+                        assert_eq!(now.rows, shown.rows);
+                        assert_eq!(now.first_item, shown.first_item);
+                        let places = |l: &crate::menu::Layout| {
+                            l.arrows(row).unwrap().map(|a| (a.glyph, a.target))
+                        };
+                        assert_eq!(places(&now), places(&shown));
+                    }
+                    assert!(values.len() > 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_arrows_have_room_for_a_finger_and_stay_where_the_window_is_narrow() {
+    let mut ui = Screen::new();
+    ui.enter(New, "w");
+    ui.choose(Ground, false);
+    for panel in [Ground, Done] {
+        if panel == Done {
+            ui.press(MenuKey::Escape);
+        }
+        for viewport in VIEWPORTS {
+            for row in 0..ui.prefs.menu.items.len() {
+                ui.prefs.menu.focus = row;
+                let g = drawn(&ui, viewport);
+                let arrows = ui.prefs.menu.items[row].arrows.clone();
+                assert_eq!(g.arrows(row).is_some(), arrows.is_some());
+                let (Some(arrows), Some([less, more])) = (arrows, g.arrows(row)) else {
+                    continue;
+                };
+                let line = &g.row_text[row - g.first_item][0];
+                let text = |a: &crate::menu::Arrow| {
+                    let column = (a.glyph.x - g.focus.x - 10) / 10;
+                    line.chars().nth(column as usize).unwrap_or(' ')
+                };
+                assert_eq!(text(less), if arrows.less { '‹' } else { ' ' });
+                assert_eq!(text(more), if arrows.more { '›' } else { ' ' });
+                assert_eq!((less.on, more.on), (arrows.less, arrows.more));
+                assert!(line.chars().count() * 10 <= g.panel.width as usize - 20);
+                for (arrow, is_more) in [(less, false), (more, true)] {
+                    let (glyph, target) = (arrow.glyph, arrow.target);
+                    assert!(target.width >= 24 && target.height >= 24, "{target:?}");
+                    let at = |x| (f64::from(x), f64::from(target.y));
+                    for x in [glyph.x, glyph.x + 9, target.x, target.x + target.width - 1] {
+                        assert_eq!(g.arrow(row, at(x)), Some(is_more), "{x} {target:?}");
+                    }
+                    assert!(target.x >= g.panel.x);
+                    assert!(target.x + target.width <= g.panel.x + g.panel.width);
+                }
+                assert!(less.target.x + less.target.width <= more.target.x);
+            }
+        }
+    }
+}
+
+#[test]
+fn lists_without_an_order_go_round_and_the_right_click_is_a_setting_of_the_window() {
+    let mut ui = Screen::new();
+    let value = |ui: &Screen, id: &str| {
+        let row = ui.prefs.menu.items.iter().find(|r| r.id == id).unwrap();
+        (
+            row.spoken.value.clone().unwrap(),
+            row.arrows.clone().unwrap(),
+        )
+    };
+    // One profile alone: its arrows lead nowhere.
+    let (_, arrows) = value(&ui, "profile.pick");
+    assert!(!arrows.less && !arrows.more);
+    ui.enter(New, "work");
+    for id in ["profile.pick", "profile.layout", "profile.scheme"] {
+        let row = ui.prefs.menu.items.iter().position(|r| r.id == id).unwrap();
+        let start = value(&ui, id).0;
+        for more in [true, false] {
+            let mut steps = 0;
+            loop {
+                let (_, arrows) = value(&ui, id);
+                assert!(arrows.less && arrows.more && !arrows.ordered);
+                ui.prefs.step(&mut ui.shell, row, more);
+                steps += 1;
+                if value(&ui, id).0 == start {
+                    break;
+                }
+            }
+            assert!(steps > 1, "{id}");
+        }
+    }
+    use crate::controls::RightClick as To;
+    assert_eq!(value(&ui, "window.right-click").0, "Menu");
+    ui.choose(RightClick, false);
+    assert_eq!(value(&ui, "window.right-click").0, "To the program");
+    assert_eq!(ui.shell.take_right_click_change(), Some(To::Program));
+    ui.shell.choose_right_click(To::Menu);
+    ui.prefs.refresh(&ui.shell);
+    assert_eq!(value(&ui, "window.right-click").0, "Menu");
+    // A row without arrows has no steps.
+    assert!(!ui.prefs.step(&mut ui.shell, 1, true));
 }
 
 #[test]

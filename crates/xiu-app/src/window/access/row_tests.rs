@@ -150,7 +150,10 @@ fn a_click_elsewhere_or_a_finger_brings_the_row_back_and_does_nothing_else() {
             assert_eq!((x.surfaces.active_id(), x.surfaces.owner()), (2, None));
             assert!(h[1].writes.try_recv().is_err(), "{button:?}");
             assert!(x.widget_pointer.bars.strip().is_some());
-            // The next one is the program's.
+            // The next one is the program's, a right one with Shift.
+            if button == MouseButton::Right {
+                x.modifiers = ModifiersState::SHIFT;
+            }
             click(&mut x, text, button);
             assert!(recv(&h[1].writes).starts_with(b"\x1b[<"), "{button:?}");
         }
