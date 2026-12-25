@@ -275,9 +275,7 @@ impl BoxFragment {
         let image = self.image.as_ref()?;
         let area = (self.content.width, self.content.height);
         let natural = image.svg.map_or((image.width, image.height), |svg| svg.resolve(area));
-        let ratio = image
-            .svg
-            .map_or_else(|| Some(image.width / image.height), |svg| svg.ratio);
+        let ratio = image.svg.map_or(Some(image.width / image.height), |svg| svg.ratio);
         let (width, height) = match self.style.object_fit {
             ObjectFit::Fill => area,
             ObjectFit::None => natural,
