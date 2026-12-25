@@ -363,7 +363,7 @@ fn ratio(tokens: &[&Token]) -> Option<f32> {
             Token::Number { value: a, .. },
             Token::Delim('/'),
             Token::Number { value: b, .. },
-        ] => (*a >= 0.0 && *b > 0.0).then(|| (*a as f32) / (*b as f32)),
+        ] => (*a >= 0.0 && *b > 0.0).then_some((*a as f32) / (*b as f32)),
         _ => None,
     }
 }

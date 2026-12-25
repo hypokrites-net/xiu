@@ -2807,7 +2807,7 @@ fn natural_ratio(image: &ImageInfo) -> Option<f32> {
     if let Some(svg) = image.svg {
         svg.ratio
     } else {
-        (image.width > 0. && image.height > 0.).then(|| image.width / image.height)
+        (image.width > 0. && image.height > 0.).then_some(image.width / image.height)
     }
 }
 
