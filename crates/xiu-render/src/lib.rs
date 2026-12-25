@@ -350,9 +350,10 @@ impl Renderer {
     }
 
     /// The tab's text as an old tube television shows it while it is switched on or off, at
-    /// `level` (0 dark, 1 the clear picture: [`tube`]); none at rest, then nothing of it is drawn.
-    pub fn set_tube(&mut self, level: Option<f64>) {
-        self.painter.set_tube(level);
+    /// `moment`: its level (0 dark, 1 the clear picture: [`tube`]) and where the circuits have
+    /// the beam. None at rest, then nothing of it is drawn.
+    pub fn set_tube(&mut self, moment: Option<xiu_core::overlay::Moment>) {
+        self.painter.set_tube(moment);
     }
 
     /// Whether the device is gone (the driver reset, was updated, or ran out of memory). Every

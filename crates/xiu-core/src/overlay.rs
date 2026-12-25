@@ -162,19 +162,54 @@ pub const TUBE_ON_MS: u64 = 450;
 /// How long the text takes to go off, in milliseconds: exactly the same backwards.
 pub const TUBE_OFF_MS: u64 = 450;
 
+mod beam;
+pub use beam::{Beam, Circuit, wave};
+pub use beam::{HUNT_ROWS, LINE_FROM, OPEN_FROM};
+
+/// How long the beam takes at most to come from where a switch turned round to where the new
+/// switch's own circuits have it, in milliseconds.
+pub const TUBE_TURN_MS: f64 = 80.0;
+
+/// One moment of a switch: the level, and where the circuits have the beam ([`Beam`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moment {
+    pub level: f64,
+    pub beam: Beam,
+}
+
+/// A level with a steady beam.
+impl From<f64> for Moment {
+    fn from(level: f64) -> Self {
+        Moment {
+            level,
+            beam: Beam::STILL,
+        }
+    }
+}
+
 /// How the text comes and goes when the overlay is switched: not from one frame to the next but as
-/// an old tube television does it, over [`TUBE_ON_MS`] or [`TUBE_OFF_MS`]. Only a level is kept
-/// here, from 0 (dark) to 1 (the clear picture); what a level looks like is xiu-render's. The time
-/// is given from outside, in milliseconds, so every moment can be asked for.
+/// an old tube television does it, over [`TUBE_ON_MS`] or [`TUBE_OFF_MS`]. A level is kept here,
+/// from 0 (dark) to 1 (the clear picture), and the number of the switch, from which the shaking
+/// of the beam is reckoned while the circuits come up ([`Beam`]); what a level and a beam look
+/// like is xiu-render's. The time is given from outside, in milliseconds, so every moment can be
+/// asked for.
 ///
 /// Nothing waits for it: the overlay itself (the keys' gate) is switched at once, the level
-/// follows. Switched again half-way, it turns round from the level it has, so no picture jumps.
+/// follows. Switched again half-way, it turns round from the level it has and from where the beam
+/// is, so no picture jumps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tube {
     /// What the level goes to, or rests at.
     shown: bool,
     /// The level it turned at and when, while it moves; none at rest.
     turned: Option<(f64, u64)>,
+    /// How many switches were played: the number of this one, the seed of its beam.
+    switch: u64,
+    /// Where the beam was when this switch turned the one before it round, and in how many
+    /// milliseconds it comes from there to this switch's own; none for a switch from rest.
+    carried: Option<(Beam, f64)>,
+    /// Nobody saw what was switched ([`Tube::end`]): the next moment asked for is at rest.
+    unseen: bool,
 }
 
 impl Tube {
@@ -183,6 +218,48 @@ impl Tube {
         Tube {
             shown,
             turned: None,
+            switch: 0,
+            carried: None,
+            unseen: false,
+        }
+    }
+
+    /// At rest at once, as for an overlay that is `shown`. The switches stay counted, so the
+    /// next one is like none before it.
+    pub fn rest(&mut self, shown: bool) {
+        *self = Tube {
+            switch: self.switch,
+            ..Tube::new(shown)
+        };
+    }
+
+    /// Nobody sees the text now (the window is hidden, or something else is in it): at rest at
+    /// once, and whatever the overlay is when it is next followed, it rests at that.
+    pub fn end(&mut self) {
+        self.rest(self.shown);
+        self.unseen = true;
+    }
+
+    /// The number of the switch that is played, or was last: the seed of its beam.
+    pub fn switch(&self) -> u64 {
+        self.switch
+    }
+
+    /// Where the circuits have the beam at `now`: steady at rest. A switch from rest has the
+    /// beam of its own number alone ([`Beam::at`]); one that turned another round starts from
+    /// where the beam was and comes to its own within [`TUBE_TURN_MS`], or, coming on, by its
+    /// end if that is sooner.
+    pub fn beam(&self, now: u64) -> Beam {
+        let Some((_, at)) = self.turned else {
+            return Beam::STILL;
+        };
+        let own = Beam::at(self.shown, self.level(now), self.switch);
+        match self.carried {
+            Some((carried, within)) if within > 0.0 => {
+                let share = (now.saturating_sub(at) as f64 / within).clamp(0.0, 1.0);
+                carried.toward(own, share * share * (3.0 - 2.0 * share))
+            }
+            _ => own,
         }
     }
 
@@ -200,25 +277,42 @@ impl Tube {
         }
     }
 
-    /// The overlay is `shown` at `now`: the level to draw while it moves, none at rest (then
-    /// nothing of it is drawn at all). A change of `shown` starts it, or turns it round from where
-    /// it is. Without `motion` (the system asks for less of it, or the effect is turned off) it
-    /// goes straight to the end, also from half-way.
-    pub fn follow(&mut self, shown: bool, now: u64, motion: bool) -> Option<f64> {
+    /// The overlay is `shown` at `now`: the moment to draw while it moves, none at rest (then
+    /// nothing of it is drawn or reckoned at all). A change of `shown` starts it, or turns it
+    /// round from where it is. Without `motion` (the system asks for less of it, or the effect is
+    /// turned off) it goes straight to the end, also from half-way, and no beam shakes.
+    pub fn follow(&mut self, shown: bool, now: u64, motion: bool) -> Option<Moment> {
+        if !motion || self.unseen {
+            self.rest(shown);
+        }
         if !motion {
-            *self = Tube::new(shown);
             return None;
         }
         if shown != self.shown {
             let level = self.level(now);
+            // where the beam is, if it moves: the new switch starts from there
+            let beam = self.turned.map(|_| self.beam(now));
+            // Coming on it has to be there by the end, where the still picture follows; going
+            // off the light is out at the end, wherever the beam is then.
+            let within = if shown {
+                TUBE_TURN_MS.min((1.0 - level) * TUBE_ON_MS as f64)
+            } else {
+                TUBE_TURN_MS
+            };
             self.shown = shown;
+            self.switch = self.switch.wrapping_add(1);
             self.turned = Some((level, now));
+            self.carried = beam.map(|beam| (beam, within));
         }
         let level = self.level(now);
         if level == if self.shown { 1.0 } else { 0.0 } {
             self.turned = None;
+            self.carried = None;
         }
-        self.turned.map(|_| level)
+        self.turned.map(|_| Moment {
+            level,
+            beam: self.beam(now),
+        })
     }
 
     /// Whether the text is still to be drawn although the overlay is hidden: it is going off.
@@ -339,6 +433,11 @@ mod tests {
         assert_eq!(shown.now(false), Some(false));
     }
 
+    /// The level alone of the moment a tube gives when it is followed with motion.
+    fn level(t: &mut Tube, shown: bool, now: u64) -> Option<f64> {
+        t.follow(shown, now, true).map(|moment| moment.level)
+    }
+
     #[test]
     fn the_tube_comes_on_and_goes_off_in_under_half_a_second() {
         const { assert!(TUBE_ON_MS <= 450 && TUBE_OFF_MS <= 450) };
@@ -350,10 +449,10 @@ mod tests {
         );
         assert!(!t.moving() && !t.going_off());
         // switched on at 1000: the level rises evenly, and at the end it rests
-        assert_eq!(t.follow(true, 1000, true), Some(0.0));
+        assert_eq!(level(&mut t, true, 1000), Some(0.0));
         assert!(t.moving() && !t.going_off());
-        assert_eq!(t.follow(true, 1000 + TUBE_ON_MS / 2, true), Some(0.5));
-        let late = t.follow(true, 999 + TUBE_ON_MS, true).unwrap();
+        assert_eq!(level(&mut t, true, 1000 + TUBE_ON_MS / 2), Some(0.5));
+        let late = level(&mut t, true, 999 + TUBE_ON_MS).unwrap();
         assert!((late - (TUBE_ON_MS - 1) as f64 / TUBE_ON_MS as f64).abs() < 1e-12);
         assert_eq!(
             t.follow(true, 1000 + TUBE_ON_MS, true),
@@ -364,9 +463,9 @@ mod tests {
         assert!(!t.moving());
         assert_eq!(t.follow(true, 9000, true), None);
         // switched off: the same backwards
-        assert_eq!(t.follow(false, 10_000, true), Some(1.0));
+        assert_eq!(level(&mut t, false, 10_000), Some(1.0));
         assert!(t.going_off(), "the text is still drawn while it goes off");
-        assert_eq!(t.follow(false, 10_000 + TUBE_OFF_MS / 2, true), Some(0.5));
+        assert_eq!(level(&mut t, false, 10_000 + TUBE_OFF_MS / 2), Some(0.5));
         assert_eq!(t.follow(false, 10_000 + TUBE_OFF_MS, true), None);
         assert_eq!(t.level(10_000 + TUBE_OFF_MS), 0.0);
         assert!(!t.going_off() && !t.moving());
@@ -376,28 +475,28 @@ mod tests {
     fn switched_again_half_way_the_tube_turns_round_from_where_it_is() {
         let mut t = Tube::new(false);
         t.follow(true, 0, true);
-        let before = t.follow(true, 180, true).unwrap();
+        let before = level(&mut t, true, 180).unwrap();
         assert!((before - 180.0 / TUBE_ON_MS as f64).abs() < 1e-12);
         // off at 180: the same level in that frame, then down at the off speed
-        assert_eq!(t.follow(false, 180, true), Some(before), "no jump");
+        assert_eq!(level(&mut t, false, 180), Some(before), "no jump");
         assert!(t.going_off());
-        let later = t.follow(false, 270, true).unwrap();
+        let later = level(&mut t, false, 270).unwrap();
         assert!(
             (later - (before - 90.0 / TUBE_OFF_MS as f64)).abs() < 1e-12,
             "{later}"
         );
         // and on again: up from there, never from the start
-        assert_eq!(t.follow(true, 270, true), Some(later));
-        let up = t.follow(true, 315, true).unwrap();
+        assert_eq!(level(&mut t, true, 270), Some(later));
+        let up = level(&mut t, true, 315).unwrap();
         assert!((up - (later + 45.0 / TUBE_ON_MS as f64)).abs() < 1e-12);
         // again and again in the same millisecond: the level stays where it is
         for i in 0..9 {
-            assert_eq!(t.follow(i % 2 == 0, 315, true), Some(up), "{i}");
+            assert_eq!(level(&mut t, i % 2 == 0, 315), Some(up), "{i}");
         }
         // a clock that goes backwards never moves it past its ends
         let mut back = Tube::new(true);
         back.follow(false, 500, true);
-        assert_eq!(back.follow(false, 100, true), Some(1.0));
+        assert_eq!(level(&mut back, false, 100), Some(1.0));
     }
 
     #[test]
@@ -415,7 +514,7 @@ mod tests {
                 // still moving a millisecond before that way is done
                 let mut back = Tube::new(first);
                 back.follow(!first, 0, true);
-                let from = back.follow(first, turn, true);
+                let from = level(&mut back, first, turn);
                 let way = from.map_or(0.0, |level| if first { 1.0 - level } else { level });
                 let due = (way * most as f64).ceil() as u64;
                 if due >= 2 {
@@ -445,7 +544,7 @@ mod tests {
         assert!(!t.moving() && !t.going_off());
         // half-way, motion is taken away (the desktop's setting changed): at the end at once
         t.follow(true, 100, true);
-        assert_eq!(t.follow(true, 300, true).map(|l| l > 0.0), Some(true));
+        assert_eq!(level(&mut t, true, 300).map(|l| l > 0.0), Some(true));
         assert_eq!(t.follow(true, 301, false), None);
         assert_eq!(t.level(301), 1.0);
         t.follow(false, 400, true);

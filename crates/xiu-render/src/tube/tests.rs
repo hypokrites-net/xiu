@@ -202,7 +202,7 @@ fn the_renderer_s_frame_draws_the_switch_over_a_page() {
     let flat = |s: &str| s.split_whitespace().collect::<String>();
     let renderer = flat(include_str!("../lib.rs"));
     for part in [
-        "self.painter.set_tube(level);",
+        "self.painter.set_tube(moment);",
         "self.painter.tube_over_page=self.page.is_some();",
         // the page is still drawn behind the text while that is switched
         "chrome.overlay&&!self.painter.switching(),",
@@ -217,21 +217,24 @@ fn the_renderer_s_frame_draws_the_switch_over_a_page() {
 #[test]
 fn the_uniform_is_what_the_shader_reads() {
     let look = Look::at(0.8, (640, 400), 2.0);
-    let u = look.uniform((640, 400), 2.0, 0.5, true);
+    let u = look.uniform(&Beam::STILL, (640, 400), 2.0, 0.5, true);
     assert_eq!(&u[..2], &[640.0, 400.0]);
     assert_eq!((u[2], u[3]), (look.half.0 as f32, look.half.1 as f32));
     assert_eq!(u[7], (PITCH_PX * 2.0) as f32);
     assert_eq!(u[11], (HALO_PX * 2.0) as f32);
     assert_eq!(&u[13..19], &[5.0, 12.0, 0.5, 1.0, 1.0, 1.0]);
     assert_eq!((u[19], u[20]), (look.bend as f32, look.low as f32));
-    assert_eq!(&u[21..], &[0.0; 3]);
+    // a steady beam: how its shaking would be drawn, and none of it
+    assert_eq!(&u[21..24], &[DARKER as f32, HUNT_ROWS as f32, 0.0]);
+    assert_eq!(&u[24..], &[0.0; 8]);
     assert_eq!(
-        look.uniform((640, 400), 2.0, 0.5, false)[16..18],
+        look.uniform(&Beam::STILL, (640, 400), 2.0, 0.5, false)[16..18],
         [0.0, 1.0]
     );
     let sent = bytes(u);
     assert_eq!(&sent[..4], &640f32.to_le_bytes());
     assert_eq!(&sent[60..64], &0.5f32.to_le_bytes());
+    assert_eq!(&sent[84..88], &(DARKER as f32).to_le_bytes());
     // the shader's struct is as large as the bytes sent, field for field
     let text = include_str!("../tube.wgsl");
     let body = text
@@ -251,4 +254,258 @@ fn the_uniform_is_what_the_shader_reads() {
         })
         .sum();
     assert_eq!(size, sent.len());
+    // The pairs of the shaking beam begin where the shader's rules put a pair: at a multiple
+    // of 8 bytes, the three single numbers before them filling the gap.
+    let fields: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .filter_map(|line| line.strip_suffix(','))
+        .collect();
+    assert_eq!(
+        fields[19..],
+        [
+            "darker: f32",
+            "hunt_rows: f32",
+            "unused: f32",
+            "off: vec2f",
+            "swell: vec2f",
+            "hunt: vec2f",
+            "hum: vec2f"
+        ]
+    );
+    let before: usize = fields[..22]
+        .iter()
+        .map(|field| if field.ends_with("vec2f") { 8 } else { 4 })
+        .sum();
+    assert_eq!((before, before % 8), (96, 0));
+}
+
+#[test]
+fn the_shaking_beam_is_given_to_the_shader_in_pixels() {
+    let beam = Beam {
+        off: (0.005, -0.004),
+        past: (0.003, -0.002),
+        swell: (0.002, 0.004),
+        hunt: (0.006, -0.002),
+        hum: (-0.001, 0.0015),
+    };
+    // a wide tab and a tall one: the beam's own place is measured by the smaller side, so the
+    // dot is never further off than that share of the height, nor a row than that of the width
+    for (size, side) in [((640, 400), 400.0), ((400, 640), 400.0)] {
+        let look = Look::at(0.5, size, 1.0);
+        let steady = look.uniform(&Beam::STILL, size, 1.0, 0.25, false);
+        let u = look.uniform(&beam, size, 1.0, 0.25, false);
+        // of the steady look only the lit area's size is touched: its ends and its height
+        // past their mark, as shares of the tab
+        assert_eq!(u[..2], steady[..2]);
+        assert_eq!(u[4..24], steady[4..24]);
+        assert_eq!(
+            (u[2], u[3]),
+            ((look.half.0 + 0.003) as f32, (look.half.1 - 0.002) as f32)
+        );
+        assert_eq!(
+            u[24..28],
+            [(0.005 * side) as f32, (-0.004 * side) as f32, 0.002, 0.004]
+        );
+        // The rows' waves are shares of the sweep, which is as far open as the line is long:
+        // all the tab's width when the picture is open, half of that half-way there, and
+        // nothing while the dot stands alone, whatever a turned switch has carried into it.
+        let w = f64::from(size.0);
+        let waves = [0.006 * w, -0.002 * w, -0.001 * w, 0.0015 * w];
+        for (level, sweep) in [
+            (0.0, 0.0),
+            (0.6 * BEAM, 0.0),
+            (BEAM, 0.0),
+            (BEAM + 0.25 * (OPEN - BEAM), 0.25),
+            (BEAM + 0.5 * (OPEN - BEAM), 0.5),
+            (OPEN, 1.0),
+            (0.95, 1.0),
+        ] {
+            for scale in [1.0, 2.0] {
+                let u = Look::at(level, size, scale).uniform(&beam, size, scale, 0.25, false);
+                for (given, wave) in u[28..].iter().zip(waves) {
+                    let px = wave * sweep;
+                    assert!(
+                        (f64::from(*given) - px).abs() < 1e-4,
+                        "{size:?} at {level}, scale {scale}: {given}, not {px}"
+                    );
+                    if sweep == 0.0 || sweep == 1.0 {
+                        assert_eq!(*given, px as f32, "{size:?} at {level}");
+                    }
+                }
+            }
+        }
+    }
+    // however far behind its mark, something of the lit area is there: half of what it starts
+    // with, at every scale
+    for scale in [1.0, 2.0] {
+        let thin = Look::at(BEAM, SIZE, scale);
+        let behind = Beam {
+            past: (-0.4, -0.4),
+            ..Beam::STILL
+        };
+        let u = thin.uniform(&behind, SIZE, scale, 0.0, false);
+        assert_eq!(
+            (u[2], u[3]),
+            (
+                (0.5 * DOT_PX * scale / 1280.0) as f32,
+                (0.5 * LINE_PX * scale / 720.0) as f32
+            )
+        );
+    }
+    // with a steady beam the lit area is the look's own, to the digit
+    for level in levels() {
+        let look = Look::at(level, SIZE, 1.5);
+        let u = look.uniform(&Beam::STILL, SIZE, 1.5, 0.0, false);
+        assert_eq!((u[2], u[3]), (look.half.0 as f32, look.half.1 as f32));
+    }
+}
+
+#[test]
+fn the_circuits_reckon_with_the_stages_that_are_drawn_and_stay_inside_the_limits_in_pixels() {
+    use xiu_core::overlay::{LINE_FROM, OPEN_FROM, TUBE_OFF_MS, TUBE_ON_MS, Tube, wave};
+    // the line opens and the picture is open at the levels the circuits take them to be
+    assert_eq!((LINE_FROM, OPEN_FROM), (BEAM, OPEN));
+    // darker by under a twentieth, however much light the picture has
+    let most = xiu_core::overlay::Beam::at(false, 0.0, 1).swell;
+    assert!(DARKER * (most.0 + most.1) < 0.05, "{most:?}");
+    // In pixels, as the shader is given them: over whole switches of forty numbers, both ways,
+    // and over switches turned round again and again, on a wide tab, a nearly square one, a
+    // tall one and a very wide one at a larger scale, the dot is never more than 1 % of the
+    // tab's height off its place and nothing of a row more than 1.5 % of its width.
+    for (size, scale) in [
+        ((1280u32, 720u32), 1.0),
+        ((800, 760), 1.0),
+        ((500, 900), 1.0),
+        ((2560, 1080), 1.5),
+    ] {
+        let (w, h) = (f64::from(size.0), f64::from(size.1));
+        let (mut dot, mut row, mut gained) = (0.0f64, 0.0f64, 0.0f64);
+        let mut held = |moment: Moment, what: &str| {
+            let look = Look::at(moment.level, size, scale);
+            let u = look
+                .uniform(&moment.beam, size, scale, 0.0, false)
+                .map(f64::from);
+            // the beam's own place
+            let place = u[24].hypot(u[25]);
+            assert!(place <= 0.01 * h, "{size:?} {what}: {place}");
+            // The dot alone, where the shader draws it: at the beam's place, shifted as the
+            // row it stands in is, by the oscillator's wave and by the hum's bend there.
+            if moment.level <= BEAM {
+                let down = 0.5 + u[25] / h;
+                let shifted = u[28] * wave(HUNT_ROWS * down)
+                    + u[29] * wave(HUNT_ROWS * down + 0.25)
+                    + u[30] * wave(down)
+                    + u[31] * wave(down + 0.25);
+                let off = (u[24] + shifted).hypot(u[25]);
+                dot = dot.max(off / h);
+                assert!(off <= 0.01 * h, "{size:?} {what}: the dot {off}");
+            }
+            // a row: the beam's place, the lit area's end past its mark and too large by
+            // what full light adds, and the row's own shift at its worst
+            let end = (u[2] - look.half.0).abs() * w;
+            let larger = u[2] * (u[26] + u[27]) * w;
+            let waves = (u[28].hypot(u[29]) + u[30].hypot(u[31])) * 1.07;
+            let shift = u[24].abs() + end + larger + waves;
+            row = row.max(shift / w);
+            assert!(shift <= 0.015 * w, "{size:?} {what}: {shift}");
+            // All the light the shaking adds: what the lit area gains while its ends and its
+            // height are past their mark, under four thousandths of the tab.
+            let more = 4.0 * (u[2] * u[3] - look.half.0 * look.half.1);
+            gained = gained.max(more);
+            assert!(more < 0.004, "{size:?} {what}: larger by {more}");
+        };
+        for number in 1..=40u64 {
+            // odd numbers go on, even ones off, as in a window that starts hidden; the numbers
+            // before this one were played with nobody looking
+            let on = number % 2 == 1;
+            let mut tube = Tube::new(false);
+            for before in 1..number {
+                tube.follow(before % 2 == 1, before * 1000, true);
+                assert_eq!(
+                    tube.follow(before % 2 == 1, before * 1000 + 450, true),
+                    None
+                );
+            }
+            assert_eq!(tube.switch(), number - 1);
+            let from = number * 1000;
+            for ms in 0..TUBE_ON_MS.max(TUBE_OFF_MS) {
+                let Some(moment) = tube.follow(on, from + ms, true) else {
+                    panic!("{number} {ms}: at rest early");
+                };
+                held(moment, &format!("switch {number} at {ms} ms"));
+            }
+        }
+        // Turned round again and again: what one switch leaves the beam with is carried into
+        // the next, the rows' waves into the dot's time too.
+        for gap in [61u64, 97, 143, 211] {
+            for first in [false, true] {
+                let mut tube = Tube::new(first);
+                let mut moved = 0;
+                for now in 0..4000u64 {
+                    let presses = now.min(3400) / gap + 1;
+                    let shown = first ^ (presses % 2 == 1);
+                    if let Some(moment) = tube.follow(shown, now, true) {
+                        held(moment, &format!("every {gap} ms from {first}, at {now}"));
+                        moved += 1;
+                    }
+                }
+                assert!(!tube.moving() && moved > 2000, "{gap} {first}: {moved}");
+            }
+        }
+        eprintln!(
+            "{size:?} at scale {scale}: the dot up to {:.2} % of the height off, a row up to \
+             {:.2} % of the width, the lit area up to {:.3} % of the tab larger",
+            100.0 * dot,
+            100.0 * row,
+            100.0 * gained
+        );
+        assert!(
+            dot > 0.003 && row > 0.005 && gained > 0.0,
+            "nothing shakes: {dot} {row} {gained}"
+        );
+    }
+}
+
+#[test]
+fn the_shader_reckons_no_wave_of_the_graphics_card_s_own() {
+    // The rows' wave is made of parabolas (xiu-core's `wave`), as the rest is of sums,
+    // products, quotients and square roots: a sine differs from card to card.
+    let text = include_str!("../tube.wgsl");
+    let code: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for word in [
+        "sin(", "cos(", "tan(", "exp(", "exp2(", "pow(", "log(", "log2(",
+    ] {
+        assert!(!code.contains(word), "{word}");
+    }
+    let flat: String = code.split_whitespace().collect();
+    assert!(
+        flat.contains("fnwave(turns:f32)->f32{letu=2.*fract(turns)-1.;return4.*u*(1.-abs(u));}")
+    );
+    // and the picture is only ever read at places held inside it
+    let reads: Vec<&str> = code.matches("textureLoad(console, ").collect();
+    assert_eq!(reads.len(), 3);
+    for place in [
+        "textureLoad(console, vec2i(column, row), 0)",
+        "textureLoad(console, vec2i(left, row), 0)",
+        "textureLoad(console, vec2i(right, row), 0)",
+    ] {
+        assert!(code.contains(place), "{place}");
+    }
+    for held in [
+        "let column = clamp(i32(at.x), 0, size.x - 1);",
+        "for (var row = 0; row < size.y; row++) {",
+        "let left = clamp(i32(whole), 0, limit.x);",
+        "let right = clamp(i32(whole) + 1, 0, limit.x);",
+        "let top = max(i32(floor(first)), 0);",
+        "let bottom = min(i32(ceil(last)), limit.y + 1);",
+        "for (var row = top; row < bottom; row++) {",
+    ] {
+        assert!(code.contains(held), "{held}");
+    }
 }

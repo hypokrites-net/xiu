@@ -776,8 +776,33 @@ fn the_program_of_a_windows_tab_is_the_one_that_goes_elsewhere_or_the_last_that_
         (&[""], None),
         (&[], None),
     ] {
-        assert_eq!(job_program(&job(names)), program, "{names:?}");
+        // The first is the shell, and it started the others.
+        let shell = |pid| (pid > 10).then_some(10);
+        assert_eq!(job_program(&job(names), shell), program, "{names:?}");
     }
+    // What a program starts for itself, and Windows' console host, do not take its place, also through a shell.
+    let names = [
+        "zeta.exe",
+        "monitor.exe",
+        "conhost.exe",
+        "sh.exe",
+        "git.exe",
+        "conhost.exe",
+    ];
+    let parent = |pid| [None, Some(10), Some(11), Some(11), Some(13), Some(14)][pid as usize - 10];
+    for shown in 2..=names.len() {
+        assert_eq!(
+            job_program(&job(&names[..shown]), parent),
+            Some("monitor"),
+            "{shown}"
+        );
+    }
+    // Two that say they started each other end the search.
+    let circle = |pid| Some(if pid == 10 { 11 } else { 10 });
+    assert_eq!(
+        job_program(&job(&["pwsh.exe", "vim.exe"]), circle),
+        Some("vim")
+    );
 }
 
 /// The thread itself, with a machine that is made up and a clock that stands still: it looks when the row is seen,

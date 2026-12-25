@@ -38,9 +38,18 @@ While the text is hidden, nothing you type reaches the shell.
 
 The text comes on and goes off as an old tube television does, in under half a second: a bright dot in the middle, a
 thin line that is brighter where the text is denser, then the picture opening to its full size. Off is the same
-backwards. You can type from the moment you switch it on, and you can switch again half-way. Xiu leaves the effect out
-where the system asks for less motion (the animation setting of Windows, the desktop's setting on Linux), with
-`--no-animation`, and when you [turn it off](#where-the-settings-are).
+backwards. You can type from the moment you switch it on, and you can switch again half-way.
+
+While it comes on, the picture is not quite steady, as in a set whose circuits are still warming up: the dot trembles,
+the line swings a little past its length and back, the picture is a touch too large and too dark at first, and its
+rows waver sideways for a moment, so its edges are ragged. Then it stands still, and what you see is the text exactly
+as it is. Going off, the picture loosens again, and the dot drifts a little before it goes out. All of this is small:
+the dot moves by less than a hundredth of the window's height, a row by less than a hundredth and a half of its width.
+Each switch since Xiu was started shakes a little differently from the ones before it.
+
+Xiu leaves the effect out, and the shaking with it, where the system asks for less motion (the animation setting of
+Windows, the desktop's setting on Linux), with `--no-animation`, and when you
+[turn it off](#where-the-settings-are).
 
 Drag the strip at the top to move the window, and double-click it to maximise. Drag an edge or a corner to change the
 size. Below the strip is the row of tabs, at the bottom of the window the address bar.

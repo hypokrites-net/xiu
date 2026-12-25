@@ -735,19 +735,68 @@ pub(crate) fn foreground_program(
 /// order the system lists them, taken to be the order they started in. Windows does not say which of them has the
 /// terminal. So: a program that goes to another computer, if one is there, since that is what must not be missed;
 /// else the last that is not a shell, since a shell waits for what it started; else the last shell, since a shell
-/// started in a shell is the one that listens. Processes whose name could not be read are passed over.
+/// started in a shell is the one that listens. What a program starts for itself (`parent` tells who started whom)
+/// is not what the person started, however new it is, and neither is Windows' own console host. Processes whose
+/// name could not be read are passed over.
 #[cfg(any(windows, test))]
-pub(crate) fn job_program(running: &[xiu_pty::Proc]) -> Option<&str> {
+pub(crate) fn job_program(
+    running: &[xiu_pty::Proc],
+    parent: impl Fn(u32) -> Option<u32>,
+) -> Option<&str> {
     use xiu_pty::running::{is_shell, program_name};
     let names = || {
         let names = running.iter().map(|p| p.name.as_str());
         names.filter(|name| !name.is_empty())
     };
     let far = names().find(|name| goes_elsewhere(name));
-    let last = |shell: bool| names().rfind(|name| is_shell(name) == shell);
+    let of = |pid: u32| running.iter().find(|p| p.pid == pid);
+    let host = |name: &str| {
+        ["conhost", "openconsole"].contains(&program_name(name).to_ascii_lowercase().as_str())
+    };
+    // Below another program of the tab. Not further up than the tab has processes: a number may be used again.
+    let below = |pid: u32| {
+        let above = std::iter::successors(Some(pid), |&pid| parent(pid));
+        let mut above = above.skip(1).take(running.len()).map_while(of);
+        above.any(|p| p.pid != pid && !p.name.is_empty() && !is_shell(&p.name))
+    };
+    let last = |shell: bool| {
+        let own = |p: &&xiu_pty::Proc| {
+            !p.name.is_empty() && is_shell(&p.name) == shell && !host(&p.name) && !below(p.pid)
+        };
+        running.iter().rfind(own).map(|p| p.name.as_str())
+    };
     far.or_else(|| last(false))
         .or_else(|| last(true))
         .map(program_name)
+}
+
+/// Who started each process of this machine; none where Windows does not say.
+#[cfg(windows)]
+fn parents() -> std::collections::HashMap<u32, u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut parents = std::collections::HashMap::new();
+    // SAFETY: no pointer is given; the handle is closed below.
+    let list = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if list == INVALID_HANDLE_VALUE {
+        return parents;
+    }
+    // SAFETY: zeros are a valid value of this plain structure.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: the list is open, and `entry` has the size it says.
+    let mut more = unsafe { Process32FirstW(list, &mut entry) };
+    while more != 0 {
+        parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(list, &mut entry) };
+    }
+    // SAFETY: the list is open and not used after this.
+    unsafe { CloseHandle(list) };
+    parents
 }
 
 /// `/proc/stat`: the first line sums all processors (user, nice, system, idle, iowait, irq, softirq, steal; guest
@@ -863,7 +912,8 @@ impl Machine for System {
         #[cfg(windows)]
         {
             let running = session.running()?;
-            job_program(&running).map(str::to_owned)
+            let parents = parents();
+            job_program(&running, |pid| parents.get(&pid).copied()).map(str::to_owned)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {

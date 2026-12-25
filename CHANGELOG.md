@@ -2,9 +2,14 @@
 
 ## Unreleased
 
+- On Windows a tab keeps the name of the program that you started: what that program starts for itself for a moment,
+  and the console host of Windows, no longer take its place.
 - The circle at the top left turns the text on and off as an old tube television does, in under half a second: a dot,
   a line that is brighter where the text is denser, then the picture. Typing never waits for it. It is left out where
   the system asks for less motion, with `--no-animation`, and with `effect = "off"` among the window's settings.
+- While the text comes on, its picture shakes a little, as a tube television's does while its circuits warm up: the dot
+  trembles, the line swings past its length, and the rows waver before they stand still, each switch a little
+  differently from the one before.
 - `F13`, `F14`, `F15` and `F16` press the four symbols at the top left of the window: hide or show the text, minimise,
   maximise, and close.
 - Menus are pop-ups over the text: a submenu opens beside its row and lies on the menu it came from, and

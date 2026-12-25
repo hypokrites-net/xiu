@@ -22,15 +22,31 @@
 //! the lit area from it in place of the panel's own pass ([`TubePass`]); at rest neither is
 //! drawn, and nothing of it is made before the first switch.
 //!
+//! The beam is not steady while the circuits come up, nor while the supply falls away
+//! (`xiu_core::overlay::Beam` reckons where they have it from the time and the number of the
+//! switch; here it is drawn, in the same pass). The beam, and with it the dot, the line and the
+//! picture, stands a little off its place; the line's ends and its height are a little past their
+//! mark; with the high voltage under its mark the picture is a little too large and darker
+//! ([`DARKER`]), the more so the more light it has; and the rows are shifted sideways by the wave
+//! of the hunting oscillator and by the hum's bend, so the picture's edges are ragged for a
+//! moment. A row is shifted by a share of the sweep, which is as far open as the line is long:
+//! the dot alone has no rows, and only the beam's own place moves it. Where a shifted row leaves
+//! the tab bare nothing is lit: the text is never read from outside its own picture. A steady
+//! beam is drawn exactly as it was before there was any of this.
+//!
 //! Brightness. The light the effect adds is kept inside the usual limits for photosensitive
 //! people (a flash is a change of a tenth of full relative luminance over a quarter of the view):
 //! the beam's dot and its ring are a few pixels, the line is bright only while it is low, its
 //! ground stays far under a tenth of full luminance ([`GROUND`]), and the picture is never more
 //! than a little brighter than it is ([`GAIN`], [`BAND`]): by less than a tenth of full light
 //! anywhere, and never white where it is not, so a tab with a light ground is not driven to
-//! white. The mean brightness rises once and falls once over a switch.
+//! white. The mean brightness rises once and falls once over a switch. The shaking beam takes
+//! light away (the picture under a low voltage is darker) and gives it back while the picture
+//! still opens; all it adds is what the lit area gains while its ends and its height are past
+//! their mark, under four thousandths of the tab's area.
 
 use wgpu::util::DeviceExt;
+use xiu_core::overlay::{Beam, HUNT_ROWS, Moment};
 
 /// The level up to which only the beam's dot is there.
 pub const BEAM: f64 = 0.11;
@@ -70,6 +86,9 @@ pub const BEND: f64 = 0.65;
 pub const SCAN: f64 = 0.45;
 /// How much brighter the band that runs over the picture makes it.
 pub const BAND: f64 = 0.35;
+/// How many times what the picture is too large, with the high voltage under its mark, it is
+/// darker: too large by 0.6 % at the most, so darker by under a twentieth.
+pub const DARKER: f64 = 8.0;
 
 /// What one level looks like: the numbers the pass is given (`tube.wgsl` names each).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,14 +187,41 @@ impl Look {
         look
     }
 
-    /// The pass's uniform: `dim` is how much of what is behind the lit area is covered, `linear`
-    /// whether the target takes linear light.
-    pub fn uniform(&self, size: (u32, u32), scale: f64, dim: f32, linear: bool) -> [f32; 24] {
+    /// The pass's uniform, with the beam where the circuits have it: `dim` is how much of what
+    /// is behind the lit area is covered, `linear` whether the target takes linear light.
+    pub fn uniform(
+        &self,
+        beam: &Beam,
+        size: (u32, u32),
+        scale: f64,
+        dim: f32,
+        linear: bool,
+    ) -> [f32; 32] {
+        let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
+        // The line's ends and its height past their mark, but never under half of what the
+        // lit area starts with: something of it is always there.
+        let least = |px: f64, side: f64| 0.5 * (px * scale / side).min(0.5);
+        let half = (
+            (self.half.0 + beam.past.0).max(least(DOT_PX, w)),
+            (self.half.1 + beam.past.1).max(least(LINE_PX, h)),
+        );
+        // the beam off its place by shares of the smaller side
+        let side = w.min(h);
+        // The rows by shares of the sweep's width, and the sweep is as far open as the line is
+        // long: all the tab's width when the picture is open. The dot alone has no rows, so
+        // nothing moves it but the beam's own place.
+        let dot = (DOT_PX * scale / w).min(0.5);
+        let sweep = if dot < 0.5 {
+            ((self.half.0 - dot) / (0.5 - dot)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rows = sweep * w;
         [
             size.0 as f32,
             size.1 as f32,
-            self.half.0 as f32,
-            self.half.1 as f32,
+            half.0 as f32,
+            half.1 as f32,
             self.gain as f32,
             self.ground as f32,
             self.scan as f32,
@@ -193,15 +239,23 @@ impl Look {
             self.picture as f32,
             self.bend as f32,
             self.low as f32,
+            DARKER as f32,
+            HUNT_ROWS as f32,
             0.,
-            0.,
-            0.,
+            (beam.off.0 * side) as f32,
+            (beam.off.1 * side) as f32,
+            beam.swell.0 as f32,
+            beam.swell.1 as f32,
+            (beam.hunt.0 * rows) as f32,
+            (beam.hunt.1 * rows) as f32,
+            (beam.hum.0 * rows) as f32,
+            (beam.hum.1 * rows) as f32,
         ]
     }
 }
 
-fn bytes(uniform: [f32; 24]) -> [u8; 96] {
-    let mut bytes = [0; 96];
+fn bytes(uniform: [f32; 32]) -> [u8; 128] {
+    let mut bytes = [0; 128];
     for (word, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(uniform) {
         *word = value.to_le_bytes();
     }
@@ -278,7 +332,7 @@ impl TubePass {
             ),
             buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tube look"),
-                contents: &[0; 96],
+                contents: &[0; 128],
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
             bound: None,
@@ -292,7 +346,8 @@ impl TubePass {
     }
 
     /// Gives the passes this frame's look and the picture they are drawn from: `panel` is the
-    /// panel's own transform, `picture` the console's pixels and how many columns they have.
+    /// panel's own transform, `picture` the console's pixels and how many columns they have,
+    /// `moment` the level and where the circuits have the beam.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &mut self,
@@ -300,16 +355,16 @@ impl TubePass {
         queue: &wgpu::Queue,
         panel: &wgpu::Buffer,
         picture: (&wgpu::TextureView, u32),
-        level: f64,
+        moment: Moment,
         size: (u32, u32),
         scale: f64,
         dim: f32,
     ) {
-        let look = Look::at(level, size, scale);
+        let look = Look::at(moment.level, size, scale);
         queue.write_buffer(
             &self.buffer,
             0,
-            &bytes(look.uniform(size, scale, dim, self.linear)),
+            &bytes(look.uniform(&moment.beam, size, scale, dim, self.linear)),
         );
         if self.bound.is_some() {
             return;

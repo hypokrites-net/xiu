@@ -1,7 +1,7 @@
 // The text of a tab switched on or off as an old tube television does it, drawn over the
 // finished picture of the tab (the console's pixels) in place of the panel's own pass. What a
 // moment looks like is given from outside (tube.rs); nothing here knows the time, and nothing is
-// random: every unevenness is the picture's own.
+// random: every unevenness is the picture's own, and where the shaking beam stands is given too.
 //
 // Only sums, products, quotients and square roots are reckoned here, no powers, logarithms or
 // waves of the graphics card's own: those differ from card to card in their last digits, and a
@@ -53,9 +53,21 @@ struct Tube {
     bend: f32,
     // how far the line's light has fallen from its brightest to the light kept (0 to 1)
     low: f32,
-    unused_a: f32,
-    unused_b: f32,
-    unused_c: f32,
+    // The beam while the circuits come up, or the supply falls away: all 0 is the steady beam.
+    // How many times what the picture is too large it is darker.
+    darker: f32,
+    // how many crests of the oscillator's wave lie between the panel's top and its bottom
+    hunt_rows: f32,
+    unused: f32,
+    // how far the beam stands off the middle, in pixels
+    off: vec2f,
+    // how much too large the picture is with the high voltage under its mark: a dark picture,
+    // and what a picture of full light adds
+    swell: vec2f,
+    // the oscillator's wave and the hum's bend, which shift the rows sideways: each is two
+    // waves a quarter turn apart, in pixels
+    hunt: vec2f,
+    hum: vec2f,
 }
 
 struct Vertex {
@@ -63,6 +75,8 @@ struct Vertex {
     @location(0) uv: vec2f,
     // the mean light of the picture's densest place, as wide as one pixel of the lit area shows
     @location(1) @interpolate(flat) densest: f32,
+    // how much too large this picture is: the more light it has, the more
+    @location(2) @interpolate(flat) swell: f32,
 }
 
 @group(0) @binding(0) var<uniform> panel: Panel;
@@ -153,6 +167,19 @@ fn bump(away: f32) -> f32 {
     return fall * fall;
 }
 
+// One wave from -1 to 1 for each 1 of `turns`, made of parabolas: no sine of the card's own.
+fn wave(turns: f32) -> f32 {
+    let u = 2. * fract(turns) - 1.;
+    return 4. * u * (1. - abs(u));
+}
+
+// How far the row at `down` (0 the panel's top, 1 its bottom) is shifted sideways, in pixels:
+// the wave of the hunting oscillator, which runs through the rows, and the hum's one bend.
+fn row_shift(down: f32) -> f32 {
+    return tube.hunt.x * wave(tube.hunt_rows * down) + tube.hunt.y * wave(tube.hunt_rows * down + 0.25)
+        + tube.hum.x * wave(down) + tube.hum.y * wave(down + 0.25);
+}
+
 // The area under the scan lines' darkness from 0 to `lines`: each line is bright in its middle
 // and dark at its edges, a parabola between.
 fn dark_area(lines: f32) -> vec2f {
@@ -184,8 +211,10 @@ fn coloured(mean: vec3f, shown: f32, rows: f32) -> vec3f {
     var narrow = vec3f(0.);
     var wide = vec3f(0.);
     var densest = vec2f(0.);
+    var all = vec3f(0.);
     for (var column = 0; column < count; column++) {
         let here = whole_column(column);
+        all += here;
         narrow += here;
         wide += here;
         if column >= few {
@@ -197,12 +226,19 @@ fn coloured(mean: vec3f, shown: f32, rows: f32) -> vec3f {
         densest = max(densest, vec2f(most_of(narrow) / f32(few), most_of(wide) / f32(more)));
     }
     let between = mix(densest.x, densest.y, clamp(pressed - f32(few), 0., 1.));
-    return Vertex(panel.projection * (panel.model * local), uv, between);
+    // The high voltage sags under the light the picture has to give: its mean light, found here
+    // from the same columns.
+    let swell = tube.swell.x + tube.swell.y * min(most_of(all) / f32(count), 1.);
+    return Vertex(panel.projection * (panel.model * local), uv, between, swell);
 }
 
 @fragment fn fs(v: Vertex) -> @location(0) vec4f {
-    let from_middle = (v.uv - vec2f(0.5)) * tube.size;
-    let lit = tube.half * tube.size;
+    // Where the circuits have the beam: off the middle, and this row shifted sideways. What
+    // is lit is found from there, so a row that is shifted leaves the panel bare where it came
+    // from, and nothing of the picture is read from past its edge.
+    let from_middle = (v.uv - vec2f(0.5)) * tube.size - tube.off - vec2f(row_shift(v.uv.y), 0.);
+    let half = tube.half * (1. + v.swell);
+    let lit = half * tube.size;
     // how far outside the lit area this pixel is
     let outside = length(max(abs(from_middle) - lit, vec2f(0.)));
     let reach = max(4. * tube.halo * step(0.001, tube.glow), 1.);
@@ -213,7 +249,7 @@ fn coloured(mean: vec3f, shown: f32, rows: f32) -> vec3f {
         // one in it) stands for a piece of the picture, some columns wide and some rows high.
         let texels = vec2f(textureDimensions(console));
         let limit = vec2i(texels) - vec2i(1);
-        let stretch = vec2f(0.5) / tube.half;
+        let stretch = vec2f(0.5) / half;
         let piece = max(stretch * texels / tube.size, vec2f(1.));
         let near = clamp(from_middle, -lit, lit);
         let centre = (vec2f(0.5) + near / tube.size * stretch) * texels;
@@ -270,7 +306,8 @@ fn coloured(mean: vec3f, shown: f32, rows: f32) -> vec3f {
             light = mix(light, picture, tube.picture);
             ink = mix(ink, min(sum.a, 1.), tube.picture);
         }
-        light = max(light, vec3f(tube.ground * tube.ground));
+        // with the high voltage under its mark the beam is weaker: darker as it is too large
+        light = max(light, vec3f(tube.ground * tube.ground)) * (1. - tube.darker * v.swell);
 
         // one pixel of soft edge, and around it the glow of what is lit there
         let inside = clamp(1. - outside, 0., 1.);

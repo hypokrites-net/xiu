@@ -6,7 +6,9 @@ use crate::paint::Painter;
 use crate::snapshot::{FORMAT, read_pixels, snapshot_texture};
 use crate::tube::{BEAM, LINE_PX, OPEN, PICTURE_BY};
 use xiu_core::controls::Chrome;
-use xiu_core::overlay::{TUBE_OFF_MS, TUBE_ON_MS, Tube};
+use xiu_core::overlay::{Beam, Moment, TUBE_OFF_MS, TUBE_ON_MS, Tube};
+
+mod beam;
 
 /// A shell's text of uneven density: long and short lines, some colours, the cursor.
 fn shell_text() -> Term {
@@ -30,13 +32,24 @@ fn shell_text() -> Term {
     text
 }
 
+/// The frame at a level with a steady beam; none: at rest.
 fn frame(
     scene: &mut TestConsole,
     gpu: &HeadlessDevice,
     text: &Term,
     level: Option<f64>,
 ) -> Vec<u8> {
-    scene.painter.set_tube(level);
+    drawn(scene, gpu, text, level.map(Moment::from))
+}
+
+/// The frame at a moment: its level, and the beam where the circuits have it.
+fn drawn(
+    scene: &mut TestConsole,
+    gpu: &HeadlessDevice,
+    text: &Term,
+    moment: Option<Moment>,
+) -> Vec<u8> {
+    scene.painter.set_tube(moment);
     scene.paint(gpu, text);
     scene.pixels(gpu, false)
 }
@@ -71,10 +84,11 @@ impl Ends {
         }
     }
 
-    /// The picture at `level` while it moves, else the still one.
-    fn at(&mut self, gpu: &HeadlessDevice, level: Option<f64>, shown: bool) -> Vec<u8> {
+    /// The picture at `level` (a moment of a switch: the beam is where the circuits have it)
+    /// while it moves, else the still one.
+    fn at(&mut self, gpu: &HeadlessDevice, level: Option<Moment>, shown: bool) -> Vec<u8> {
         match level {
-            Some(level) => frame(&mut self.scene, gpu, &self.text, Some(level)),
+            Some(level) => drawn(&mut self.scene, gpu, &self.text, Some(level)),
             None if shown => self.shown.clone(),
             None => self.hidden.clone(),
         }
@@ -90,7 +104,8 @@ fn tube_moments() {
         for percent in [0, 15, 30, 50, 75, 100] {
             let mut tube = Tube::new(!on);
             let start = tube.follow(on, 0, true);
-            assert_eq!(start, Some(if on { 0.0 } else { 1.0 }));
+            let from = start.map(|moment| moment.level);
+            assert_eq!(from, Some(if on { 0.0 } else { 1.0 }));
             let level = tube.follow(on, ms * percent / 100, true);
             let pixels = ends.at(&gpu, level, on);
             match percent {
@@ -656,7 +671,7 @@ fn over_a_scheme_only_the_lit_area_is_dimmed_and_as_much_as_under_still_text() {
     assert!(scene.painter.set_scheme("blue"));
     let (w, h) = scene.size;
     let mut paint = |level: Option<f64>| {
-        scene.painter.set_tube(level);
+        scene.painter.set_tube(level.map(Moment::from));
         scene.cache.begin_frame();
         scene.painter.paint_term(
             &gpu.device,
@@ -748,7 +763,7 @@ fn on_a_target_that_takes_linear_light_the_line_s_ground_is_as_dim() {
         let mut empty = term(cols, rows);
         empty.advance(b"\x1b[?25l");
         let target = snapshot_texture(&gpu.device, format, size.0, size.1);
-        painter.set_tube(Some(level));
+        painter.set_tube(Some(level.into()));
         cache.begin_frame();
         painter.paint_term(
             &gpu.device,
@@ -790,8 +805,9 @@ fn on_a_target_that_takes_linear_light_the_line_s_ground_is_as_dim() {
 }
 
 /// For people to look at: with `XIU_TUBE_PICTURES` naming a folder, the switch over a shell's
-/// text in the system's font is written there, eight moments of each direction side by side
-/// (`tv-on.png`, `tv-off.png`) and every frame at 60 a second (`on-000.png`, ...).
+/// text in the system's font is written there, the beam shaking as in a window's first switch:
+/// 24 moments of each direction, every 18 ms (`on-018ms.png` to `on-432ms.png`, and `off-`
+/// likewise), and eight of them side by side (`tv-on.png`, `tv-off.png`).
 #[test]
 fn pictures_of_the_switch() {
     let Some(folder) = std::env::var_os("XIU_TUBE_PICTURES") else {
@@ -831,7 +847,7 @@ fn pictures_of_the_switch() {
     let empty = term(cols, rows);
     let target = snapshot_texture(&gpu.device, FORMAT, size.0, size.1);
     let view = target.create_view(&Default::default());
-    let mut draw = |level: Option<f64>, shown: bool| {
+    let mut draw = |level: Option<Moment>, shown: bool| {
         let with_text = level.is_some() || shown;
         painter.set_tube(level);
         cache.begin_frame();
@@ -870,27 +886,26 @@ fn pictures_of_the_switch() {
             .unwrap();
     };
     for (name, on, ms) in [("on", true, TUBE_ON_MS), ("off", false, TUBE_OFF_MS)] {
+        // the first switch of a window: the beam shakes as its number has it
         let mut tube = Tube::new(!on);
+        tube.follow(on, 0, true);
         let mut frames = Vec::new();
-        for frame in 0.. {
-            let now = frame * 1000 / 60;
+        for moment in 1..=24 {
+            let now = ms * moment / 25;
             let level = tube.follow(on, now, true);
             let pixels = draw(level, on);
-            write(&format!("{name}-{frame:03}.png"), size, &pixels);
+            write(&format!("{name}-{now:03}ms.png"), size, &pixels);
             frames.push(pixels);
-            if now >= ms {
-                break;
-            }
         }
         // eight moments: the beam alone, the line growing (three), the picture ballooning
-        // (two), open and settling, clear; backwards for off
-        let shares = [0.08, 0.20, 0.38, 0.56, 0.70, 0.80, 0.90, 1.0];
+        // (two), open and settling, nearly clear; backwards for off
+        let shares = [0.08f64, 0.20, 0.38, 0.56, 0.70, 0.80, 0.90, 1.0];
         let mut strip = vec![0; (size.0 * 8 * size.1 * 4) as usize];
         for i in 0..8 {
             let share = if on { shares[i] } else { 1.0 - shares[7 - i] };
             let share = if !on && i == 7 { 0.92 } else { share };
-            let at = (share * ms as f64 * 60.0 / 1000.0).round() as usize;
-            let pixels = &frames[at.min(frames.len() - 1)];
+            let at = ((share * 25.0).round() as usize).clamp(1, 24) - 1;
+            let pixels = &frames[at];
             let wide = size.0 as usize * 4;
             for y in 0..size.1 as usize {
                 let to = y * wide * 8 + i * wide;

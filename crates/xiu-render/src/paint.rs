@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use xiu_core::controls::Chrome;
 use xiu_core::grid::{CellSize, Console as ConsoleSettings, Margins, grid_size};
+use xiu_core::overlay::Moment;
 use xiu_core::shell::{LineKind, View};
 #[cfg(test)]
 use xiu_draw::text::Text;
@@ -537,9 +538,9 @@ pub struct Painter {
     depth: Option<Depth>,
     pose: Pose,
     refresh: bool,
-    /// The level the text is drawn at while it is switched on or off ([`crate::tube`]); none at
-    /// rest, then the panel is drawn as ever.
-    tube: Option<f64>,
+    /// The moment the text is drawn at while it is switched on or off ([`crate::tube`]): its
+    /// level, and where the circuits have the beam. None at rest, then the panel is drawn as ever.
+    tube: Option<Moment>,
     /// Made at the first switch.
     tube_pass: Option<TubePass>,
     anisotropy: u16,
@@ -669,10 +670,10 @@ impl Painter {
         self.scene.set_post_pass(post);
     }
 
-    /// The level the text is drawn at from the next frame on ([`crate::tube`]); none: at rest.
+    /// The moment the text is drawn at from the next frame on ([`crate::tube`]); none: at rest.
     /// Level 1 is the clear picture, so it too is at rest: the panel as ever, pixel for pixel.
-    pub fn set_tube(&mut self, level: Option<f64>) {
-        self.tube = level.filter(|level| *level < 1.0);
+    pub fn set_tube(&mut self, moment: Option<Moment>) {
+        self.tube = moment.filter(|moment| moment.level < 1.0);
     }
 
     pub fn cell(&self) -> CellSize {
@@ -1077,7 +1078,7 @@ impl Painter {
             self.recorded.uniform_writes = usize::from(_wrote);
         }
         let tube = self.tube.is_some();
-        if let (Some(level), Some(depth)) = (self.tube, &self.depth) {
+        if let (Some(moment), Some(depth)) = (self.tube, &self.depth) {
             let dim = if self.tube_over_page {
                 1.
             } else if scheme.is_some() {
@@ -1094,7 +1095,7 @@ impl Painter {
                 queue,
                 self.panel.transform(),
                 (&console.view, console.texture.width()),
-                level,
+                moment,
                 depth.size,
                 self.scale,
                 dim,
