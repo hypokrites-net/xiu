@@ -591,33 +591,6 @@ pub fn double_click() -> DoubleClick {
     DoubleClick::default()
 }
 
-#[cfg(all(test, windows))]
-mod tests {
-    use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SM_CXDOUBLECLK, SM_CYDOUBLECLK};
-
-    /// The double click on the top strip is this computer's: its time, and its rectangle's width
-    /// and height each from its own setting (read here the same way, at 96 DPI).
-    #[test]
-    fn a_double_click_is_windows_own_setting() {
-        let d = super::double_click();
-        // SAFETY: each reads a system setting and takes no pointer.
-        let (ms, cx, cy) = unsafe {
-            (
-                GetDoubleClickTime(),
-                GetSystemMetricsForDpi(SM_CXDOUBLECLK, 96),
-                GetSystemMetricsForDpi(SM_CYDOUBLECLK, 96),
-            )
-        };
-        assert!(ms > 0 && cx > 0 && cy > 0, "{ms} {cx} {cy}");
-        assert_eq!(
-            (d.ms, d.px, d.py),
-            (f64::from(ms), f64::from(cx), f64::from(cy))
-        );
-    }
-}
-
 #[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum EndMsg {
@@ -863,6 +836,33 @@ fn pipe_bytes_wake_the_event_loop_without_installing_a_signal_handler() {
         assert_eq!(
             got,
             (byte == 1).then_some(xiu_core::wake::UserEvent::EndSession)
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SM_CXDOUBLECLK, SM_CYDOUBLECLK};
+
+    /// The double click on the top strip is this computer's: its time, and its rectangle's width
+    /// and height each from its own setting (read here the same way, at 96 DPI).
+    #[test]
+    fn a_double_click_is_windows_own_setting() {
+        let d = super::double_click();
+        // SAFETY: each reads a system setting and takes no pointer.
+        let (ms, cx, cy) = unsafe {
+            (
+                GetDoubleClickTime(),
+                GetSystemMetricsForDpi(SM_CXDOUBLECLK, 96),
+                GetSystemMetricsForDpi(SM_CYDOUBLECLK, 96),
+            )
+        };
+        assert!(ms > 0 && cx > 0 && cy > 0, "{ms} {cx} {cy}");
+        assert_eq!(
+            (d.ms, d.px, d.py),
+            (f64::from(ms), f64::from(cx), f64::from(cy))
         );
     }
 }

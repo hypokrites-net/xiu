@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- For those who build Xiu: no test module written out inside a file stands before other code any more, which the Clippy of Rust 1.101 refuses.
 - The row of tabs belongs to the window: it stays and works while the text is hidden, a page ends where it begins, and
   Xiu starts with the shell hidden (`λ`, the circle, `F13` or `` Ctrl+Shift+` `` bring it up; the setting `shell = "on"`
   starts with it). The console is tab 0 in commands, and the title of what is in front stands in the window's first line.

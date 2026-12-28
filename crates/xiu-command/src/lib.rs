@@ -48,22 +48,6 @@ const fn shown(cargo: &str) -> ([u8; 48], usize) {
     (to, len)
 }
 
-#[cfg(test)]
-mod version_tests {
-    #[test]
-    fn a_build_shows_its_four_numbers_and_its_letter() {
-        for (cargo, want) in [
-            ("1.0.0-alpha", "1.0.0a"),
-            ("1.0.1-alpha.8", "1.0.1.8a"),
-            ("1.0.1-beta.12", "1.0.1.12b"),
-            ("1.0.2", "1.0.2"),
-        ] {
-            let (text, len) = super::shown(cargo);
-            assert_eq!(std::str::from_utf8(&text[..len]).unwrap(), want);
-        }
-    }
-}
-
 /// The authorization a command requires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rating {
@@ -329,4 +313,20 @@ pub trait Context {
     fn profile(&mut self, request: ProfileRequest<'_>) -> Result<String, &'static str>;
     /// Queue a return to flat, or report the scene model's static usage error.
     fn reset_scene(&mut self, args: &[String]) -> Result<(), &'static str>;
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn a_build_shows_its_four_numbers_and_its_letter() {
+        for (cargo, want) in [
+            ("1.0.0-alpha", "1.0.0a"),
+            ("1.0.1-alpha.8", "1.0.1.8a"),
+            ("1.0.1-beta.12", "1.0.1.12b"),
+            ("1.0.2", "1.0.2"),
+        ] {
+            let (text, len) = super::shown(cargo);
+            assert_eq!(std::str::from_utf8(&text[..len]).unwrap(), want);
+        }
+    }
 }
