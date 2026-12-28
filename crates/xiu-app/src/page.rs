@@ -3,21 +3,28 @@
 //! decoded RGBA images (64 MiB) and the font/image lookup tables (8 MiB).
 mod clock;
 mod files;
+mod glide;
 pub(crate) mod input;
 pub(crate) mod loading;
+pub(crate) mod own;
 #[cfg(test)]
-mod page_set;
+pub(crate) mod page_set;
 mod places;
 pub(crate) mod reading;
 mod select;
-use std::sync::{Arc, Mutex};
+pub(crate) mod web;
+pub(crate) use glide::Bar;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::{collections::HashMap, path::Path};
 
 use lhtml_engine::{
     DocumentInput, DocumentSession, Engine, Viewport,
     display_list::{
-        DisplayList, Fingerprint, FontDescriptor, FontSource, FontStyle as ListStyle,
-        FormatVersion, ImageDescriptor, ImageIndex, MAX_VARIATIONS,
+        Color, DisplayList, Fingerprint, FontDescriptor, FontSource, FontStyle as ListStyle,
+        FormatVersion, ImageDescriptor, ImageIndex, MAX_VARIATIONS, Rect,
     },
 };
 use lhtml_image::{BuiltinDecoder, ImageFormat};
@@ -67,10 +74,15 @@ fn system_page(path: &Path) -> Result<LocalPage<CosmicTextSystem>, String> {
 }
 
 pub(crate) fn load(path: &Path) -> Result<Box<dyn PageSource>, String> {
+    // For a snapshot, which has no window and reads no preferences: nobody has named a site.
+    if path.to_str().is_some_and(|p| p.starts_with("https://")) {
+        return Err("a snapshot shows no page of the web".into());
+    }
     Ok(Box::new(system_page(path)?))
 }
 
 struct LocalPage<T: TextSystem> {
+    revision: u64,
     navigation: input::Navigation,
     selection: Option<select::Selection>,
     widths: select::Widths,
@@ -80,7 +92,17 @@ struct LocalPage<T: TextSystem> {
     /// What an input method has in the focused field and has not committed.
     composed: String,
     strict: bool,
+    /// Xiu wrote it, so its buttons are the window's.
+    own: bool,
+    /// Where a page of the web came from, also when Xiu wrote in its place why it is not shown. A page from a file has
+    /// none, and so no way to the web.
+    site: Option<web::Site>,
     origin: [f32; 2],
+    /// Where the page is going, while it is on the way.
+    way: Option<glide::Way>,
+    /// Whether it lets the window show a scroll bar, and whether somebody has hold of that.
+    bar: bool,
+    bar_held: bool,
     places: places::Places,
     clock: clock::Clock,
     session: DocumentSession,
@@ -131,13 +153,19 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
         strict: bool,
     ) -> Result<Self, String> {
         let mut page = Self {
+            revision: 0,
             navigation: input::Navigation::default(),
             selection: None,
             widths: select::Widths::default(),
             painted: None,
             composed: String::new(),
             strict,
+            own: false,
+            site: None,
             origin: [0.; 2],
+            way: None,
+            bar: false,
+            bar_held: false,
             places: places::Places::default(),
             clock: clock::Clock::default(),
             session,
@@ -166,6 +194,7 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
             }
             self.show_error(reason)?;
         }
+        self.ask_bar();
         let list = &self.session.rendered().display_list;
         self.fonts.last_color_face = None;
         self.fonts.mapped = Vec::new();
@@ -197,6 +226,7 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
     /// Puts the selection into the list that is drawn. The faces are looked up by where they are
     /// in that list, so they are found there from now on.
     fn paint_selection(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         if self.selection.is_some() {
             self.measure();
         }
@@ -204,11 +234,10 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
         let painted = |s: &select::Selection| s.painted(list, &self.widths);
         self.painted = self.selection.as_ref().and_then(painted);
         self.hold_outline();
+        self.paint_fields();
         let list = &self.session.rendered().display_list;
         let faces = &self.painted.as_ref().unwrap_or(list).fonts;
-        for ((address, _), face) in self.fonts.mapped.iter_mut().zip(faces) {
-            *address = std::ptr::from_ref(face).addr();
-        }
+        self.fonts.bind_faces(faces);
     }
 
     fn measure(&mut self) {
@@ -268,6 +297,10 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
 }
 
 impl<T: TextSystem + GlyphRasterizer + Send> PageSource for LocalPage<T> {
+    fn paint_revision(&self) -> Option<u64> {
+        Some(self.revision)
+    }
+
     fn failed(&self) -> bool {
         self.fonts.failed
     }
@@ -304,6 +337,11 @@ impl<T: TextSystem + GlyphRasterizer + Send> PageSource for LocalPage<T> {
             log::warn!("{why}");
         }
         self.find_moved();
+    }
+
+    fn thumb(&self) -> Option<(Rect, Color)> {
+        let bar = self.bar_now()?;
+        Some((bar.thumb, glide::Bar::colour(self.bar_held)))
     }
 
     fn parts(&mut self) -> (&DisplayList, &mut dyn PageRasterizer, &mut dyn ImageSource) {
@@ -347,8 +385,22 @@ fn image_key(desc: &ImageDescriptor, reply: &Resource) -> Option<ImageKey> {
 #[derive(Default)]
 struct Images {
     index: Vec<Option<ImageKey>>,
-    decoded: HashMap<ImageKey, Option<Rgba8Image>>,
+    decoded: HashMap<ImageKey, Option<Decoded>>,
     bytes: usize,
+}
+
+struct Decoded {
+    /// Never given again, so the drawer knows these pixels by it.
+    name: u64,
+    image: Rgba8Image,
+}
+
+impl Decoded {
+    fn new(image: Rgba8Image) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self { name, image }
+    }
 }
 
 impl Images {
@@ -379,10 +431,10 @@ impl Images {
                     }
                     let img = decode(&reply.bytes, desc, bytes)?;
                     live += img.pixels.len();
-                    Some(img)
+                    Some(Decoded::new(img))
                 });
-                if let Some(img) = &image {
-                    self.bytes += img.pixels.len();
+                if let Some(decoded) = &image {
+                    self.bytes += decoded.image.pixels.len();
                 }
                 self.decoded.insert(key.clone(), image);
                 Some(key)
@@ -434,11 +486,21 @@ fn ends_whole(png: &[u8]) -> bool {
     false
 }
 
-impl ImageSource for Images {
-    fn image(&mut self, index: ImageIndex) -> Option<Rgba8Image> {
+impl Images {
+    fn decoded(&self, index: ImageIndex) -> Option<&Decoded> {
         self.decoded
             .get(self.index.get(index.0 as usize)?.as_ref()?)?
-            .clone()
+            .as_ref()
+    }
+}
+
+impl ImageSource for Images {
+    fn name(&self, index: ImageIndex) -> Option<u64> {
+        Some(self.decoded(index)?.name)
+    }
+
+    fn image(&mut self, index: ImageIndex) -> Option<Rgba8Image> {
+        Some(self.decoded(index)?.image.clone())
     }
 }
 
@@ -560,6 +622,12 @@ fn straighten_color(pixels: &mut [u8], glyph: u32, outline_ids: &[u16]) {
 }
 
 impl<T: TextSystem + GlyphRasterizer> PageRasterizer for Fonts<T> {
+    fn bind_faces(&mut self, faces: &[FontDescriptor]) {
+        for ((address, _), face) in self.mapped.iter_mut().zip(faces) {
+            *address = std::ptr::from_ref(face).addr();
+        }
+    }
+
     fn normalized_variations(&mut self, face: &FontDescriptor) -> Option<Box<[i16]>> {
         if self.failed {
             return None;
@@ -635,11 +703,7 @@ pub(crate) mod tests {
     use super::*;
     use lhtml_engine::display_list::{DisplayItem, TextRun};
     use lhtml_text::FixedTextSystem;
-    use std::{
-        fs,
-        path::PathBuf,
-        sync::atomic::{AtomicU32, AtomicU64, Ordering},
-    };
+    use std::{fs, path::PathBuf, sync::atomic::AtomicU32};
     use url::Url;
     use xiu_render::page::{
         glyphs::{PAGE_RASTER_VERSION, RasterVersion, Strike},
@@ -651,7 +715,7 @@ pub(crate) mod tests {
         "/../xiu-draw/tests/fixtures/marker.png"
     ));
 
-    pub(crate) struct Folder(PathBuf);
+    pub(crate) struct Folder(pub(crate) PathBuf);
 
     impl Folder {
         pub(crate) fn new() -> Self {
@@ -738,14 +802,24 @@ pub(crate) mod tests {
         use input::{Command, Interactive};
         let tmp = Folder::new();
         let mut page = fixed(&tmp.page("<p>One</p><p style='font-weight:700'>Two</p>"));
+        let mut previous = None;
         let mut found = |command| {
             page.send(command);
+            let revision = page.paint_revision().unwrap();
+            assert_ne!(previous.replace(revision), Some(revision));
             let (list, faces, _) = page.parts();
             let marks = list.items.len();
             assert!(!list.fonts.is_empty());
             for face in &list.fonts {
                 assert!(faces.normalized_variations(face).is_some());
             }
+            let copy = list.clone();
+            faces.bind_faces(&copy.fonts);
+            for face in &copy.fonts {
+                assert!(faces.normalized_variations(face).is_some());
+            }
+            faces.bind_faces(&list.fonts);
+            assert_eq!(page.paint_revision(), Some(revision));
             marks
         };
         let plain = found(Command::Hover(None));
@@ -879,7 +953,7 @@ pub(crate) mod tests {
         page.layout([300., 200.], 2.).unwrap();
         check(&page);
         let next = Url::from_file_path(path.with_file_name("next.html")).unwrap();
-        let mut request = loading::Request::local(next, [0.; 2], vec![]);
+        let mut request = loading::Request::local(next, [0.; 2], vec![], vec![]);
         request.generation = 1;
         let next = request
             .read(Engine::with_fixed_font(), |_, _| None, &Default::default())
@@ -1261,8 +1335,11 @@ pub(crate) mod tests {
             .unwrap()
             .as_ref()
             .unwrap()
+            .image
             .pixels
             .as_ptr();
+        let name = page.images.name(ImageIndex(0));
+        assert!(name.is_some());
         fs::remove_file(&image_path).unwrap();
         page.layout([400., 300.], 2.).unwrap();
         assert_eq!(page.session.viewport().device_pixel_ratio, 2.);
@@ -1276,10 +1353,12 @@ pub(crate) mod tests {
                 .unwrap()
                 .as_ref()
                 .unwrap()
+                .image
                 .pixels
                 .as_ptr(),
             heap
         );
+        assert_eq!(page.images.name(ImageIndex(0)), name, "uploaded once");
     }
 
     #[test]

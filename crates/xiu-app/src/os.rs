@@ -11,6 +11,7 @@ use xiu_core::controls::DoubleClick;
 mod desktop_settings;
 #[cfg(target_os = "linux")]
 pub(crate) use desktop_settings::Monitor;
+pub(crate) mod graphics;
 pub(crate) mod window_icon;
 
 #[cfg(target_os = "linux")]

@@ -1,5 +1,6 @@
 //! "What still runs in this tab", decided from a process list without I/O: the job's processes on
-//! Windows. Names only, never arguments.
+//! Windows. Names only. The one look at a command line is at zeta's own, and only a yes or no is kept of it
+//! ([`Proc::idle_helper`]).
 
 /// A process of a tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7,9 +8,70 @@ pub struct Proc {
     pub pid: u32,
     /// Its executable's file name (`vim.exe`), or empty when it could not be read.
     pub name: String,
+    /// It is a helper that the shell zeta keeps ready at its prompt, so a part of the shell and nothing that runs
+    /// ([`is_idle_helper`]). What such a helper starts is a process of its own, and counts.
+    pub idle_helper: bool,
 }
 
-/// What runs besides the shell: every process of the tab but the shell itself, by name (`?` when unreadable), in
+/// The words after its name with which zeta starts a helper that waits. One with work has a third.
+const IDLE_HELPER: [&str; 2] = ["--zeta-worker", "11"];
+
+/// Whether the process `name` is an idle helper of zeta. `started_so` reads how it was started and is asked for
+/// zeta's processes alone. When it cannot tell (`None`), the process counts as a program.
+pub fn is_idle_helper(name: &str, started_so: impl FnOnce() -> Option<bool>) -> bool {
+    same_program(name, "zeta") && started_so() == Some(true)
+}
+
+/// Whether `/proc/<pid>/cmdline`, words that each end with a NUL, is that of an idle helper.
+pub fn idle_helper_words(cmdline: &[u8]) -> bool {
+    let Some(words) = cmdline.strip_suffix(&[0]) else {
+        return false;
+    };
+    words
+        .split(|&b| b == 0)
+        .skip(1)
+        .eq(IDLE_HELPER.map(str::as_bytes))
+}
+
+/// The same of a Windows command line, where the program's name may stand in quotes and so may each word.
+pub fn idle_helper_line(line: &str) -> bool {
+    let rest = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"').map(|(_, rest)| rest),
+        None => line.find([' ', '\t']).map(|at| &line[at..]),
+    };
+    let Some(rest) = rest.filter(|rest| rest.starts_with([' ', '\t'])) else {
+        return false;
+    };
+    let bare = |word| {
+        let inner = str::strip_prefix(word, '"').and_then(|w| w.strip_suffix('"'));
+        inner.unwrap_or(word)
+    };
+    rest.split([' ', '\t'])
+        .filter(|word| !word.is_empty())
+        .map(bare)
+        .eq(IDLE_HELPER)
+}
+
+/// The names as a question says them: each once, in the order they first come, with its number if there are more
+/// (`cargo.exe (3)`).
+pub fn counted(names: &[String]) -> Vec<String> {
+    let mut each: Vec<(&String, usize)> = Vec::new();
+    for name in names {
+        match each.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, n)) => *n += 1,
+            None => each.push((name, 1)),
+        }
+    }
+    each.into_iter()
+        .map(|(name, n)| match n {
+            1 => name.clone(),
+            _ => format!("{name} ({n})"),
+        })
+        .collect()
+}
+
+/// What runs besides the shell: every process of the tab but the shell itself and the helpers it keeps ready, by
+/// name (`?` when unreadable), in
 /// the list's order. An idle shell's tab gives none, and closes at once. When the tab's processes cannot be
 /// told (`None`: no job, or it could not be read), neither can this: such a tab is asked about, like an opaque one.
 ///
@@ -19,7 +81,7 @@ pub fn besides_shell(procs: Option<&[Proc]>, shell_pid: u32) -> Option<Vec<Strin
     Some(
         procs?
             .iter()
-            .filter(|p| p.pid != shell_pid)
+            .filter(|p| !p.idle_helper && p.pid != shell_pid)
             .map(shown)
             .collect(),
     )
@@ -38,7 +100,7 @@ pub fn besides_started_shell(
     Some(
         procs?
             .iter()
-            .filter(|p| p.pid != shell_pid || !same_program(&p.name, shell))
+            .filter(|p| !p.idle_helper && (p.pid != shell_pid || !same_program(&p.name, shell)))
             .map(shown)
             .collect(),
     )
@@ -76,7 +138,8 @@ pub fn besides_own_program(
     program: &str,
 ) -> Option<Vec<String>> {
     if !SHELLS.iter().any(|s| same_program(program, s)) {
-        return Some(procs?.iter().map(shown).collect());
+        let programs = procs?.iter().filter(|p| !p.idle_helper);
+        return Some(programs.map(shown).collect());
     }
     let mut besides = besides_started_shell(procs, pid, started)?;
     // Git's `bin\bash.exe` starts the `usr\bin\bash.exe` beside it and waits for that. Both are the one shell.
@@ -189,7 +252,92 @@ mod tests {
         Proc {
             pid,
             name: name.into(),
+            idle_helper: false,
         }
+    }
+
+    /// zeta keeps helpers ready at its prompt. Only the exact two words make one: with a third it has a job's work,
+    /// and a program of another name may use the same words for anything.
+    #[test]
+    fn only_zeta_with_exactly_the_two_words_is_an_idle_helper() {
+        for (words, idle) in [
+            (&b"zeta\0--zeta-worker\x0011\0"[..], true),
+            (b"/opt/my tools/zeta\0--zeta-worker\x0011\0", true),
+            (b"zeta\0--zeta-worker\x0011\x004242\0", false),
+            (b"zeta\0--zeta-worker\x0011\0\0", false),
+            (b"zeta\0--zeta-worker\x0012\0", false),
+            (b"zeta\0--zeta-worker\0", false),
+            (b"zeta\0--zeta-worker 11\0", false),
+            (b"zeta\0", false),
+            (b"", false),
+        ] {
+            let shown = String::from_utf8_lossy(words);
+            assert_eq!(idle_helper_words(words), idle, "{shown:?}");
+        }
+        for (line, idle) in [
+            ("zeta --zeta-worker 11", true),
+            (r#""C:\my tools\zeta.exe" --zeta-worker 11"#, true),
+            (r#""C:\my tools\zeta.exe"  "--zeta-worker" "11" "#, true),
+            (r"C:\tools\zeta.exe --zeta-worker 11 4242", false),
+            (r#"zeta --zeta-worker 11 """#, false),
+            (r#"zeta "--zeta-worker 11""#, false),
+            ("zeta --zeta-worker 12", false),
+            ("zeta --zeta-worker", false),
+            ("zeta", false),
+            (r#""zeta"#, false),
+            ("", false),
+        ] {
+            assert_eq!(idle_helper_line(line), idle, "{line:?}");
+        }
+        for name in ["zeta", "zeta.exe", "Zeta.EXE"] {
+            assert!(is_idle_helper(name, || Some(true)), "{name}");
+            assert!(!is_idle_helper(name, || Some(false)), "{name}");
+            assert!(!is_idle_helper(name, || None), "{name}, unreadable");
+        }
+        for name in ["vim", "zetas", "", "?"] {
+            let read = || panic!("the words of {name:?} are not looked at");
+            assert!(!is_idle_helper(name, read));
+        }
+    }
+
+    /// The helpers are the shell's own, in every way of asking what runs. A program that a helper started is not.
+    #[test]
+    fn idle_helpers_are_left_out_and_what_they_start_counts() {
+        let helper = |pid| Proc {
+            idle_helper: true,
+            ..p(pid, "zeta.exe")
+        };
+        let idle = [p(10, "zeta.exe"), helper(11), helper(12)];
+        let mut busy = idle.to_vec();
+        busy.push(p(13, "cargo.exe"));
+        let mut works = idle.to_vec();
+        works.push(p(13, "zeta.exe"));
+        for (list, runs) in [
+            (&idle[..], &[][..]),
+            (&busy, &["cargo.exe"]),
+            (&works, &["zeta.exe"]),
+        ] {
+            let runs: Vec<String> = runs.iter().map(|r| r.to_string()).collect();
+            let list = Some(list);
+            assert_eq!(besides_shell(list, 10).as_ref(), Some(&runs));
+            let started = besides_started_shell(list, 10, "zeta.exe");
+            assert_eq!(started.as_ref(), Some(&runs));
+            let own = besides_own_program(list, 10, "zeta.exe", "zeta");
+            assert_eq!(own.as_ref(), Some(&runs));
+        }
+        // A tab of another program, in which a zeta waits with its helper.
+        let other = [p(10, "tool.exe"), p(11, "zeta.exe"), helper(12)];
+        let own = besides_own_program(Some(&other), 10, "tool.exe", "tool");
+        assert_eq!(own.unwrap(), ["tool.exe", "zeta.exe"]);
+    }
+
+    /// Six of one name filled the question and said nothing more than one of them with its number.
+    #[test]
+    fn programs_of_one_name_are_said_once_with_their_number() {
+        let names = ["cargo.exe", "vim.exe", "cargo.exe", "cargo.exe"].map(String::from);
+        assert_eq!(counted(&names), ["cargo.exe (3)", "vim.exe"]);
+        assert_eq!(counted(&names[..2]), ["cargo.exe", "vim.exe"]);
+        assert!(counted(&[]).is_empty());
     }
 
     #[test]

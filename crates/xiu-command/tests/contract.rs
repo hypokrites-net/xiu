@@ -82,8 +82,10 @@ fn builtin_names_and_ratings_are_pinned_in_help_order() {
         [
             ("backend".into(), Query),
             ("console".into(), Act),
+            ("frames".into(), Act),
             ("help".into(), Query),
             ("mystify".into(), Act),
+            ("new-tabs".into(), Act),
             ("opacity".into(), Act),
             ("open".into(), Act),
             ("overlay".into(), Act),
@@ -93,6 +95,7 @@ fn builtin_names_and_ratings_are_pinned_in_help_order() {
             ("profile new".into(), Act),
             ("profile set".into(), Act),
             ("profile show".into(), Act),
+            ("recent".into(), Act),
             ("right-click".into(), Act),
             ("root".into(), Act),
             ("row".into(), Act),
@@ -117,7 +120,8 @@ fn new_commands_do_not_renumber_older_commands_in_audit_records() {
             .map(|h| registry.audit_id(h.name))
             .collect::<Vec<_>>(),
         [
-            1, 22, 2, 3, 20, 12, 4, 13, 18, 14, 17, 16, 15, 23, 21, 19, 9, 5, 6, 11, 10, 7, 8
+            1, 22, 26, 2, 3, 24, 20, 12, 4, 13, 18, 14, 17, 16, 15, 25, 23, 21, 19, 9, 5, 6, 11,
+            10, 7, 8
         ]
     );
     assert_eq!(
@@ -125,7 +129,8 @@ fn new_commands_do_not_renumber_older_commands_in_audit_records() {
         Err(RegisterError::DuplicateName)
     );
     registry.register(StandIn(&["a"], Query)).unwrap();
-    assert_eq!(registry.audit_id(&["a"]), 24);
+    assert_eq!(registry.audit_id(&["a"]), 27);
+    assert_eq!(registry.audit_id(&["frames"]), 26);
     assert_eq!(registry.audit_id(&["right-click"]), 23);
     assert_eq!(registry.audit_id(&["console"]), 22);
     assert_eq!(registry.audit_id(&["root"]), 21);

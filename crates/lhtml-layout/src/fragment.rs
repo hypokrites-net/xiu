@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use lhtml_css::properties::Position;
+use lhtml_css::properties::{Direction, Position, ScrollbarWidth};
 use lhtml_css::{ComputedValues, Rgba};
 use lhtml_dom::{Document, NodeId};
 use lhtml_text::ShapedGlyph;
@@ -77,9 +77,6 @@ pub struct BoxFragment {
     /// reach before the scrollport's start (right to left, reversed), which the engine makes
     /// room for by moving them this far.
     pub scroll_origin: (f32, f32),
-    /// The thumb of an overlay scroll bar, relative to the content box, drawn over the
-    /// box's contents. Layout leaves it out; the engine sets a list box's before painting.
-    pub scroll_thumb: Option<Box<Rect>>,
     /// A fieldset's block-start border around its rendered legend (HTML §15.3.13).
     // Only fieldsets with a rendered legend allocate this. Keeping it
     // out of line leaves room for flex baselines in the common fragment.
@@ -378,6 +375,60 @@ impl BoxFragment {
             height: (area.bottom() - self.content.height - self.padding.bottom).max(0.),
         }
     }
+
+    /// The bars that show where a box is scrolled to: down its end edge and along its bottom.
+    /// They lie over its contents, each only while the user can scroll that way. With
+    /// `scrollbar-width: none` it still scrolls, without a bar (css-scrollbars-1 §4).
+    pub fn scroll_bars(&self) -> [Option<ScrollBar>; 2] {
+        let s = &self.style;
+        if self.scrollable_overflow.is_none() || s.scrollbar_width == ScrollbarWidth::None {
+            return [None; 2];
+        }
+        let range = self.scroll_range();
+        let down = s.overflow_y.user_scrollable() && range.height >= 1.;
+        let across = s.overflow_x.user_scrollable() && range.width >= 1.;
+        let port = self.padding_box();
+        let (width, height) = (SCROLL_BAR.min(port.width), SCROLL_BAR.min(port.height));
+        let start = s.direction == Direction::Rtl;
+        // where both are, neither has the corner
+        let (corner_x, corner_y) = (if down { width } else { 0. }, if across { height } else { 0. });
+        // where the thumb starts and its length on a track that shows `shown` of `shown + range`
+        let thumb = |track: f32, shown: f32, range: f32, offset: f32| {
+            let length = (track * shown / (shown + range)).max(MIN_SCROLL_THUMB.min(track));
+            ((track - length) * offset / range, length)
+        };
+        [
+            down.then(|| {
+                let x = if start { port.x } else { port.right() - width };
+                let track = Rect::new(x, port.y, width, port.height - corner_y);
+                let (at, length) = thumb(track.height, port.height, range.height, self.scroll_offset.1);
+                ScrollBar {
+                    track,
+                    thumb: Rect::new(x, track.y + at, width, length),
+                }
+            }),
+            across.then(|| {
+                let x = if start { port.x + corner_x } else { port.x };
+                let track = Rect::new(x, port.bottom() - height, port.width - corner_x, height);
+                let (at, length) = thumb(track.width, port.width, range.width, self.scroll_offset.0);
+                ScrollBar {
+                    track,
+                    thumb: Rect::new(x + at, track.y, length, height),
+                }
+            }),
+        ]
+    }
+}
+
+/// A scroll bar's thickness and its thumb's least length, in CSS px.
+const SCROLL_BAR: f32 = 8.;
+const MIN_SCROLL_THUMB: f32 = 16.;
+
+/// An overlay scroll bar, placed as its box's border box is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollBar {
+    pub track: Rect,
+    pub thumb: Rect,
 }
 
 /// Natural width and height the view box percentages resolve against: both dimensions
@@ -482,7 +533,7 @@ pub struct Sides {
 /// (css-overflow-3 §2.2, css-align-3 §5.3): reversed flow and content alignment can put
 /// reachable content to the left or above the scrollport.
 pub fn overflow_sides(s: &ComputedValues) -> (Sides, Sides) {
-    use lhtml_css::properties::{Alignment, Direction, Display, FlexDirection, FlexWrap, WritingMode};
+    use lhtml_css::properties::{Alignment, Display, FlexDirection, FlexWrap, WritingMode};
     fn flow(reversed: bool) -> Sides {
         Sides {
             before: reversed,
@@ -511,7 +562,7 @@ pub fn overflow_sides(s: &ComputedValues) -> (Sides, Sides) {
             s.flex_direction,
             FlexDirection::RowReverse | FlexDirection::ColumnReverse
         );
-        let wrap = matches!(s.flex_wrap, FlexWrap::WrapReverse | FlexWrap::BalanceReverse);
+        let wrap = matches!(s.used_flex_wrap(), FlexWrap::WrapReverse | FlexWrap::BalanceReverse);
         if s.flex_direction.row() {
             inline = aligned(s.justify_content, rtl, reverse);
             block = aligned(s.align_content, right_to_left, wrap);
@@ -520,8 +571,9 @@ pub fn overflow_sides(s: &ComputedValues) -> (Sides, Sides) {
             inline = aligned(s.align_content, rtl, wrap);
         }
     } else if matches!(s.display, Display::Grid | Display::InlineGrid) {
-        inline = aligned(s.justify_content, rtl, false);
-        block = aligned(s.align_content, right_to_left, false);
+        let (inline_reverse, block_reverse) = crate::flow::grid::reversed_axes(s);
+        inline = aligned(s.justify_content, rtl, inline_reverse);
+        block = aligned(s.align_content, right_to_left, block_reverse);
     }
     if s.writing_mode == WritingMode::HorizontalTb {
         (inline, block)
@@ -945,6 +997,8 @@ pub struct FragmentTree {
     pub root: Option<BoxFragment>,
     /// The viewport it was laid out in.
     pub viewport: Size,
+    /// The host draws no scroll bars. Layout leaves it off; the engine sets it before painting.
+    pub scroll_bars_hidden: bool,
     /// The scrollable overflow: everything's extent from the origin, at least the viewport.
     pub scrollable: Size,
     /// How far the page is scrolled under the viewport, within [`FragmentTree::page_range`].

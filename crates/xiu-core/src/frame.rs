@@ -203,10 +203,60 @@ impl FirstFrame {
     }
 }
 
+/// How long one frame is in the making: from its start to its hand-over to the system, without the waits for the
+/// screen in between. Every time is the caller's, so nothing here reads a clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Making {
+    since: std::time::Instant,
+    spent: std::time::Duration,
+    waits: bool,
+}
+
+impl Making {
+    pub fn start(now: std::time::Instant) -> Self {
+        Making {
+            since: now,
+            spent: std::time::Duration::ZERO,
+            waits: false,
+        }
+    }
+
+    /// The wait for the screen begins, or is over: what lies between the two is not counted.
+    pub fn wait(&mut self, now: std::time::Instant, waits: bool) {
+        self.spent = self.spent(now);
+        self.since = now;
+        self.waits = waits;
+    }
+
+    pub fn spent(&self, now: std::time::Instant) -> std::time::Duration {
+        if self.waits {
+            return self.spent;
+        }
+        self.spent + now.saturating_duration_since(self.since)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    /// A screen of 60 Hz holds most frames back for some 16 ms. Were that counted, every frame would seem as slow as
+    /// the screen, however fast it was made.
+    #[test]
+    fn a_frame_takes_as_long_as_its_making_without_the_wait_for_the_screen() {
+        let start = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut making = Making::start(start);
+        assert_eq!(making.spent(start + ms(3)), ms(3));
+        making.wait(start + ms(3), true);
+        assert_eq!(making.spent(start + ms(10)), ms(3));
+        making.wait(start + ms(15), false);
+        // A surface that was out of date is asked again, and that is a second wait.
+        making.wait(start + ms(16), true);
+        making.wait(start + ms(30), false);
+        assert_eq!(making.spent(start + ms(31)), ms(5));
+    }
 
     #[test]
     fn a_change_after_giving_up_asks_for_frames_again() {

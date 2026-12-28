@@ -1,6 +1,6 @@
 //! Where the window's place is kept, per OS account: the registry on Windows
-//! (HKCU\Software\Liminal\Xiu, values `place`, `scheme`, `row`, `tabs`, `right-click`, `effect`, `opacity`, `shell`
-//! and `tip`), the XDG
+//! (HKCU\Software\Liminal\Xiu, values `place`, `scheme`, `row`, `tabs`, `right-click`, `new-tabs`, `recent`, `effect`,
+//! `places`, `sites`, `opacity`, `frames`, `ask-quit`, `shell` and `tip`), the XDG
 //! state folder on Linux (liminal-xiu/window.toml). `LIMINAL_XIU_STATE` names a folder that is used instead, on either
 //! OS, for checks and tests. Everything is behind [`PlaceStore`], with [`MemoryStore`] standing in
 //! for tests, and the registry behind [`Registry`], so no test writes the user's registry or
@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::WindowPlace;
-use crate::controls::{RightClick, RowAt};
+use crate::controls::{NewTabs, RightClick, RowAt};
+use crate::recent;
+use crate::sites::Sites;
 
 /// The environment variable naming a folder that keeps the window's place instead of the OS's
 /// own place.
@@ -64,6 +66,54 @@ pub trait PlaceStore {
     fn save_right_click(&self, _to: RightClick) -> io::Result<()> {
         Ok(())
     }
+    /// Whether the window shows its frames a second: the value `frames`, `on` or `off`. None when nothing (readable)
+    /// is kept: then it does not.
+    fn load_frames(&self) -> io::Result<Option<bool>> {
+        Ok(None)
+    }
+    fn save_frames(&self, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+    /// Whether closing the window asks about the programs in its tabs: the value `ask-quit`, `on` or `off`. None when
+    /// nothing (readable) is kept: then it does not.
+    fn load_ask_quit(&self) -> io::Result<Option<bool>> {
+        Ok(None)
+    }
+    fn save_ask_quit(&self, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+    /// What a new tab is: the value `new-tabs`, `page` or `default`. None when nothing (readable) is kept: then it
+    /// is the page.
+    fn load_new_tabs(&self) -> io::Result<Option<NewTabs>> {
+        Ok(None)
+    }
+    fn save_new_tabs(&self, _to: NewTabs) -> io::Result<()> {
+        Ok(())
+    }
+    /// The last sessions that were opened by hand, as [`crate::recent::Recents::words`] gives them: the value
+    /// `recent`. None when nothing (readable) is kept: then there are none yet.
+    fn load_recent(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+    fn save_recent(&self, _words: &str) -> io::Result<()> {
+        Ok(())
+    }
+    /// The folders at the side of a folder tab: the value `places`, words as those of `recent`. None when nothing
+    /// (readable) is kept: then they are those that every account has.
+    fn load_places(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+    fn save_places(&self, _words: &str) -> io::Result<()> {
+        Ok(())
+    }
+    /// The sites that Xiu shows itself, as [`crate::sites::Sites::words`] gives them: the value `sites`. None when
+    /// nothing (readable) is kept: then the list is as Xiu comes.
+    fn load_sites(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+    fn save_sites(&self, _words: &str) -> io::Result<()> {
+        Ok(())
+    }
     /// Whether the text is switched on and off as a tube television does it
     /// ([`crate::overlay::Tube`]): the value `effect`, `on` or `off`, beside the place and the
     /// scheme. None when nothing (readable) is kept: then it is on.
@@ -100,7 +150,17 @@ fn row_words(row: &str) -> bool {
     !row.is_empty() && row.len() <= 256 && row.bytes().all(word)
 }
 
-/// The value of `effect`, `shell` or `tip` as it is kept: `on` or `off`.
+fn sites_words(words: &str) -> io::Result<&str> {
+    let kept = Sites::from_words(words).is_some();
+    kept.then_some(words)
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+fn switch_word(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+/// The value of `effect`, `frames`, `shell` or `tip` as it is kept: `on` or `off`.
 fn switch_value(value: &str) -> Option<bool> {
     match value.trim().trim_matches('"') {
         "on" => Some(true),
@@ -117,6 +177,12 @@ pub struct MemoryStore {
     row: Mutex<Option<String>>,
     tabs: Mutex<Option<RowAt>>,
     right_click: Mutex<Option<RightClick>>,
+    frames: Mutex<Option<bool>>,
+    ask_quit: Mutex<Option<bool>>,
+    new_tabs: Mutex<Option<NewTabs>>,
+    recent: Mutex<Option<String>>,
+    places: Mutex<Option<String>>,
+    sites: Mutex<Option<String>>,
     opacity: Mutex<Option<String>>,
     tip_ended: Mutex<bool>,
 }
@@ -166,6 +232,70 @@ impl PlaceStore for MemoryStore {
 
     fn save_right_click(&self, to: RightClick) -> io::Result<()> {
         *self.right_click.lock().unwrap_or_else(|e| e.into_inner()) = Some(to);
+        Ok(())
+    }
+
+    fn load_frames(&self) -> io::Result<Option<bool>> {
+        Ok(*self.frames.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn save_frames(&self, on: bool) -> io::Result<()> {
+        *self.frames.lock().unwrap_or_else(|e| e.into_inner()) = Some(on);
+        Ok(())
+    }
+
+    fn load_ask_quit(&self) -> io::Result<Option<bool>> {
+        Ok(*self.ask_quit.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn save_ask_quit(&self, on: bool) -> io::Result<()> {
+        *self.ask_quit.lock().unwrap_or_else(|e| e.into_inner()) = Some(on);
+        Ok(())
+    }
+
+    fn load_new_tabs(&self) -> io::Result<Option<NewTabs>> {
+        Ok(*self.new_tabs.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn save_new_tabs(&self, to: NewTabs) -> io::Result<()> {
+        *self.new_tabs.lock().unwrap_or_else(|e| e.into_inner()) = Some(to);
+        Ok(())
+    }
+
+    fn load_recent(&self) -> io::Result<Option<String>> {
+        let kept = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(kept.clone())
+    }
+
+    fn save_recent(&self, words: &str) -> io::Result<()> {
+        if !recent::is_kept(words) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        *self.recent.lock().unwrap_or_else(|e| e.into_inner()) = Some(words.into());
+        Ok(())
+    }
+
+    fn load_places(&self) -> io::Result<Option<String>> {
+        let kept = self.places.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(kept.clone())
+    }
+
+    fn save_places(&self, words: &str) -> io::Result<()> {
+        if !recent::is_kept(words) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        *self.places.lock().unwrap_or_else(|e| e.into_inner()) = Some(words.into());
+        Ok(())
+    }
+
+    fn load_sites(&self) -> io::Result<Option<String>> {
+        let kept = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(kept.clone())
+    }
+
+    fn save_sites(&self, words: &str) -> io::Result<()> {
+        let words = sites_words(words)?;
+        *self.sites.lock().unwrap_or_else(|e| e.into_inner()) = Some(words.into());
         Ok(())
     }
 
@@ -384,6 +514,11 @@ impl FolderStore {
         if !row_words(words) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        self.save_checked(name, words)
+    }
+
+    /// The same for words that were looked at: none of them ends the line or the quotes.
+    fn save_checked(&self, name: &str, words: &str) -> io::Result<()> {
         let mut text = String::new();
         let kept = self.editable_state()?;
         for line in whole_lines(&kept).filter(|line| value_line(line, name).is_none()) {
@@ -451,6 +586,76 @@ impl PlaceStore for FolderStore {
 
     fn save_right_click(&self, to: RightClick) -> io::Result<()> {
         self.save_words("right-click", to.name())
+    }
+
+    fn load_frames(&self) -> io::Result<Option<bool>> {
+        self.load_switch("frames")
+    }
+
+    fn save_frames(&self, on: bool) -> io::Result<()> {
+        self.save_words("frames", switch_word(on))
+    }
+
+    fn load_ask_quit(&self) -> io::Result<Option<bool>> {
+        self.load_switch("ask-quit")
+    }
+
+    fn save_ask_quit(&self, on: bool) -> io::Result<()> {
+        self.save_words("ask-quit", switch_word(on))
+    }
+
+    fn load_new_tabs(&self) -> io::Result<Option<NewTabs>> {
+        let text = self.read_state()?.unwrap_or_default();
+        Ok(text
+            .lines()
+            .find_map(|line| value_line(line, "new-tabs"))
+            .and_then(NewTabs::named))
+    }
+
+    fn save_new_tabs(&self, to: NewTabs) -> io::Result<()> {
+        self.save_words("new-tabs", to.name())
+    }
+
+    fn load_recent(&self) -> io::Result<Option<String>> {
+        let text = self.read_state()?.unwrap_or_default();
+        let kept = whole_lines(&text).find_map(|line| value_line(line, "recent"));
+        Ok(kept
+            .filter(|words| recent::is_kept(words))
+            .map(str::to_owned))
+    }
+
+    fn save_recent(&self, words: &str) -> io::Result<()> {
+        if !recent::is_kept(words) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.save_checked("recent", words)
+    }
+
+    fn load_places(&self) -> io::Result<Option<String>> {
+        let text = self.read_state()?.unwrap_or_default();
+        let kept = whole_lines(&text).find_map(|line| value_line(line, "places"));
+        Ok(kept
+            .filter(|words| recent::is_kept(words))
+            .map(str::to_owned))
+    }
+
+    fn save_places(&self, words: &str) -> io::Result<()> {
+        if !recent::is_kept(words) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.save_checked("places", words)
+    }
+
+    fn load_sites(&self) -> io::Result<Option<String>> {
+        let text = self.read_state()?.unwrap_or_default();
+        let kept = whole_lines(&text).find_map(|line| value_line(line, "sites"));
+        Ok(kept
+            .filter(|words| sites_words(words).is_ok())
+            .map(str::to_owned))
+    }
+
+    fn save_sites(&self, words: &str) -> io::Result<()> {
+        self.save_checked("sites", sites_words(words)?)
     }
 
     fn load_row(&self) -> io::Result<Option<String>> {
@@ -617,6 +822,64 @@ impl<R: Registry> PlaceStore for RegistryStore<R> {
 
     fn save_right_click(&self, to: RightClick) -> io::Result<()> {
         self.registry.write_string("right-click", to.name())
+    }
+
+    fn load_frames(&self) -> io::Result<Option<bool>> {
+        self.load_switch("frames")
+    }
+
+    fn save_frames(&self, on: bool) -> io::Result<()> {
+        self.registry.write_string("frames", switch_word(on))
+    }
+
+    fn load_ask_quit(&self) -> io::Result<Option<bool>> {
+        self.load_switch("ask-quit")
+    }
+
+    fn save_ask_quit(&self, on: bool) -> io::Result<()> {
+        self.registry.write_string("ask-quit", switch_word(on))
+    }
+
+    fn load_new_tabs(&self) -> io::Result<Option<NewTabs>> {
+        let kept = self.registry.read_string("new-tabs")?;
+        Ok(kept.as_deref().and_then(NewTabs::named))
+    }
+
+    fn save_new_tabs(&self, to: NewTabs) -> io::Result<()> {
+        self.registry.write_string("new-tabs", to.name())
+    }
+
+    fn load_recent(&self) -> io::Result<Option<String>> {
+        let kept = self.registry.read_string("recent")?;
+        Ok(kept.filter(|words| recent::is_kept(words)))
+    }
+
+    fn save_recent(&self, words: &str) -> io::Result<()> {
+        if !recent::is_kept(words) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.registry.write_string("recent", words)
+    }
+
+    fn load_places(&self) -> io::Result<Option<String>> {
+        let kept = self.registry.read_string("places")?;
+        Ok(kept.filter(|words| recent::is_kept(words)))
+    }
+
+    fn save_places(&self, words: &str) -> io::Result<()> {
+        if !recent::is_kept(words) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.registry.write_string("places", words)
+    }
+
+    fn load_sites(&self) -> io::Result<Option<String>> {
+        let kept = self.registry.read_string("sites")?;
+        Ok(kept.filter(|words| sites_words(words).is_ok()))
+    }
+
+    fn save_sites(&self, words: &str) -> io::Result<()> {
+        self.registry.write_string("sites", sites_words(words)?)
     }
 
     fn load_row(&self) -> io::Result<Option<String>> {
@@ -1022,6 +1285,23 @@ mod tests {
             assert_eq!(store.load_right_click().unwrap(), None);
             store.save_right_click(RightClick::Menu).unwrap();
             store.save_right_click(RightClick::Program).unwrap();
+            assert_eq!(store.load_frames().unwrap(), None);
+            store.save_frames(true).unwrap();
+            assert_eq!(store.load_frames().unwrap(), Some(true));
+            store.save_frames(false).unwrap();
+            assert_eq!(store.load_ask_quit().unwrap(), None);
+            store.save_ask_quit(false).unwrap();
+            store.save_ask_quit(true).unwrap();
+            assert_eq!(store.load_new_tabs().unwrap(), None);
+            assert_eq!(store.load_recent().unwrap(), None);
+            store.save_new_tabs(NewTabs::Page).unwrap();
+            store.save_new_tabs(NewTabs::Default).unwrap();
+            store.save_recent("on").unwrap();
+            store.save_recent("on p:Work%20A f:C:%5ca").unwrap();
+            assert!(store.save_recent("on\"\nx = 1").is_err());
+            assert_eq!(store.load_places().unwrap(), None);
+            store.save_places(":/a%20b :C%3a/").unwrap();
+            assert!(store.save_places(":/a\"\nx = 1").is_err());
             store.save_opacity("70 cells").unwrap();
             store.save_tabs(RowAt::Bottom).unwrap();
             store.save_tabs(RowAt::Top).unwrap();
@@ -1037,14 +1317,24 @@ mod tests {
             assert_eq!(store.load_opacity().unwrap().as_deref(), Some("85"));
             let right = store.load_right_click().unwrap();
             assert_eq!(right, Some(RightClick::Program));
+            assert_eq!(store.load_frames().unwrap(), Some(false));
+            assert_eq!(store.load_ask_quit().unwrap(), Some(true));
+            assert_eq!(store.load_new_tabs().unwrap(), Some(NewTabs::Default));
+            let recent = store.load_recent().unwrap();
+            assert_eq!(recent.as_deref(), Some("on p:Work%20A f:C:%5ca"));
+            let places = store.load_places().unwrap();
+            assert_eq!(places.as_deref(), Some(":/a%20b :C%3a/"));
             assert_eq!(store.load_row().unwrap().as_deref(), Some("vivid"));
             assert_eq!(store.load_scheme().unwrap().as_deref(), Some("ball"));
             assert_eq!(store.load().unwrap(), Some(place()));
         }
         let text = fs::read_to_string(folder.file()).unwrap();
         assert_eq!(text.matches("opacity = ").count(), 1);
-        assert_eq!(text.matches("tabs = ").count(), 1);
+        assert_eq!(text.matches("\ntabs = ").count(), 1);
+        assert_eq!(text.matches("new-tabs = ").count(), 1);
         assert_eq!(text.matches("right-click = ").count(), 1);
+        assert_eq!(text.matches("frames = ").count(), 1);
+        assert_eq!(text.matches("recent = ").count(), 1);
         // As somebody types it in, and a word that is no place.
         for (line, at) in [
             ("tabs = top", Some(RowAt::Top)),
@@ -1062,6 +1352,36 @@ mod tests {
             fs::write(folder.file(), line).unwrap();
             assert_eq!(folder.load_right_click().unwrap(), to, "{line:?}");
         }
+    }
+
+    /// The list decides which addresses Xiu fetches itself, so nothing but hosts comes out of a store.
+    #[test]
+    fn the_sites_are_kept_beside_the_rest_in_every_store_and_only_as_hosts() {
+        let temp = TempFolder::new();
+        let folder = FolderStore::new(&temp.0);
+        let registry = RegistryStore::new(InMemoryRegistry::default());
+        let memory = MemoryStore::new();
+        for store in [&folder as &dyn PlaceStore, &registry, &memory] {
+            assert_eq!(store.load_sites().unwrap(), None);
+            store.save_sites("a.test b.test").unwrap();
+            store.save(&place()).unwrap();
+            assert_eq!(
+                store.load_sites().unwrap().as_deref(),
+                Some("a.test b.test")
+            );
+            // Emptied is not the same as never kept.
+            store.save_sites("-").unwrap();
+            assert_eq!(store.load_sites().unwrap().as_deref(), Some("-"));
+            for bad in ["", "a.test\"\nx = 1", "http://a.test", "ada@a.test"] {
+                assert!(store.save_sites(bad).is_err(), "{bad:?}");
+            }
+            assert_eq!(store.load().unwrap(), Some(place()));
+        }
+        let text = fs::read_to_string(folder.file()).unwrap();
+        fs::write(folder.file(), text.replace("\"-\"", "\"a.test/x\"")).unwrap();
+        assert_eq!(folder.load_sites().unwrap(), None);
+        registry.registry.write_string("sites", "a.test/x").unwrap();
+        assert_eq!(registry.load_sites().unwrap(), None);
     }
 
     #[test]

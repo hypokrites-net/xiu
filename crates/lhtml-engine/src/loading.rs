@@ -37,9 +37,9 @@ impl DocumentSession {
 
 /// Project the supported foreign DOM into a self-contained static image. Only
 /// listed shapes, groups and local paint and filter definitions participate.
-fn inline_svg(doc: &Document, root: NodeId, default_family: &str) -> Option<Vec<u8>> {
-    let sheet = svg_style_rules(doc, root, None);
-    project_svg(doc, root, default_family, &StyleMap::default(), None, &sheet, None)
+fn inline_svg(doc: &Document, page: &mut SvgSheet<'_>, root: NodeId, default_family: &str) -> Option<Vec<u8>> {
+    let sheet = page.rules_for(doc, root);
+    project_svg(doc, root, default_family, &StyleMap::default(), &sheet, None)
 }
 
 /// The parts of a `font` shorthand that the image decoder reads, in the units it reads
@@ -72,7 +72,7 @@ fn sharp_shadows(value: &str) -> bool {
     let lengths = LengthContext {
         font_metrics: &Default::default,
         font_size: 16.,
-        root_font_size: 16.,
+        root_font: Some(lhtml_css::values::RootFont::fallback(16.)),
         line_height: lhtml_css::values::LineUnit::Px(16.),
         viewport_width: 16.,
         viewport_height: 16.,
@@ -136,16 +136,22 @@ pub(super) fn project_images(session: &mut DocumentSession) {
             session.image_resources.remove(&info.url);
         }
     }
+    if session.svg_nodes.is_empty() {
+        session.rendered.diagnostics.images = session.images.0.len();
+        return;
+    }
+    let rules = page_style_rules(&session.document);
+    let mut page = SvgSheet::new(&rules, Some(&session.states));
     for &(node, size, family) in &session.svg_nodes {
-        let (doc, styles, states) = (&session.document, &session.styles, &session.states);
-        let sheet = svg_style_rules(doc, node, Some(states));
+        let (doc, styles) = (&session.document, &session.styles);
+        let sheet = page.rules_for(doc, node);
         let viewport = viewport_size(size, styles.get(node));
-        let transforms = SvgTransforms::new(doc, node, styles, states, &sheet, viewport);
-        let Some(bytes) = project_svg(doc, node, family, styles, Some(states), &sheet, Some(&transforms)) else {
+        let transforms = SvgTransforms::new(doc, node, styles, &sheet, viewport);
+        let Some(bytes) = project_svg(doc, node, family, styles, &sheet, Some(&transforms)) else {
             continue;
         };
         let (width, height) = size.resolve((300., 150.));
-        let regions = svg_regions(doc, node, styles, states, [width, height], &sheet, &transforms);
+        let regions = svg_regions(doc, node, styles, [width, height], &sheet, &transforms);
         session.elements.svg_regions.insert(node, regions);
         let hash = lhtml_display_list::Fingerprint::of(&bytes);
         let resource = Resource {
@@ -178,11 +184,14 @@ fn project_svg(
     root: NodeId,
     default_family: &str,
     styles: &StyleMap,
-    states: Option<&lhtml_css::ElementStates>,
-    sheet: &[SvgStyleRule],
+    sheet: &SvgRules<'_>,
     transforms: Option<&SvgTransforms<'_>>,
 ) -> Option<Vec<u8>> {
     const LIMIT: usize = 2 * 1024 * 1024;
+    // The picture knows nothing of the page: `currentColor` needs the colours the cascade gave.
+    // One that names none stays the same picture wherever it stands.
+    let current = styles.get(root).filter(|_| names_current_color(doc, root, sheet));
+    let color_of = |node: NodeId| styles.get(node).map(|s| s.color);
     let mut xml = String::from("<svg xmlns='http://www.w3.org/2000/svg'");
     fn valid_id(id: &str) -> bool {
         !id.is_empty() && !id.contains(['<', '&', '\'', '"', '(', ')']) && !id.contains(char::is_whitespace)
@@ -191,6 +200,24 @@ fn project_svg(
     let attributes =
         |xml: &mut String, node, keys: &[&str], ids: &std::collections::HashMap<&str, &str>| -> Option<()> {
             for key in keys {
+                if *key == "color" {
+                    let Some(base) = current else { continue };
+                    let around = if node == root {
+                        Some(lhtml_css::values::Rgba::BLACK)
+                    } else if doc
+                        .element(node)
+                        .is_some_and(|e| matches!(e.name.local.as_str(), "stop" | "pattern"))
+                    {
+                        // what these inherit from is not in the picture
+                        Some(base.color)
+                    } else {
+                        doc.parent(node).and_then(color_of)
+                    };
+                    if let Some(c) = color_of(node).filter(|c| Some(*c) != around) {
+                        xml.push_str(&format!(" color='#{:02x}{:02x}{:02x}{:02x}'", c.r, c.g, c.b, c.a));
+                    }
+                    continue;
+                }
                 // The cascade has read the attribute, at its lowest specificity.
                 if let Some(transforms) = transforms
                     && matches!(*key, "transform" | "gradientTransform" | "patternTransform")
@@ -212,7 +239,7 @@ fn project_svg(
                     });
                 }
                 // The SVG's own `<style>` rules beat presentation attributes.
-                if let Some(v) = svg_style_value(sheet, doc, node, key, states) {
+                if let Some(v) = sheet.value(node, key) {
                     value = Some(v);
                 }
                 // An element's own `style` beats every sheet; the root takes only its
@@ -373,7 +400,7 @@ fn project_svg(
                 "g" | "clipPath" => &["id", "transform"],
                 "text" => &["id", "x", "y", "dx", "dy", "transform"],
                 "filter" => &["id", "x", "y", "width", "height", "filterUnits"],
-                "pattern" => &["id", "width", "height", "patternUnits", "patternTransform"],
+                "pattern" => &["id", "width", "height", "patternUnits", "patternTransform", "color"],
                 "linearGradient" => &["id", "x1", "y1", "x2", "y2", "gradientUnits", "gradientTransform"],
                 "radialGradient" => &["id", "cx", "cy", "r", "gradientTransform"],
                 _ => continue,
@@ -456,7 +483,12 @@ fn project_svg(
             } else {
                 for (stop, _) in children(definition).filter(|(_, tag)| *tag == "stop") {
                     xml.push_str("<stop");
-                    attributes(&mut xml, stop, &["offset", "stop-color", "stop-opacity"], &servers)?;
+                    attributes(
+                        &mut xml,
+                        stop,
+                        &["offset", "color", "stop-color", "stop-opacity"],
+                        &servers,
+                    )?;
                     describe(doc, stop, &mut xml, Some("stop"))?;
                     if xml.len() > LIMIT {
                         return None;
@@ -473,7 +505,8 @@ fn project_svg(
         }
     }
     let attributes = |xml: &mut String, node, keys: &[&str]| attributes(xml, node, keys, &servers);
-    const PAINT: [&str; 9] = [
+    const PAINT: [&str; 10] = [
+        "color",
         "clip-path",
         "filter",
         "fill",
@@ -498,6 +531,66 @@ fn project_svg(
     // `g` nests: its paint, opacity and transform reach the shapes inside it.
     // Deeper than MAX_DEPTH groups are skipped whole, never partly emitted.
     type Attributes<'a> = dyn Fn(&mut String, NodeId, &[&str]) -> Option<()> + 'a;
+    // SVG 2 §§12.2, 12.4: foreignObject establishes a containing block in local
+    // user units. Project solid backgrounds of simple in-flow HTML blocks
+    // into a clipped viewport. The enclosing transform (including animation)
+    // and the outer SVG's zoom then apply to the whole viewport once.
+    fn foreign_blocks(
+        doc: &Document,
+        node: NodeId,
+        xml: &mut String,
+        attributes: &Attributes<'_>,
+        styles: &StyleMap,
+    ) -> Option<()> {
+        use lhtml_css::properties::{Display, Float, Position, Visibility};
+        let [_, _, width, height] = nested_viewport(doc, node, [0., 0.]);
+        if width <= 0. || height <= 0. || styles.get(node).is_none() {
+            return Some(());
+        }
+        xml.push_str("<svg");
+        attributes(
+            xml,
+            node,
+            &["x", "y", "width", "height", "transform", "opacity", "clip-path"],
+        )?;
+        xml.push_str(" overflow='hidden'>");
+        let mut y = 0.;
+        for child in doc.children(node) {
+            let Some(s) = styles.get(child) else { continue };
+            if !doc
+                .element(child)
+                .is_some_and(|e| e.name.ns == lhtml_dom::Namespace::Html)
+                || !matches!(s.display, Display::Block | Display::FlowRoot)
+                || s.position != Position::Static
+                || s.float != Float::None
+            {
+                continue;
+            }
+            let Some(h) = s.height.resolve(Some(height)) else {
+                continue;
+            };
+            let x = s.margin_left.resolve(Some(width)).unwrap_or_default();
+            let right = s.margin_right.resolve(Some(width)).unwrap_or_default();
+            let w = s.width.resolve(Some(width)).unwrap_or(width - x - right);
+            y += s.margin_top.resolve(Some(width)).unwrap_or_default();
+            let c = s.background_color.resolve(s.color);
+            if s.visibility == Visibility::Visible && w > 0. && h > 0. && c.a != 0 {
+                let alpha = f32::from(c.a) / 255. * s.opacity;
+                xml.push_str(&format!(
+                    "<rect x='{x}' y='{y}' width='{w}' height='{h}' stroke='none' \
+                     fill='#{:02x}{:02x}{:02x}' fill-opacity='{alpha}'/>",
+                    c.r, c.g, c.b
+                ));
+                if xml.len() > LIMIT {
+                    return None;
+                }
+            }
+            y += h + s.margin_bottom.resolve(Some(width)).unwrap_or_default();
+        }
+        xml.push_str("</svg>");
+        Some(())
+    }
+
     fn walk(
         doc: &Document,
         parent: NodeId,
@@ -527,6 +620,8 @@ fn project_svg(
                 describe(doc, node, xml, None)?;
                 walk(doc, node, depth + 1, xml, attributes, styles)?;
                 xml.push_str("</g>");
+            } else if e.name.local == "foreignObject" && depth < MAX_DEPTH {
+                foreign_blocks(doc, node, xml, attributes, styles)?;
             } else if e.name.local == "svg" {
                 // A nested viewport: its own offset, size and viewBox.
                 if depth >= MAX_DEPTH {
@@ -716,9 +811,8 @@ fn svg_regions(
     doc: &Document,
     root: NodeId,
     styles: &StyleMap,
-    states: &lhtml_css::ElementStates,
     [width, height]: [f32; 2],
-    sheet: &[SvgStyleRule],
+    sheet: &SvgRules<'_>,
     transforms: &SvgTransforms<'_>,
 ) -> Vec<SvgRegion> {
     use lhtml_css::properties::{PointerEvents, Visibility};
@@ -733,7 +827,7 @@ fn svg_regions(
                     .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
                     .map(|(_, v)| v.trim())
             })
-            .or_else(|| svg_style_value(sheet, doc, node, key, Some(states)))
+            .or_else(|| sheet.value(node, key))
             .or_else(|| doc.attr(node, key))
             .map(|v| v.trim().trim_end_matches("!important").trim().to_owned())
     };
@@ -1115,16 +1209,120 @@ pub(crate) struct SvgStyleRule {
 }
 
 const MAX_SVG_STYLE_RULES: usize = 256;
+/// Matches of a rule with an element that are kept for one inline SVG; the elements after them
+/// are drawn without the rules.
+const MAX_SVG_RULE_MATCHES: usize = 1 << 18;
 
-/// Collect the plain style rules that reach an inline SVG: those of every `<style>`
+/// The style rules that match the elements of one inline SVG, each element's from the weakest to
+/// the strongest: by specificity, then by their order.
+#[derive(Default)]
+pub(crate) struct SvgRules<'a>(HashMap<NodeId, Vec<(lhtml_css::selectors::Specificity, &'a SvgStyleRule)>>);
+
+impl<'a> SvgRules<'a> {
+    /// The winning `<style>` value of `key` for `node`.
+    pub(crate) fn value(&self, node: NodeId, key: &str) -> Option<&'a str> {
+        self.0.get(&node)?.iter().rev().find_map(|(_, rule)| {
+            let own = rule.declarations.iter().rev().find(|(k, _)| k == key);
+            own.map(|(_, value)| value.as_str())
+        })
+    }
+}
+
+/// Whether anything in an inline SVG is painted with `currentColor`: it names the word, or has a
+/// `text-shadow`, which takes that colour when it names none.
+fn names_current_color(doc: &Document, root: NodeId, sheet: &SvgRules<'_>) -> bool {
+    let has = |value: &str, word: &str| {
+        let mut parts = value.as_bytes().windows(word.len());
+        parts.any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+    };
+    let names = |value: &str| has(value, "currentcolor");
+    let mut rules = sheet.0.values().flatten().flat_map(|(_, rule)| &rule.declarations);
+    rules.any(|(key, value)| key == "text-shadow" || names(value))
+        || std::iter::once(root).chain(doc.descendants(root)).any(|node| {
+            ["fill", "stroke", "stop-color", "style"]
+                .iter()
+                .any(|key| doc.attr(node, key).is_some_and(names))
+                || doc.attr(node, "text-shadow").is_some()
+                || doc.attr(node, "style").is_some_and(|v| has(v, "text-shadow"))
+        })
+}
+
+/// The plain style rules of a page's `<style>` elements (see [`page_style_rules`]), sorted once
+/// for all its inline SVGs. Matching reads the session's hover, active and focus when given (a
+/// projection at discovery has none, so interaction rules do not apply there).
+struct SvgSheet<'a> {
+    rules: &'a [SvgStyleRule],
+    index: lhtml_css::selectors::SelectorIndex<'a>,
+    cx: lhtml_css::selectors::MatchingContext,
+}
+
+impl<'a> SvgSheet<'a> {
+    fn new(rules: &'a [SvgStyleRule], states: Option<&lhtml_css::ElementStates>) -> Self {
+        let selectors: Vec<_> = rules.iter().map(|r| &r.selectors[..]).collect();
+        SvgSheet {
+            rules,
+            index: lhtml_css::selectors::SelectorIndex::new(&selectors, false),
+            cx: lhtml_css::selectors::MatchingContext {
+                states: states.cloned().unwrap_or_default(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The rules for each element of the SVG `root`.
+    fn rules_for(&mut self, doc: &Document, root: NodeId) -> SvgRules<'a> {
+        let mut rules = SvgRules::default();
+        let mut found = Vec::new();
+        let mut kept = 0;
+        for node in std::iter::once(root)
+            .chain(doc.descendants(root))
+            .filter(|&n| doc.is_element(n))
+            .take(MAX_REGION_VISITS)
+        {
+            if kept >= MAX_SVG_RULE_MATCHES {
+                break;
+            }
+            let element = lhtml_css::selectors::DomElement {
+                doc,
+                node,
+                states: None,
+            };
+            self.index.candidates(element, &mut found);
+            let mut own: Vec<(_, &SvgStyleRule)> = Vec::new();
+            for one in found.chunk_by(|a, b| a.0 == b.0) {
+                let rule = &self.rules[one[0].0];
+                let matching = one
+                    .iter()
+                    .map(|&(_, place)| &rule.selectors[place])
+                    .filter(|s| lhtml_css::selectors::matches(s, element, &self.cx));
+                if let Some(specificity) = matching.map(|s| s.specificity).max() {
+                    own.push((specificity, rule));
+                }
+                if own.len() >= MAX_SVG_STYLE_RULES {
+                    break;
+                }
+            }
+            if !own.is_empty() {
+                // a stable sort: of equal ones the later rule stays the stronger
+                own.sort_by_key(|(specificity, _)| *specificity);
+                kept += own.len();
+                rules.0.insert(node, own);
+            }
+        }
+        rules
+    }
+}
+
+/// Collect the plain style rules that can reach an inline SVG: those of every `<style>`
 /// element of the document, HTML or SVG, in document order (a page's sheet styles
-/// SVG content as much as the SVG's own). Only rules with a selector matching an
-/// element of the SVG are kept. At-rules (and their blocks) are skipped; a
+/// SVG content as much as the SVG's own). At-rules (and their blocks) are skipped; a
 /// selector list that does not parse drops its rule, as in CSS.
-fn svg_style_rules(doc: &Document, root: NodeId, states: Option<&lhtml_css::ElementStates>) -> Vec<SvgStyleRule> {
+fn page_style_rules(doc: &Document) -> Vec<SvgStyleRule> {
     const MAX_CSS: usize = 256 * 1024;
     let mut css = String::new();
-    let top = doc.document_element().unwrap_or(root);
+    let Some(top) = doc.document_element() else {
+        return Vec::new();
+    };
     for node in std::iter::once(top).chain(doc.descendants(top)) {
         if doc.element(node).is_some_and(|e| {
             matches!(e.name.ns, lhtml_dom::Namespace::Svg | lhtml_dom::Namespace::Html) && e.name.local == "style"
@@ -1140,22 +1338,6 @@ fn svg_style_rules(doc: &Document, root: NodeId, states: Option<&lhtml_css::Elem
             css.push('\n');
         }
     }
-    let targets: Vec<NodeId> = std::iter::once(root)
-        .chain(doc.descendants(root))
-        .filter(|&n| doc.is_element(n))
-        .take(4096)
-        .collect();
-    let cx = state_context(states);
-    let reaches = |selectors: &[lhtml_css::selectors::Selector]| {
-        targets.iter().any(|&node| {
-            let element = lhtml_css::selectors::DomElement {
-                doc,
-                node,
-                states: None,
-            };
-            selectors.iter().any(|s| lhtml_css::selectors::matches(s, element, &cx))
-        })
-    };
     // Strip comments.
     let mut text = String::with_capacity(css.len());
     let mut rest = css.as_str();
@@ -1197,9 +1379,6 @@ fn svg_style_rules(doc: &Document, root: NodeId, states: Option<&lhtml_css::Elem
         else {
             continue;
         };
-        if !reaches(&selectors) {
-            continue;
-        }
         let declarations = body
             .split(';')
             .filter_map(|d| d.split_once(':'))
@@ -1219,58 +1398,8 @@ fn svg_style_rules(doc: &Document, root: NodeId, states: Option<&lhtml_css::Elem
             selectors,
             declarations,
         });
-        if rules.len() >= MAX_SVG_STYLE_RULES {
-            break;
-        }
     }
     rules
-}
-
-fn state_context(states: Option<&lhtml_css::ElementStates>) -> lhtml_css::selectors::MatchingContext {
-    lhtml_css::selectors::MatchingContext {
-        states: states.cloned().unwrap_or_default(),
-        ..Default::default()
-    }
-}
-
-/// The winning `<style>` value of `key` for `node`: highest specificity, then
-/// the later rule. Matching reads the session's hover, active and focus when given
-/// (a projection at discovery has none, so interaction rules do not apply there).
-pub(crate) fn svg_style_value<'a>(
-    rules: &'a [SvgStyleRule],
-    doc: &Document,
-    node: NodeId,
-    key: &str,
-    states: Option<&lhtml_css::ElementStates>,
-) -> Option<&'a str> {
-    if rules.is_empty() || !doc.is_element(node) {
-        return None;
-    }
-    let element = lhtml_css::selectors::DomElement {
-        doc,
-        node,
-        states: None,
-    };
-    let cx = state_context(states);
-    let mut best: Option<(lhtml_css::selectors::Specificity, &str)> = None;
-    for rule in rules {
-        let Some((_, value)) = rule.declarations.iter().rev().find(|(k, _)| k == key) else {
-            continue;
-        };
-        let Some(specificity) = rule
-            .selectors
-            .iter()
-            .filter(|s| lhtml_css::selectors::matches(s, element, &cx))
-            .map(|s| s.specificity)
-            .max()
-        else {
-            continue;
-        };
-        if best.is_none_or(|(b, _)| specificity >= b) {
-            best = Some((specificity, value.as_str()));
-        }
-    }
-    best.map(|(_, v)| v)
 }
 
 fn over_budget() -> String {
@@ -1381,6 +1510,8 @@ enum Target {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Asset {
+    /// A successful fetch that cannot be used as a stylesheet.
+    IgnoredSheet,
     Document(Arc<DocumentInput>),
     /// A font file's bytes, as fetched.
     Font(Arc<Vec<u8>>),
@@ -1515,18 +1646,27 @@ impl<'p> Loading<'p> {
         for (index, node) in nodes.into_iter().enumerate() {
             let doc = &load.session.as_ref().unwrap().document;
             if let Some(css) = doc.attr(node, "style") {
-                use lhtml_css::properties::{BackgroundImage, PropertyDeclaration};
+                use lhtml_css::properties::PropertyDeclaration;
                 let block = lhtml_css::stylesheet::parse_style_attribute(css, doc.quirks_mode());
                 for (decl, _) in block.declarations {
-                    if let PropertyDeclaration::BackgroundImage((BackgroundImage::Url(url), _))
-                    | PropertyDeclaration::ListStyleImage((BackgroundImage::Url(url), _)) = decl
-                        && load.session.as_ref().unwrap().inline_images.len() < MAX_IMAGES
-                        && !load.session.as_ref().unwrap().inline_images.contains_key(&url)
-                    {
-                        let slot = Arc::new(std::sync::OnceLock::new());
-                        load.discover(&base, &url, Target::StyleImage(slot.clone()), &initiator);
-                        if let Some(&index) = slot.get() {
-                            Arc::make_mut(&mut load.session.as_mut().unwrap().inline_images).insert(url, index);
+                    let image = match decl {
+                        PropertyDeclaration::BackgroundImage((image, _))
+                        | PropertyDeclaration::ListStyleImage((image, _))
+                        | PropertyDeclaration::Content(Some(lhtml_css::properties::Content::Image((image, _)))) => {
+                            image
+                        }
+                        _ => continue,
+                    };
+                    for url in image.urls() {
+                        if load.session.as_ref().unwrap().inline_images.len() < MAX_IMAGES
+                            && !load.session.as_ref().unwrap().inline_images.contains_key(url)
+                        {
+                            let slot = Arc::new(std::sync::OnceLock::new());
+                            load.discover(&base, url, Target::StyleImage(slot.clone()), &initiator);
+                            if let Some(&index) = slot.get() {
+                                Arc::make_mut(&mut load.session.as_mut().unwrap().inline_images)
+                                    .insert(url.clone(), index);
+                            }
                         }
                     }
                 }
@@ -2216,6 +2356,9 @@ impl<'p> Loading<'p> {
                 return Ok(Asset::Font(Arc::new(resource.bytes)));
             }
             if request.destination == Destination::Style {
+                if !crate::sheets::accepts_sheet(&session.document, &resource) {
+                    return Ok(Asset::IgnoredSheet);
+                }
                 let mut remaining = budget - spent;
                 let named = self.targets[request].1.iter().find_map(|target| match target {
                     Target::Sheet(slot) => Some(slot.encoding),
@@ -2394,9 +2537,11 @@ impl<'p> Loading<'p> {
         } else {
             FixedTextSystem::FAMILY
         };
+        let rules = page_style_rules(&self.session.as_ref().unwrap().document);
+        let mut page = SvgSheet::new(&rules, None);
         for node in std::mem::take(&mut self.inline_svgs) {
             let doc = &self.session.as_ref().unwrap().document;
-            if let Some(bytes) = inline_svg(doc, node, family)
+            if let Some(bytes) = inline_svg(doc, &mut page, node, family)
                 && self.reserve_urls(bytes.len() as u64)
                 && let Ok(size) = lhtml_image::svg::natural_size(&bytes, None)
             {

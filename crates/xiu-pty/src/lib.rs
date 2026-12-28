@@ -83,7 +83,15 @@ pub struct Spawned {
     pub(crate) reader: Box<dyn std::io::Read + Send>,
     pub(crate) writer: Box<dyn std::io::Write + Send>,
     pub(crate) pty: std::sync::Arc<dyn Pty>,
+    pub(crate) data: Option<Data>,
 }
+
+/// The two pipes of a program whose data does not go through its terminal: what it writes and what it reads. The
+/// terminal is still there for its questions and its errors.
+pub type Data = (
+    Box<dyn std::io::Read + Send>,
+    Box<dyn std::io::Write + Send>,
+);
 
 impl Spawned {
     /// A child's ends and its pty, as a pty layer makes them (or a stand-in, in another crate's tests).
@@ -96,7 +104,18 @@ impl Spawned {
             reader,
             writer,
             pty,
+            data: None,
         }
+    }
+
+    pub fn with_data(mut self, data: Option<Data>) -> Spawned {
+        self.data = data;
+        self
+    }
+
+    /// The program's data, once.
+    pub fn take_data(&mut self) -> Option<Data> {
+        self.data.take()
     }
 
     /// The pty, for what the session does not carry (a Unix pty's foreground group).

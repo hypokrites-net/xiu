@@ -1,4 +1,4 @@
-# What is checked before 1.0.0
+# What is checked before a release
 
 `xiu-package evidence` reads this table; [docs/RELEASE.md](../../../../docs/RELEASE.md#evidence) says how it is used. `both` means a record of its own on Linux and on Windows. Allowed omissions are the exact names of tests or parts, separated by spaces.
 
@@ -40,7 +40,7 @@
 | `demo-display` | both | check-by-hand | | Run the opt-in schemes on a slow graphics device and change monitors, tabs and hosts. Verify readable text against the live background, bounded frame cost, no hidden or reduced-motion work and a plain background after GPU rejection. |
 | `release-notices` | both | check-by-hand | | Review the notices of the candidate. Confirm that the programs were built with the release of Rust that they name, that no licence text is missing and that every licence is in the list of deny.toml. |
 | `release-signature` | both | check-by-hand | | Compare the SHA-256 sums that are published with those of the candidate. If the programs are signed, verify that the signature names the publisher. |
-| `windows-install` | windows-x86_64 | installer | | On a real unprivileged profile install and upgrade. Confirm Start menu, Installed apps, registry and Run box resolve to the candidate and launch it. |
+| `windows-install` | windows-x86_64 | installer | | On a real unprivileged profile install and upgrade with a double click on the setup file. Confirm that no administrator is asked for, that the window waits while Xiu runs, that the two boxes do what they say, and that Start menu, Installed apps, registry and Run box resolve to the candidate and launch it. |
 | `windows-undo` | windows-x86_64 | installer | | Roll back an upgrade then uninstall from Windows Settings. Verify launch resolves to the older build after rollback, entries disappear on uninstall and user state stays. |
 | `linux-install` | linux-x86_64 | installer | | Install and upgrade the staged tree on a real Linux desktop. Confirm the menu entry and icon appear and launch the candidate. |
 | `linux-undo` | linux-x86_64 | installer | | Roll back and remove the staged tree. Verify the previous build launches after rollback, the menu entry and icon go away after removal, and user state and changed files stay. |

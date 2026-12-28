@@ -73,7 +73,7 @@
         },
         "origin": {
           "x": 8.0,
-          "y": 19.1
+          "y": 18.0
         },
         "glyphs": [
           {
@@ -130,7 +130,7 @@
         },
         "origin": {
           "x": 68.0,
-          "y": 19.1
+          "y": 18.0
         },
         "glyphs": [
           {
@@ -192,7 +192,7 @@
         },
         "origin": {
           "x": 14.0,
-          "y": 35.9
+          "y": 34.8
         },
         "glyphs": [
           {
@@ -237,7 +237,7 @@
         },
         "origin": {
           "x": 8.0,
-          "y": 49.700005
+          "y": 48.6
         },
         "glyphs": [
           {
@@ -323,7 +323,7 @@
         },
         "origin": {
           "x": 14.0,
-          "y": 63.5
+          "y": 62.399998
         },
         "glyphs": [
           {
@@ -374,7 +374,7 @@
         },
         "origin": {
           "x": 8.0,
-          "y": 77.3
+          "y": 76.2
         },
         "glyphs": [
           {
@@ -407,7 +407,7 @@
         },
         "origin": {
           "x": 26.0,
-          "y": 77.3
+          "y": 76.2
         },
         "glyphs": [
           {
@@ -434,7 +434,7 @@
         },
         "origin": {
           "x": 8.0,
-          "y": 88.100006
+          "y": 87.0
         },
         "glyphs": [
           {
@@ -473,7 +473,7 @@
         },
         "origin": {
           "x": 8.0,
-          "y": 98.90001
+          "y": 97.8
         },
         "glyphs": [
           {
@@ -518,7 +518,7 @@
         },
         "origin": {
           "x": 8.0,
-          "y": 109.700005
+          "y": 108.6
         },
         "glyphs": [
           {
@@ -569,7 +569,7 @@
         },
         "origin": {
           "x": 14.0,
-          "y": 123.50001
+          "y": 122.4
         },
         "glyphs": [
           {
@@ -638,7 +638,7 @@
         },
         "origin": {
           "x": 16.0,
-          "y": 141.30002
+          "y": 140.2
         },
         "glyphs": [
           {
@@ -688,7 +688,7 @@
         "x": 8.0,
         "y": 8.0,
         "width": 144.0,
-        "height": 44.4
+        "height": 44.399998
       },
       "focused": false,
       "selected": null,
@@ -702,7 +702,7 @@
         "x": 62.0,
         "y": 8.0,
         "width": 48.0,
-        "height": 16.800001
+        "height": 16.8
       },
       "focused": false,
       "selected": false,
@@ -714,9 +714,9 @@
       "name": "East",
       "bounds": {
         "x": 8.0,
-        "y": 24.800001,
+        "y": 24.8,
         "width": 48.0,
-        "height": 16.800001
+        "height": 16.8
       },
       "focused": false,
       "selected": true,
@@ -728,9 +728,9 @@
       "name": "East",
       "bounds": {
         "x": 8.0,
-        "y": 41.600002,
+        "y": 41.6,
         "width": 144.0,
-        "height": 10.800001
+        "height": 10.8
       },
       "focused": false,
       "selected": null,
@@ -742,9 +742,9 @@
       "name": "Tools",
       "bounds": {
         "x": 8.0,
-        "y": 52.4,
+        "y": 52.399998,
         "width": 144.0,
-        "height": 16.800001
+        "height": 16.8
       },
       "focused": false,
       "selected": null,
@@ -756,9 +756,9 @@
       "name": "Northeast",
       "bounds": {
         "x": 8.0,
-        "y": 69.200005,
+        "y": 69.2,
         "width": 18.0,
-        "height": 10.800001
+        "height": 10.8
       },
       "focused": false,
       "selected": null,
@@ -770,9 +770,9 @@
       "name": "side",
       "bounds": {
         "x": 8.0,
-        "y": 80.00001,
+        "y": 80.0,
         "width": 144.0,
-        "height": 21.600002
+        "height": 21.6
       },
       "focused": false,
       "selected": null,
@@ -784,9 +784,9 @@
       "name": "api-cards",
       "bounds": {
         "x": 8.0,
-        "y": 101.600006,
+        "y": 101.6,
         "width": 144.0,
-        "height": 46.4
+        "height": 46.399998
       },
       "focused": false,
       "selected": null,
@@ -798,9 +798,9 @@
       "name": "Camp",
       "bounds": {
         "x": 8.0,
-        "y": 112.40001,
+        "y": 112.4,
         "width": 144.0,
-        "height": 16.800001
+        "height": 16.8
       },
       "focused": false,
       "selected": null,

@@ -1,6 +1,9 @@
 //! Selectors Level 4: parsing, specificity, and matching through an [`Element`] interface.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::sync::Arc;
 
 use lhtml_dom::{Document, Namespace, NodeData, NodeId, QuirksMode};
@@ -87,6 +90,9 @@ pub enum PseudoClass {
     Enabled,
     /// `:placeholder-shown`: an input or textarea showing its placeholder.
     PlaceholderShown,
+    /// `:heading` / `:heading(1, 2, …)` (HTML §4.3.10, Selectors). `None` is any
+    /// heading; `Some` is a bitmask of levels 1–9 (bit `n` is level `n`).
+    Heading(Option<u16>),
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
@@ -177,7 +183,8 @@ impl Selector {
                     | PseudoClass::OnlyChild
                     | PseudoClass::FirstOfType
                     | PseudoClass::LastOfType
-                    | PseudoClass::OnlyOfType,
+                    | PseudoClass::OnlyOfType
+                    | PseudoClass::Heading(_),
                 ) => true,
                 // A change to the slot or its ancestors can affect light children.
                 SimpleSelector::Slotted(_) => true,
@@ -664,6 +671,7 @@ fn pseudo_class(name: &str) -> Result<SimpleSelector, SelectorError> {
         "disabled" => PseudoClass::Disabled,
         "enabled" => PseudoClass::Enabled,
         "placeholder-shown" => PseudoClass::PlaceholderShown,
+        "heading" => PseudoClass::Heading(None),
         // CSS 2's pseudo-elements may still be written with one colon
         legacy @ ("before" | "after" | "first-line" | "first-letter") => {
             return Ok(SimpleSelector::PseudoElement(legacy.to_string()));
@@ -769,6 +777,28 @@ fn functional_pseudo_class(
                 of_type,
                 filter,
             }
+        }
+        "heading" => {
+            let mut mask = 0u16;
+            for part in args.split(|v| matches!(v, ComponentValue::Token(Token::Comma))) {
+                let [
+                    ComponentValue::Token(Token::Number {
+                        value, integer: true, ..
+                    }),
+                ] = trim(part)
+                else {
+                    return Err(SelectorError("an invalid heading level".into()));
+                };
+                let level = *value as i32;
+                if !(1..=9).contains(&level) || *value != f64::from(level) {
+                    return Err(SelectorError("an invalid heading level".into()));
+                }
+                mask |= 1 << level;
+            }
+            if mask == 0 {
+                return Err(SelectorError("an invalid heading level".into()));
+            }
+            PseudoClass::Heading(Some(mask))
         }
         other => return Err(SelectorError(format!("the pseudo-class :{other}() is not known yet"))),
     };
@@ -994,6 +1024,23 @@ impl StateUse {
         }
     }
 
+    /// Calls `f` with each selector that stands inside a pseudo-class or pseudo-element.
+    fn each_inner<'a>(simple: &'a SimpleSelector, f: &mut dyn FnMut(&'a Selector)) {
+        match simple {
+            SimpleSelector::Slotted(arg) | SimpleSelector::Part(_, arg) => f(arg),
+            SimpleSelector::PseudoClass(class) => match class {
+                PseudoClass::Host(Some(arg)) => f(arg),
+                PseudoClass::Is(list)
+                | PseudoClass::Where(list)
+                | PseudoClass::Not(list)
+                | PseudoClass::Nth { filter: list, .. } => list.iter().for_each(f),
+                PseudoClass::Has(list) => list.iter().for_each(|(_, s)| f(s)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
     fn add_class(&mut self, class: &PseudoClass) {
         match class {
             PseudoClass::Hover => self.hover = true,
@@ -1009,6 +1056,93 @@ impl StateUse {
             PseudoClass::Has(list) => list.iter().for_each(|(_, s)| self.add_selector(s)),
             _ => {}
         }
+    }
+}
+
+/// Compounds with `:hover` or `:active` that are kept; with more of them every element counts.
+const MAX_STATE_COMPOUNDS: usize = 1024;
+
+/// Which elements the rules look at for `:hover` and `:active`. A page with one rule for the lines
+/// of a chart is not styled anew when the pointer goes from one paragraph to the next.
+///
+/// Of each compound that holds the pseudo-class this has the names, IDs, classes and attributes
+/// beside it. An element without them matches the compound in neither state, so no selector around
+/// it can tell the states apart.
+#[derive(Clone, Debug, Default)]
+pub struct StateSubjects {
+    hover: Vec<Selector>,
+    active: Vec<Selector>,
+}
+
+impl StateSubjects {
+    pub(crate) fn add_selector(&mut self, selector: &Selector) {
+        self.add(selector, &[]);
+    }
+
+    /// `around` is what the element of the selector's subject also has to match.
+    fn add(&mut self, selector: &Selector, around: &[SimpleSelector]) {
+        for (index, compound) in selector.compounds.iter().enumerate() {
+            let around = if index == 0 { around } else { &[] };
+            let own = compound.iter().filter(|s| Self::is_plain(s));
+            let plain: Vec<_> = around.iter().chain(own).cloned().collect();
+            for simple in compound {
+                let kept = match simple {
+                    SimpleSelector::PseudoClass(PseudoClass::Hover) => &mut self.hover,
+                    SimpleSelector::PseudoClass(PseudoClass::Active) => &mut self.active,
+                    // these are asked of the same element
+                    SimpleSelector::PseudoClass(
+                        PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list),
+                    ) => {
+                        list.iter().for_each(|s| self.add(s, &plain));
+                        continue;
+                    }
+                    _ => {
+                        StateUse::each_inner(simple, &mut |inner| self.add(inner, &[]));
+                        continue;
+                    }
+                };
+                if kept.len() < MAX_STATE_COMPOUNDS && !kept.iter().any(|s| s.compounds[0] == plain) {
+                    kept.push(Selector {
+                        compounds: vec![plain.clone()],
+                        combinators: Vec::new(),
+                        specificity: Specificity::default(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Whether the document alone decides it, without the pointer, the focus or the state of a form.
+    fn is_plain(simple: &SimpleSelector) -> bool {
+        match simple {
+            SimpleSelector::Type(_)
+            | SimpleSelector::Id(_)
+            | SimpleSelector::Class(_)
+            | SimpleSelector::Attribute { .. } => true,
+            SimpleSelector::PseudoClass(PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list)) => {
+                list.iter()
+                    .flat_map(|s| s.compounds.iter().flatten())
+                    .all(Self::is_plain)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a rule may match otherwise when the pointer comes to `element` or leaves it.
+    pub fn hover(&self, element: DomElement<'_>, cx: &MatchingContext) -> bool {
+        Self::any(&self.hover, element, cx)
+    }
+
+    /// The same for a press.
+    pub fn active(&self, element: DomElement<'_>, cx: &MatchingContext) -> bool {
+        Self::any(&self.active, element, cx)
+    }
+
+    fn any(kept: &[Selector], element: DomElement<'_>, cx: &MatchingContext) -> bool {
+        kept.len() >= MAX_STATE_COMPOUNDS
+            || kept
+                .iter()
+                .any(|s| s.compounds[0].is_empty() || matches(s, element, cx))
     }
 }
 
@@ -1347,6 +1481,44 @@ impl Element for DomElement<'_> {
     }
 }
 
+/// HTML §4.3.10: a heading's level is its rank plus `headingoffset` on it and
+/// its ancestors, stopping at `headingreset`, and never above 9.
+fn heading_matches<E: Element>(element: E, levels: Option<u16>, left: &mut usize) -> Option<bool> {
+    if element.namespace() != Namespace::Html {
+        return Some(false);
+    }
+    let rank = match element.local_name() {
+        "h1" => 1u32,
+        "h2" => 2,
+        "h3" => 3,
+        "h4" => 4,
+        "h5" => 5,
+        "h6" => 6,
+        _ => return Some(false),
+    };
+    let offset = |value: &str| {
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return 0u32;
+        }
+        value.parse::<u32>().unwrap_or(u32::MAX)
+    };
+    let mut extra = element.attr("headingoffset").map(offset).unwrap_or(0);
+    let mut current = element.parent_element();
+    while let Some(e) = current {
+        *left = left.checked_sub(1)?;
+        if e.namespace() == Namespace::Html {
+            if e.attr("headingreset").is_some() {
+                break;
+            }
+            extra = extra.saturating_add(e.attr("headingoffset").map(offset).unwrap_or(0));
+        }
+        current = e.parent_element();
+    }
+    let level = rank.saturating_add(extra).min(9);
+    Some(levels.is_none_or(|mask| mask & (1 << level) != 0))
+}
+
 /// What matching depends on beyond the element.
 #[derive(Clone, Debug, Default)]
 pub struct MatchingContext {
@@ -1359,6 +1531,12 @@ pub struct MatchingContext {
 /// Simple tests and structural pseudo-class sibling visits, including nested selectors.
 pub const MAX_SELECTOR_STEPS: usize = 1 << 16;
 /// All selectors, rules and elements in one styling pass share this allowance.
+///
+/// It stands for about 2 s of matching on one core at the most. Measured in December 2026 on a
+/// desktop PC with a release build, on 32,690 elements: sheets made to be slow reach it after 0.2 s
+/// (`:nth-child(of)`), 1.3 s (long chains of `~` and of descendants) and 2 s (`:has()`), besides
+/// 0.26 s that styling the page takes without them. With 300 ordinary rules that page takes 1.5
+/// million steps, and one of ten times its size 15.3 million.
 pub const MAX_CASCADE_STEPS: usize = 1 << 24;
 
 /// Whether the selector matches the element (its pseudo-element, if it has one, aside).
@@ -1399,6 +1577,7 @@ impl MatchState {
             return Some(false);
         }
         for class in &classes.compounds[0] {
+            charge(left, 1)?;
             if matches!(class, SimpleSelector::PseudoClass(class) if class.asks_the_tree())
                 || !matches_simple(class, part, self, left)?
             {
@@ -1503,6 +1682,357 @@ impl MatchState {
     }
 }
 
+/// Something an element must have for a selector to match it, the least telling kind first.
+/// Names that may be compared without case are in lower case.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum RuleKey<'a> {
+    Type(Cow<'a, str>),
+    Attribute(Cow<'a, str>),
+    Class(Cow<'a, str>),
+    Id(Cow<'a, str>),
+}
+
+impl RuleKey<'_> {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Type(_) => 0,
+            Self::Attribute(_) => 1,
+            Self::Class(_) => 2,
+            Self::Id(_) => 3,
+        }
+    }
+}
+
+fn lower_case(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// Keys of which an element has at least one if the compound matches it: those of the simple
+/// selector that says most. `None` if the compound may match an element without any.
+fn compound_keys(compound: &[SimpleSelector], quirks: bool) -> Option<Vec<RuleKey<'_>>> {
+    let mut best = None;
+    let mut best_worth = None;
+    for simple in compound {
+        let types = |names: &[&'static str]| names.iter().map(|n| RuleKey::Type(Cow::Borrowed(*n))).collect();
+        let keys: Vec<RuleKey<'_>> = match simple {
+            SimpleSelector::Id(id) if quirks => vec![RuleKey::Id(lower_case(id))],
+            SimpleSelector::Id(id) => vec![RuleKey::Id(Cow::Borrowed(id))],
+            SimpleSelector::Class(class) if quirks => vec![RuleKey::Class(lower_case(class))],
+            SimpleSelector::Class(class) => vec![RuleKey::Class(Cow::Borrowed(class))],
+            SimpleSelector::Attribute { name, .. } => vec![RuleKey::Attribute(lower_case(name))],
+            SimpleSelector::Type(name) => vec![RuleKey::Type(lower_case(name))],
+            SimpleSelector::PseudoClass(class) => match class {
+                PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                    let each = list.iter().map(|s| compound_keys(s.compounds.first()?, quirks));
+                    match each.collect::<Option<Vec<_>>>() {
+                        Some(keys) => keys.concat(),
+                        None => continue,
+                    }
+                }
+                PseudoClass::Heading(_) => types(&["h1", "h2", "h3", "h4", "h5", "h6"]),
+                PseudoClass::Link | PseudoClass::AnyLink => types(&["a", "area"]),
+                // They match no element.
+                PseudoClass::Visited | PseudoClass::PopoverOpen => Vec::new(),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if keys.len() > MAX_KEYS {
+            continue;
+        }
+        // A list is worth no more than its weakest key.
+        let weakest = keys.iter().map(RuleKey::rank).min().unwrap_or(u8::MAX);
+        let worth = Some((weakest, Reverse(keys.len())));
+        if worth > best_worth {
+            best = Some(keys);
+            best_worth = worth;
+        }
+    }
+    best
+}
+
+/// The keys an element has, each once, however often it repeats a class.
+fn element_keys(element: &lhtml_dom::Element, quirks: bool) -> Vec<RuleKey<'_>> {
+    let name = |name| {
+        if quirks { lower_case(name) } else { Cow::Borrowed(name) }
+    };
+    let mut keys = vec![RuleKey::Type(lower_case(&element.name.local))];
+    keys.extend(element.id().map(|id| RuleKey::Id(name(id))));
+    keys.extend(element.classes().map(|class| RuleKey::Class(name(class))));
+    let attributes = element.attrs.iter().map(|a| lower_case(&a.name.local));
+    keys.extend(attributes.map(RuleKey::Attribute));
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// The keys of an element's ancestors, a bit for each. Two keys may share a bit, so it tells only
+/// which keys no ancestor has. Bit 0 is always set.
+#[derive(Clone, Copy)]
+struct KeySet([u64; Self::BITS / 64]);
+
+impl KeySet {
+    const BITS: usize = 1024;
+
+    /// The same in every run, so that a page always takes the same steps.
+    fn bit(key: &RuleKey<'_>) -> u16 {
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(key);
+        1 + (hash % (Self::BITS as u64 - 1)) as u16
+    }
+
+    fn has(&self, bit: u16) -> bool {
+        self.0[usize::from(bit / 64)] >> (bit % 64) & 1 != 0
+    }
+
+    fn insert(&mut self, bit: u16) {
+        self.0[usize::from(bit / 64)] |= 1 << (bit % 64);
+    }
+}
+
+/// The ancestors of the element that a styling pass is at, the hosts of its shadow trees among
+/// them, each with the keys that it and those above it have.
+#[derive(Default)]
+struct Ancestors {
+    open: Vec<(NodeId, KeySet)>,
+    /// The element before, which is the parent of the next one or has no children.
+    last: Option<NodeId>,
+}
+
+impl Ancestors {
+    /// Goes on to the next element in tree order. From any other place it starts anew.
+    fn enter(&mut self, element: DomElement<'_>, quirks: bool) {
+        let above = |e: DomElement<'_>| e.parent_element().or_else(|| e.shadow_parent()).map(|e| e.node);
+        let at = |node| DomElement { node, ..element };
+        let parent = above(element);
+        let mut missing = Vec::new();
+        if parent.is_some() && parent == self.last {
+            missing.extend(parent);
+        } else {
+            while self.open.last().is_some_and(|(node, _)| Some(*node) != parent) {
+                self.open.pop();
+            }
+            if self.open.is_empty() {
+                missing.extend(std::iter::successors(parent, |&node| above(at(node))));
+            }
+        }
+        for node in missing.into_iter().rev() {
+            let mut keys = self.keys();
+            for key in element_keys(at(node).element(), quirks) {
+                keys.insert(KeySet::bit(&key));
+            }
+            self.open.push((node, keys));
+        }
+        self.last = Some(element.node);
+    }
+
+    fn keys(&self) -> KeySet {
+        self.open.last().map_or_else(
+            || {
+                let mut none = KeySet([0; KeySet::BITS / 64]);
+                none.insert(0);
+                none
+            },
+            |(_, keys)| *keys,
+        )
+    }
+}
+
+/// A selector of a [`RuleIndex`].
+struct IndexedSelector {
+    /// Its rule in the sheet.
+    rule: usize,
+    /// Its place in the rule's list.
+    place: usize,
+    ancestors: AncestorBits,
+}
+
+/// Bits of the [`KeySet`] of an element's ancestors: without one of each group a selector cannot
+/// match the element. Of a fixed size, as it is read more often than the selector.
+type AncestorBits = [[u16; 6]; 3];
+
+/// Selectors by their number in the index, for each sheet that has any here.
+#[derive(Default)]
+struct Bucket(Vec<(usize, Vec<usize>)>);
+
+impl Bucket {
+    /// Sheets and numbers come in order.
+    fn push(&mut self, sheet: usize, number: usize) {
+        match self.0.last_mut() {
+            // `:is(.a, .a)` asks for the same thing twice.
+            Some((last, numbers)) if *last == sheet => {
+                if numbers.last() != Some(&number) {
+                    numbers.push(number);
+                }
+            }
+            _ => self.0.push((sheet, vec![number])),
+        }
+    }
+}
+
+/// The selectors of all rules, sorted by what they ask of the element, so that each element is
+/// tried only against those that can match it. A sheet that many trees use is in it once.
+pub(crate) struct RuleIndex<'a> {
+    quirks: bool,
+    selectors: Vec<IndexedSelector>,
+    ancestors: Ancestors,
+    keyed: HashMap<RuleKey<'a>, Bucket>,
+    /// Selectors with `::part()`. What stands before it is asked of the host.
+    parts: Bucket,
+    /// Selectors without a key.
+    others: Bucket,
+    /// For each use of a sheet, its first rule in all the rules, and the sheet.
+    uses: Vec<(usize, usize)>,
+    /// For each sheet, the first rules of its uses that reach the element at hand.
+    reached: Vec<Vec<usize>>,
+}
+
+impl<'a> RuleIndex<'a> {
+    /// `uses` says where in `rules` the rules of each use of a sheet begin.
+    pub(crate) fn new(rules: &[&'a [Selector]], uses: &[usize], quirks: bool) -> Self {
+        let mut index = Self {
+            quirks,
+            selectors: Vec::new(),
+            ancestors: Ancestors::default(),
+            keyed: HashMap::new(),
+            parts: Bucket::default(),
+            others: Bucket::default(),
+            uses: Vec::new(),
+            reached: Vec::new(),
+        };
+        // A sheet is told by where its selectors are.
+        let mut known: HashMap<*const [Selector], (usize, &[&[Selector]])> = HashMap::new();
+        for (i, &start) in uses.iter().enumerate() {
+            let own = &rules[start..uses.get(i + 1).copied().unwrap_or(rules.len())];
+            let Some(&first) = own.first() else { continue };
+            let known = known.entry(std::ptr::from_ref(first)).or_insert((usize::MAX, &[]));
+            if known.1.len() != own.len() || !known.1.iter().zip(own).all(|(a, b)| std::ptr::eq(*a, *b)) {
+                *known = (index.reached.len(), own);
+                index.add_sheet(own);
+            }
+            index.uses.push((start, known.0));
+        }
+        index
+    }
+
+    fn add_sheet(&mut self, rules: &[&'a [Selector]]) {
+        let sheet = self.reached.len();
+        self.reached.push(Vec::new());
+        for (rule, list) in rules.iter().enumerate() {
+            for (place, selector) in list.iter().enumerate() {
+                let number = self.selectors.len();
+                self.selectors.push(IndexedSelector {
+                    rule,
+                    place,
+                    ancestors: self.ancestor_bits(selector),
+                });
+                if selector.part().is_some() {
+                    self.parts.push(sheet, number);
+                    continue;
+                }
+                // The compound with `::slotted()` is asked of the slot, its argument of the element.
+                let subject = selector.slotted_argument().unwrap_or(selector);
+                let keys = subject.compounds.first().and_then(|c| compound_keys(c, self.quirks));
+                let Some(keys) = keys else {
+                    self.others.push(sheet, number);
+                    continue;
+                };
+                for key in keys {
+                    self.keyed.entry(key).or_default().push(sheet, number);
+                }
+            }
+        }
+    }
+
+    /// The bits of the nearest ancestors that the selector names by few keys.
+    fn ancestor_bits(&self, selector: &Selector) -> AncestorBits {
+        let mut bits = AncestorBits::default();
+        let most = bits[0].len();
+        // The ancestors of a slot are not those of the element in it.
+        if selector.slotted_argument().is_some() {
+            return bits;
+        }
+        // A sibling is no ancestor, but what is above a sibling is above the element too.
+        let above = selector.combinators.iter().zip(&selector.compounds[1..]);
+        let keys = above
+            .filter(|(via, _)| matches!(via, Combinator::Child | Combinator::Descendant))
+            .filter_map(|(_, compound)| compound_keys(compound, self.quirks))
+            .filter(|keys| (1..=most).contains(&keys.len()));
+        for (group, keys) in bits.iter_mut().zip(keys) {
+            // What is left over repeats the first.
+            *group = std::array::from_fn(|i| KeySet::bit(keys.get(i).unwrap_or(&keys[0])));
+        }
+        bits
+    }
+
+    /// Puts the selectors that can match the element into `found`, in the order of the rules: the
+    /// rule and the place in its list. `reaches` tells of the first rule of a sheet's use whether
+    /// that use is for the element. Returns the steps that looking through the buckets counts for.
+    pub(crate) fn find(
+        &mut self,
+        element: DomElement<'_>,
+        is_part: bool,
+        reaches: impl Fn(usize) -> bool,
+        found: &mut Vec<(usize, usize)>,
+    ) -> usize {
+        self.ancestors.enter(element, self.quirks);
+        let above = self.ancestors.keys();
+        self.reached.iter_mut().for_each(Vec::clear);
+        for &(start, sheet) in self.uses.iter().filter(|used| reaches(used.0)) {
+            self.reached[sheet].push(start);
+        }
+        let keys = element_keys(element.element(), self.quirks);
+        let keyed = keys.iter().filter_map(|key| self.keyed.get(key));
+        let mut looked_at = self.uses.len();
+        found.clear();
+        for (sheet, numbers) in std::iter::once(&self.others)
+            .chain(is_part.then_some(&self.parts))
+            .chain(keyed)
+            .flat_map(|bucket| &bucket.0)
+        {
+            let starts = &self.reached[*sheet];
+            looked_at += 1 + numbers.len() * starts.len();
+            if starts.is_empty() {
+                continue;
+            }
+            for selector in numbers.iter().map(|&number| &self.selectors[number]) {
+                let mut groups = selector.ancestors.iter();
+                if groups.all(|group| group.iter().any(|&bit| above.has(bit))) {
+                    found.extend(starts.iter().map(|start| (start + selector.rule, selector.place)));
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        looked_at / LOOKS_PER_STEP
+    }
+}
+
+/// One sheet's rules, sorted as the cascade sorts them, for a caller that matches on its own.
+pub struct SelectorIndex<'a>(RuleIndex<'a>);
+
+impl<'a> SelectorIndex<'a> {
+    /// `rules` are the selector lists of the rules in their order.
+    pub fn new(rules: &[&'a [Selector]], quirks: bool) -> Self {
+        Self(RuleIndex::new(rules, &[0], quirks))
+    }
+
+    /// Puts the selectors that can match the element into `found`, in the order of the rules: the
+    /// rule and the place in its list. Elements asked for in tree order take the least time.
+    pub fn candidates(&mut self, element: DomElement<'_>, found: &mut Vec<(usize, usize)>) {
+        self.0.find(element, false, |_| true, found);
+    }
+}
+
+/// So many selectors looked at in a bucket take about the time of one step.
+const LOOKS_PER_STEP: usize = 8;
+/// A selector is in no more buckets than this, as an element that has all the keys comes upon it
+/// in each. With a longer list every element is tried.
+const MAX_KEYS: usize = 64;
+
 fn charge(left: &mut usize, cost: usize) -> Option<()> {
     if cost > *left {
         *left = 0;
@@ -1584,8 +2114,18 @@ pub(crate) fn search<E: Element>(
         if is_host(e) {
             return Some(match_host(&selector.compounds[i], e, cx, left)? == HostMatch::Allowed(true));
         }
+        // A step for the compound pays for its first test, and what needs no look at the element
+        // is no test.
+        *left = left.checked_sub(1)?;
+        let mut paid = true;
         for simple in &selector.compounds[i] {
-            *left = left.checked_sub(1)?;
+            let free = matches!(
+                simple,
+                SimpleSelector::Universal | SimpleSelector::Namespace(_) | SimpleSelector::PseudoElement(_)
+            );
+            if !free && !std::mem::take(&mut paid) {
+                *left = left.checked_sub(1)?;
+            }
             if !matches_simple(simple, e, cx, left)? {
                 return Some(false);
             }
@@ -1649,7 +2189,9 @@ fn matches_simple<E: Element>(
     left: &mut usize,
 ) -> Option<bool> {
     let case_sensitive = cx.context.quirks_mode != QuirksMode::Quirks;
-    Some(match simple {
+    // A step pays for a short value. Of long ones all bytes may have to be read.
+    let mut read = 0;
+    let matched = match simple {
         SimpleSelector::Namespace(ns) => ns.as_ref().is_none_or(|n| *n == element.namespace()),
         SimpleSelector::Universal | SimpleSelector::PseudoElement(_) => true,
         SimpleSelector::Part(..) => cx.part,
@@ -1669,7 +2211,10 @@ fn matches_simple<E: Element>(
                 e.eq_ignore_ascii_case(id)
             }
         }),
-        SimpleSelector::Class(class) => element.has_class(class, case_sensitive),
+        SimpleSelector::Class(class) => {
+            read = element.attr("class").map_or(0, str::len);
+            element.has_class(class, case_sensitive)
+        }
         SimpleSelector::Attribute {
             name,
             op,
@@ -1677,6 +2222,10 @@ fn matches_simple<E: Element>(
             namespace,
             case_insensitive,
         } => element.any_attr(namespace.as_ref(), name, |actual| {
+            if *op == AttrOperator::Exists {
+                return true;
+            }
+            read += actual.len();
             let (actual, value) = if case_insensitive.unwrap_or_else(|| {
                 element.is_html_document()
                     && element.namespace() == Namespace::Html
@@ -1730,23 +2279,31 @@ fn matches_simple<E: Element>(
                             | "vlink"
                     )
             }) {
-                (actual.to_ascii_lowercase(), value.to_ascii_lowercase())
+                (lower_case(actual), lower_case(value))
             } else {
-                (actual.to_string(), value.clone())
+                (Cow::Borrowed(actual), Cow::Borrowed(value.as_str()))
             };
+            let (actual, value) = (&*actual, &*value);
             match op {
                 AttrOperator::Exists => true,
                 AttrOperator::Equals => actual == value,
                 AttrOperator::Includes => actual.split_ascii_whitespace().any(|w| w == value),
-                AttrOperator::DashMatch => actual == value || actual.starts_with(&format!("{value}-")),
-                AttrOperator::Prefix => !value.is_empty() && actual.starts_with(&value),
-                AttrOperator::Suffix => !value.is_empty() && actual.ends_with(&value),
-                AttrOperator::Substring => !value.is_empty() && actual.contains(&value),
+                AttrOperator::DashMatch => actual
+                    .strip_prefix(value)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-')),
+                AttrOperator::Prefix => !value.is_empty() && actual.starts_with(value),
+                AttrOperator::Suffix => !value.is_empty() && actual.ends_with(value),
+                AttrOperator::Substring => !value.is_empty() && actual.contains(value),
             }
         }),
         SimpleSelector::PseudoClass(class) => matches_pseudo_class(class, element, cx, left)?,
-    })
+    };
+    charge(left, read / BYTES_PER_STEP)?;
+    Some(matched)
 }
+
+/// So many bytes of an attribute's value are read in about the time of one step.
+const BYTES_PER_STEP: usize = 256;
 
 // RFC 4647 extended filtering. A singleton starts an extension and cannot be skipped.
 fn language_matches(range: &str, tag: &str) -> bool {
@@ -1992,6 +2549,7 @@ fn matches_pseudo_class<E: Element>(
                 && element.attr("required").is_some() == *required
         }
         PseudoClass::Open => element.is_open(),
+        PseudoClass::Heading(levels) => heading_matches(element, *levels, left)?,
         PseudoClass::Link | PseudoClass::AnyLink => element.is_link(),
         PseudoClass::Visited | PseudoClass::PopoverOpen => false,
         PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {

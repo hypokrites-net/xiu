@@ -110,6 +110,8 @@ class Repository:
 
 ENDS_AT_BRACE = re.compile(r"(pub(\([a-z ]+\))? |unsafe |const (?=fn))*(mod|fn|impl|struct|enum|trait)\b|thread_local!")
 ENDS_AT_SEMICOLON = re.compile(r"(pub(\([a-z ]+\))? )?(use|type|const|static|let)\b|[A-Za-z_][\w:]*(\.|\()")
+# a field of a struct, where it is declared and where it gets its value: its comma ends a line
+FIELD = re.compile(r"(pub(\([a-z ]+\))? )?[a-z_]\w*: ")
 CFG = re.compile(r"#\[cfg\((.*)\)\]")
 MODULE = re.compile(r"^\s*(?:pub(?:\([a-z ]+\))? )?mod (\w+);", re.M)
 
@@ -127,7 +129,8 @@ def item_end(code, at, where):
     """The end of the item or statement that begins at `at`, in blanked code."""
     head = code[at:]
     braces = bool(ENDS_AT_BRACE.match(head))
-    if not braces and not ENDS_AT_SEMICOLON.match(head):
+    field = not braces and bool(FIELD.match(head))
+    if not field and not braces and not ENDS_AT_SEMICOLON.match(head):
         raise Unknown(f"{where}: no rule for the end of {head.splitlines()[0]!r}")
     depth = 0
     for i in range(at, len(code)):
@@ -140,7 +143,11 @@ def item_end(code, at, where):
                 break
             if depth == 0 and c == "}" and braces:
                 return i + 1
-        elif c == ";" and depth == 0:
+        elif c == "," and depth == 0 and field and code[i + 1 : i + 2] == "\n":
+            if code.count("<", at, i) != code.count(">", at, i):
+                break
+            return i + 1
+        elif c == ";" and depth == 0 and not field:
             return i + 1
     raise Unknown(f"{where}: {head.splitlines()[0]!r} has no end")
 

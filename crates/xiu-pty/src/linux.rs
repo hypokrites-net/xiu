@@ -17,7 +17,7 @@
 //! another may be reading: each holds its own (the reader the leader, the writer and the pty a duplicate each), and
 //! the shell gets its hang-up once all three are closed.
 
-use crate::{Ended, Proc, Pty, Size, Spawned};
+use crate::{Data, Ended, Proc, Pty, Size, Spawned};
 use parking_lot::Mutex;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::Arc;
@@ -39,7 +39,7 @@ mod real {
 
     use super::{Sys, start_session};
     use crate::env::Bytes;
-    use crate::{Proc, Size, Spawned, preexec};
+    use crate::{Data, Proc, Size, Spawned, preexec};
 
     /// What to start in a new pty.
     #[derive(Clone)]
@@ -54,6 +54,9 @@ mod real {
         /// The whole environment ([`crate::env::unix_vars`]).
         pub env: Vec<(Bytes, Bytes)>,
         pub size: Size,
+        /// Its input and output are pipes ([`Spawned::take_data`]). The pty is still its controlling terminal, where
+        /// it asks, and has its errors.
+        pub pipes: bool,
     }
 
     /// The environment holds the user's secrets, and arguments can: only their counts are ever shown.
@@ -129,10 +132,23 @@ mod real {
         fn dup(&self, fd: &OwnedFd) -> io::Result<OwnedFd> {
             fd.try_clone()
         }
-        fn launch(&self, start: &Start, [input, output, error]: [OwnedFd; 3]) -> io::Result<u32> {
+        fn launch(
+            &self,
+            start: &Start,
+            [input, output, error]: [OwnedFd; 3],
+        ) -> io::Result<(u32, Option<Data>)> {
+            // Both ends are close-on-exec: the child has only what becomes its standard handles.
+            let (input, output, data) = if start.pipes {
+                let (its_input, to) = io::pipe()?;
+                let (from, its_output) = io::pipe()?;
+                let data: Data = (Box::new(from), Box::new(to));
+                (its_input.into(), its_output.into(), Some(data))
+            } else {
+                (input, output, None)
+            };
             // SAFETY: sysconf reads a limit.
             let fd_limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as i64;
-            let steps = preexec::plan(fd_limit);
+            let steps = preexec::plan(fd_limit, if start.pipes { 2 } else { 0 });
             let mut cmd = Command::new(&start.program);
             cmd.arg0(&start.arg0)
                 .args(&start.args)
@@ -166,7 +182,7 @@ mod real {
             let pid = child.id();
             drop(cmd);
             drop(child);
-            Ok(pid)
+            Ok((pid, data))
         }
         fn poll(&self, fd: &OwnedFd, writing: bool, wake: &OwnedFd) -> io::Result<(bool, bool)> {
             let events = if writing {
@@ -248,7 +264,8 @@ pub trait Sys: Send + Sync + 'static {
     fn nonblocking(&self, leader: &Self::Fd) -> io::Result<()>;
     fn event(&self) -> io::Result<Self::Fd>;
     fn dup(&self, fd: &Self::Fd) -> io::Result<Self::Fd>;
-    fn launch(&self, start: &Self::Start, stdio: [Self::Fd; 3]) -> io::Result<u32>;
+    /// The child's process id, and the ends of its data where that has pipes of its own.
+    fn launch(&self, start: &Self::Start, stdio: [Self::Fd; 3]) -> io::Result<(u32, Option<Data>)>;
     fn poll(&self, fd: &Self::Fd, writing: bool, wake: &Self::Fd) -> io::Result<(bool, bool)>;
     fn read(&self, fd: &Self::Fd, buf: &mut [u8]) -> io::Result<usize>;
     fn write(&self, fd: &Self::Fd, buf: &[u8]) -> io::Result<usize>;
@@ -281,7 +298,7 @@ fn start_session<S: Sys>(sys: S, start: &S::Start, size: Size) -> io::Result<Spa
         wake: wake.clone(),
     };
     let own = sys.dup(&leader)?;
-    let pid = sys.launch(start, [sys.dup(&follower)?, sys.dup(&follower)?, follower])?;
+    let (pid, data) = sys.launch(start, [sys.dup(&follower)?, sys.dup(&follower)?, follower])?;
     let reader = LeaderReader {
         sys: sys.clone(),
         fd: Some(leader),
@@ -297,7 +314,8 @@ fn start_session<S: Sys>(sys: S, start: &S::Start, size: Size) -> io::Result<Spa
             wake,
             reaped: Mutex::new(false),
         }),
-    ))
+    )
+    .with_data(data))
 }
 
 fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {

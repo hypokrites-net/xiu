@@ -208,7 +208,7 @@ pub(crate) mod tests {
     fn the_tree_has_its_files_below_the_prefix() {
         for prefix in PREFIXES {
             let mut out = Fake::default();
-            stage(&made("1.0.0.2"), &mut out, prefix).unwrap();
+            stage(&made("1.2.0.2"), &mut out, prefix).unwrap();
             let found = walk(&out, prefix).unwrap();
             let files: Vec<&str> = found
                 .iter()
@@ -236,26 +236,26 @@ pub(crate) mod tests {
                 ]
             );
         }
-        let error = stage(&made("1.0.0.2"), &mut Fake::default(), "usr")
+        let error = stage(&made("1.2.0.2"), &mut Fake::default(), "usr")
             .unwrap_err()
             .to_string();
         assert!(error.contains("usr/local or .local"));
         let mut full = Fake::default();
         full.create("x", b"", false).unwrap();
         assert!(
-            stage(&made("1.0.0.2"), &mut full, ".local")
+            stage(&made("1.2.0.2"), &mut full, ".local")
                 .unwrap_err()
                 .to_string()
                 .contains("not empty")
         );
-        let mut changed = made("1.0.0.2");
+        let mut changed = made("1.2.0.2");
         changed.create("x", b"", false).unwrap();
         assert!(stage(&changed, &mut Fake::default(), ".local").is_err());
     }
 
     #[test]
     fn the_desktop_entry_agrees_with_the_tree() {
-        let tree = staged("1.0.0.2");
+        let tree = staged("1.2.0.2");
         let (manifest, _) = verify(&tree, ".local").unwrap();
         let text = String::from_utf8(tree.read(&join(".local", ENTRY)).unwrap()).unwrap();
         assert_eq!(entry_faults(&text, &manifest), Vec::<String>::new());
@@ -301,7 +301,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_tree_whose_entry_is_wrong_does_not_verify() {
-        let mut tree = staged("1.0.0.2");
+        let mut tree = staged("1.2.0.2");
         let (mut manifest, _) = verify(&tree, ".local").unwrap();
         let entry = join(".local", ENTRY);
         let text = String::from_utf8(tree.read(&entry).unwrap())

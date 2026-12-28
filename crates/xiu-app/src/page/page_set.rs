@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! The page set of crates/xiu-draw/tests/fixtures/pages, described in SOURCES.md beside it.
 #[path = "../../../xiu-draw/tests/page_set/pictures.rs"]
-mod pictures;
+pub(crate) mod pictures;
 
 use super::LocalPage;
 use lhtml_engine::{Engine, display_list::DisplayList};

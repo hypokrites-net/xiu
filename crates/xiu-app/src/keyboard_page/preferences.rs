@@ -25,6 +25,16 @@ impl KeyboardPage {
         self.panel = panel;
     }
 
+    /// The settings, which are open, show this profile.
+    #[cfg_attr(not(feature = "page"), allow(dead_code))]
+    pub fn choose_profile(&mut self, shell: &Shell, name: &str) {
+        self.sync(shell);
+        if let Some(panel) = &mut self.panel {
+            panel.state.choose_profile(shell, name);
+        }
+        self.invalidate();
+    }
+
     pub fn in_preferences(&self) -> bool {
         self.page == Page::Preferences
     }

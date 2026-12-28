@@ -13,6 +13,8 @@
 //! chosen ([`paint`]).
 
 mod builtin;
+mod card;
+pub use card::{Card, CardId};
 pub mod cells;
 pub use cells::CellLook;
 mod contrast;
@@ -24,6 +26,7 @@ pub use viewport::TermExtras;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use xiu_draw::device_descriptor;
 pub use xiu_draw::wgpu_backends;
 use xiu_glyphs::GlyphCache;
@@ -31,13 +34,15 @@ mod persistence;
 
 use xiu_core::RenderBackend;
 use xiu_core::controls::Chrome;
-use xiu_core::frame::{Acquired, FrameOutcome, FrameSurface, present};
+use xiu_core::frame::{Acquired, FrameOutcome, FrameSurface, Making, present};
 use xiu_core::grid::{CellSize, Margins, fit_surface};
 use xiu_core::scene::{Camera, Grid, Pose};
 use xiu_core::shell::View;
 
 pub mod backdrop;
 mod console;
+pub mod errors;
+pub use errors::{Errors, GraphicsError, GraphicsFault};
 pub mod glass;
 pub use glass::{Composed, Glass, Host, Solid};
 pub mod headless;
@@ -47,8 +52,8 @@ pub mod page;
 pub mod paint;
 pub use paint::Prepared;
 pub use paint::chrome::{
-    Caret, Ground, Ink, Place, RowBlock, RowItem, RowLook, Shown, TabBars, TabHits, TabLabel,
-    Widgets, find_band, menu_layout, right_floor, status_band, title_place,
+    Caret, Ground, Ink, Place, RowBlock, RowItem, RowLook, Shown, StripEnd, TabBars, TabHits,
+    TabLabel, Widgets, find_band, menu_layout, right_floor, status_band, title_place,
 };
 pub mod scene;
 pub mod snapshot;
@@ -83,6 +88,7 @@ pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: xiu_glyphs::SharedDevice,
     lost: Arc<AtomicBool>,
+    errors: Errors,
     glyph_cache: GlyphCache,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -92,8 +98,12 @@ pub struct Renderer {
     solid_alpha: wgpu::CompositeAlphaMode,
     backend: RenderBackend,
     adapter: wgpu::AdapterInfo,
+    /// To ask again what the surface offers: that can change while the window is there.
+    offers: wgpu::Adapter,
     painter: Painter,
     presented: Presented,
+    /// The frame in the making while somebody asked for its time ([`Renderer::time_frame`]).
+    making: Option<Making>,
     #[cfg(feature = "page")]
     page: Option<page::Page>,
 }
@@ -104,6 +114,8 @@ struct Presented {
     panel: Option<(Camera, Grid)>,
     tabs: TabHits,
     caret: Option<xiu_core::menu::Rect>,
+    /// When a timed frame was handed over, and how long it took to make.
+    made: Option<(Instant, Duration)>,
 }
 
 impl Presented {
@@ -119,12 +131,19 @@ impl Presented {
 struct Started {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
+    errors: Errors,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     alpha_modes: Vec<wgpu::CompositeAlphaMode>,
     backend: RenderBackend,
     adapter: wgpu::AdapterInfo,
+    offers: wgpu::Adapter,
     anisotropy: u16,
+}
+
+/// What a solid window has where its surface is composed by its alpha, `always` or as it is configured: all of it.
+fn solid_glass(mode: wgpu::CompositeAlphaMode, always: bool) -> Option<Glass> {
+    (always || mode == wgpu::CompositeAlphaMode::PreMultiplied).then_some(Glass::FULL)
 }
 
 /// Set once `device` is lost.
@@ -140,8 +159,7 @@ fn watch_loss(device: &wgpu::Device) -> Arc<AtomicBool> {
 
 /// Configures `surface` for `adapter` and `device` at `size` (within the device's largest
 /// texture), in a format that is not sRGB when the surface offers one, else its first. With it,
-/// the ways the surface can be composed with what is behind the window: none is chosen here, a
-/// solid window keeps the one it always had.
+/// the ways the surface can be composed with what is behind the window ([`glass::at_start`]).
 fn configure(
     surface: &wgpu::Surface<'static>,
     adapter: &wgpu::Adapter,
@@ -156,6 +174,7 @@ fn configure(
     config.format = pick_format(&offered.formats, config.format);
     // Fifo is always there; it paces frames to the display and does not tear
     config.present_mode = wgpu::PresentMode::AutoVsync;
+    config.alpha_mode = glass::at_start(&offered.alpha_modes, config.alpha_mode, cfg!(windows));
     surface.configure(device, &config);
     Ok((config, offered.alpha_modes))
 }
@@ -248,16 +267,23 @@ impl Renderer {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&device_descriptor(&adapter)))
                 .map_err(|e| format!("no device: {e}"))?;
+        let errors = Errors::watch(&device);
         let (config, alpha_modes) = configure(&surface, &adapter, &device, size)?;
+        if let Some(error) = errors.take() {
+            // The next backend may do it.
+            return Err(error.to_string());
+        }
         Ok(Started {
             surface,
             device,
+            errors,
             queue,
             config,
             alpha_modes,
             backend,
             adapter: info,
             anisotropy: xiu_draw::anisotropy(&adapter),
+            offers: adapter,
         })
     }
 
@@ -270,11 +296,13 @@ impl Renderer {
         let Started {
             surface,
             device,
+            errors,
             queue,
             config,
             alpha_modes,
             backend,
             adapter,
+            offers,
             anisotropy,
         } = started;
         log::info!(
@@ -292,6 +320,7 @@ impl Renderer {
             config.alpha_mode
         );
         let lost = watch_loss(&device);
+        errors.step();
         let device = xiu_glyphs::SharedDevice::new(device);
         #[allow(unused_mut)]
         let mut glyph_cache = GlyphCache::for_renderer(&device, &queue);
@@ -309,20 +338,24 @@ impl Renderer {
         preload.finish(&device, &mut glyph_cache, glyphs.as_mut());
         let mut painter = Painter::new(&device, &queue, &glyph_cache, config.format, glyphs, scale);
         painter.set_anisotropy(anisotropy);
+        painter.set_glass(solid_glass(config.alpha_mode, false));
         Renderer {
             presented: Presented::default(),
+            making: None,
             #[cfg(feature = "page")]
             page,
             glyph_cache,
             surface,
             device,
             lost,
+            errors,
             queue,
             solid_alpha: config.alpha_mode,
             config,
             alpha_modes,
             backend,
             adapter,
+            offers,
             painter,
         }
     }
@@ -342,18 +375,30 @@ impl Renderer {
             .transpose();
         let mode = match composed {
             Ok(Some(Composed::Named(mode))) => mode,
-            _ => self.solid_alpha,
+            _ => glass::still_offered(&self.alpha_modes, self.solid_alpha),
         };
-        // A window the system composes by its alpha whatever is asked gets all of it when solid.
-        let solid = host.always_by_alpha().then_some(Glass::FULL);
+        let solid = solid_glass(self.solid_alpha, host.always_by_alpha());
         self.painter
             .set_glass(glass.filter(|_| composed.is_ok()).or(solid));
         if self.config.alpha_mode != mode {
-            log::info!("the surface is composed as {mode:?}");
             self.config.alpha_mode = mode;
-            self.surface.configure(&self.device, &self.config);
+            self.configure_again();
+            log::info!("the surface is composed as {:?}", self.config.alpha_mode);
+            if self.config.alpha_mode != mode {
+                self.painter.set_glass(solid);
+                return composed.and(Err(Solid::NoMode));
+            }
         }
         composed.map(|_| ())
+    }
+
+    /// Configures the surface as `config` says, but never with a mode that it no longer offers: the window is solid
+    /// then, and [`Renderer::see_through`] knows it.
+    fn configure_again(&mut self) {
+        self.alpha_modes = self.surface.get_capabilities(&self.offers).alpha_modes;
+        self.config.alpha_mode = glass::still_offered(&self.alpha_modes, self.config.alpha_mode);
+        self.errors.step();
+        self.surface.configure(&self.device, &self.config);
     }
 
     /// Pass the window's transient pose before preparing either shell or tab.
@@ -412,10 +457,44 @@ impl Renderer {
         self.painter.set_tube(moment);
     }
 
+    /// Makes ready what the first moment given to [`Renderer::set_tube`] needs, on another thread, so that its frame
+    /// takes no longer than the next one. Not with OpenGL: two threads would wait for its one context.
+    pub fn make_tube_ready(&mut self) {
+        if self.backend == RenderBackend::Vulkan {
+            self.painter.make_tube_ready(&self.device);
+        }
+    }
+
+    /// Times the next frame, whose making began at `start`. Without a start no clock is read.
+    ///
+    /// The time ends where the finished frame is handed to the system, just before `queue.present`, and leaves out the
+    /// wait for the screen, which is in `get_current_texture`. What the graphics card does with the frame afterwards
+    /// is not in it.
+    pub fn time_frame(&mut self, start: Option<Instant>) {
+        self.making = start.map(Making::start);
+    }
+
+    /// How long the frame took that was asked for with [`Renderer::time_frame`], once it was handed over.
+    pub fn frame_time(&mut self) -> Option<(Instant, Duration)> {
+        self.presented.made.take()
+    }
+
+    fn waits(&mut self, waits: bool) {
+        if let Some(making) = &mut self.making {
+            making.wait(Instant::now(), waits);
+        }
+    }
+
     /// Whether the device is gone (the driver reset, was updated, or ran out of memory). Every
     /// frame is missed from then on, without an error of its own: only a new renderer draws.
     pub fn lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
+    }
+
+    /// What the graphics library reported without being asked. The frame is not to be trusted then, and only a new
+    /// renderer draws.
+    pub fn errors(&self) -> &Errors {
+        &self.errors
     }
 
     pub fn backend(&self) -> RenderBackend {
@@ -424,6 +503,11 @@ impl Renderer {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter.name
+    }
+
+    /// The graphics card that draws the window, where the graphics library says which one that is.
+    pub fn card(&self) -> Option<Card> {
+        Card::of(&self.offers)
     }
 
     /// The surface's size now, in physical pixels.
@@ -464,6 +548,7 @@ impl Renderer {
 
     /// Installs the schemes for a live surface. Their clocks start on the first visible frame.
     pub fn set_schemes(&mut self, schemes: paint::Schemes) {
+        self.errors.step();
         self.painter.set_schemes(&self.device, &self.queue, schemes);
         self.painter.live_schemes(None);
     }
@@ -501,7 +586,7 @@ impl Renderer {
         }
         self.config.width = size.0;
         self.config.height = size.1;
-        self.surface.configure(&self.device, &self.config);
+        self.configure_again();
     }
 
     /// Draws a frame of `view` and says whether it was presented: a surface out of date or lost
@@ -544,6 +629,7 @@ impl Renderer {
         extras: &TermExtras,
     ) -> Prepared {
         let size = self.size();
+        self.errors.step();
         self.glyph_cache.begin_frame();
         self.painter.prepare_viewport(
             &self.device,
@@ -593,6 +679,7 @@ impl Renderer {
         match input {
             SurfaceInput::View(view) => {
                 self.glyph_cache.begin_frame();
+                self.errors.step();
                 self.painter.paint(
                     &self.device,
                     &self.queue,
@@ -605,6 +692,7 @@ impl Renderer {
                 );
             }
             SurfaceInput::Prepared(slot) => {
+                self.errors.step();
                 self.painter.paint_prepared(
                     &self.device,
                     &self.queue,
@@ -618,6 +706,8 @@ impl Renderer {
         }
         #[cfg(feature = "page")]
         if let Some(page) = &mut self.page {
+            self.painter.place_page(chrome.overlay);
+            self.errors.step();
             page.draw(
                 &self.device,
                 &self.queue,
@@ -629,16 +719,18 @@ impl Renderer {
                 self.painter.page_room(),
                 self.painter.scale() as f32,
                 // While the terminal is switched on or off the page is still there behind it.
-                chrome.overlay && !self.painter.switching(),
+                self.painter.text_covers(chrome.overlay),
             );
             if page.failed() {
                 self.page = None;
             }
+            self.errors.step();
             self.painter
                 .tube_after_page(&self.device, &self.queue, &target);
             self.painter
                 .symbols_after_page(&self.device, &self.queue, &target);
         }
+        self.errors.step();
         self.painter.paint_widgets(
             &self.device,
             &self.queue,
@@ -647,6 +739,11 @@ impl Renderer {
             size,
             widgets,
         );
+        self.presented.made = self.making.take().map(|making| {
+            let now = Instant::now();
+            (now, making.spent(now))
+        });
+        self.errors.step();
         present_frame(|| {
             self.queue.present(frame);
             self.presented.update(&mut self.painter);
@@ -685,20 +782,14 @@ impl FrameSurface for WgpuSurface<'_> {
     type Texture = wgpu::SurfaceTexture;
 
     fn acquire(&mut self) -> Acquired<wgpu::SurfaceTexture> {
-        match acquire_frame(|| self.renderer.surface.get_current_texture()) {
-            wgpu::CurrentSurfaceTexture::Success(frame) => Acquired::Ready(frame),
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Acquired::Suboptimal(frame),
-            wgpu::CurrentSurfaceTexture::Outdated => Acquired::Outdated,
-            wgpu::CurrentSurfaceTexture::Lost => Acquired::Lost,
-            wgpu::CurrentSurfaceTexture::Timeout => Acquired::Timeout,
-            wgpu::CurrentSurfaceTexture::Occluded => Acquired::Occluded,
-            wgpu::CurrentSurfaceTexture::Validation => Acquired::Validation,
-        }
+        self.renderer.waits(true);
+        let acquired = self.next_texture();
+        self.renderer.waits(false);
+        acquired
     }
 
     fn reconfigure(&mut self) {
-        let r = &mut self.renderer;
-        r.surface.configure(&r.device, &r.config);
+        self.renderer.configure_again();
     }
 
     fn draw(&mut self, texture: wgpu::SurfaceTexture) {
@@ -709,6 +800,21 @@ impl FrameSurface for WgpuSurface<'_> {
             self.chrome,
             self.widgets,
         );
+    }
+}
+
+impl WgpuSurface<'_> {
+    fn next_texture(&mut self) -> Acquired<wgpu::SurfaceTexture> {
+        self.renderer.errors.step();
+        match acquire_frame(|| self.renderer.surface.get_current_texture()) {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Acquired::Ready(frame),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Acquired::Suboptimal(frame),
+            wgpu::CurrentSurfaceTexture::Outdated => Acquired::Outdated,
+            wgpu::CurrentSurfaceTexture::Lost => Acquired::Lost,
+            wgpu::CurrentSurfaceTexture::Timeout => Acquired::Timeout,
+            wgpu::CurrentSurfaceTexture::Occluded => Acquired::Occluded,
+            wgpu::CurrentSurfaceTexture::Validation => Acquired::Validation,
+        }
     }
 }
 

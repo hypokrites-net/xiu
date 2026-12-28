@@ -104,15 +104,16 @@ fn place_line(
                 for group in t.glyphs.chunk_by(|a, b| a.cluster == b.cluster) {
                     let end = start + group.len();
                     let advance: f32 = group.iter().map(|g| g.advance).sum();
-                    if advance < 0. {
+                    let g = group[0];
+                    let x = t.rect.x + g.x;
+                    if !x.is_finite() || !advance.is_finite() || advance < 0. {
                         return None;
                     }
                     // Controls cannot split a border. Keep combining glyphs
                     // with their base even when they have no advance.
                     if advance > 0. {
-                        let g = group[0];
                         clusters.push(Cluster {
-                            x: t.rect.x + g.x,
+                            x,
                             advance,
                             child: i,
                             glyphs: start..end,
@@ -155,8 +156,21 @@ fn place_line(
     let first = clusters.iter().position(|c| !c.space)?;
     let last = clusters.iter().rposition(|c| !c.space)?;
     let clusters = &clusters[first..=last];
-    let mut pieces = visual_pieces(children, &owners, clusters, budget)?;
-    let edges = place_clusters(children, clusters, &mut pieces, origin?, spacing);
+    let origin = origin?;
+
+    // A later slice can exceed a limit or leave an inline without an anchor.
+    // Keep the limit diagnostic, but only charge pieces we actually emit.
+    let saved = budget.begin_measurement();
+    let pieces = visual_pieces(children, &owners, clusters, budget);
+    let cost = budget.end_measurement(saved);
+    let Some(mut pieces) = pieces else {
+        budget.truncated |= cost.truncated;
+        return None;
+    };
+    if !budget.commit_measurement(&cost) {
+        return None;
+    }
+    let edges = place_clusters(children, clusters, &mut pieces, origin, spacing);
     emit_pieces(children, pieces, &edges);
     Some(())
 }

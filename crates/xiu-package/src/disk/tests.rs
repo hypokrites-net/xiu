@@ -111,18 +111,18 @@ fn a_link_switches_and_goes_without_its_target() {
 fn windows_steps_on_the_disk() {
     // a junction on Windows, a symbolic link on Linux: the steps are the same
     let (temp, one, two) = (Temp::new("win"), Temp::new("win-1"), Temp::new("win-2"));
-    windows_package(&mut one.disk(), "1.0.0.1");
-    windows_package(&mut two.disk(), "1.0.0.2");
+    windows_package(&mut one.disk(), "1.2.0.1");
+    windows_package(&mut two.disk(), "1.2.0.2");
     let mut disk = temp.disk();
     disk.create("mine", b"mine", false).unwrap();
     let running = || fs::read(temp.0.join("liminal-xiu/current/liminal-xiu.exe")).unwrap();
     let mut place = Place::new(&mut disk, System::Windows);
     place.install(&one.disk(), "").unwrap();
-    assert_eq!(running(), program(System::Windows, "1.0.0.1"));
+    assert_eq!(running(), program(System::Windows, "1.2.0.1"));
     place.upgrade(&two.disk(), "").unwrap();
-    assert_eq!(running(), program(System::Windows, "1.0.0.2"));
+    assert_eq!(running(), program(System::Windows, "1.2.0.2"));
     place.rollback().unwrap();
-    assert_eq!(running(), program(System::Windows, "1.0.0.1"));
+    assert_eq!(running(), program(System::Windows, "1.2.0.1"));
     assert_eq!(place.uninstall().unwrap().kept, Vec::<String>::new());
     assert_eq!(disk.list("").unwrap(), ["mine"]);
 }
@@ -132,8 +132,8 @@ fn windows_steps_on_the_disk() {
 fn linux_steps_on_the_disk() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let (temp, one, two) = (Temp::new("tree"), Temp::new("tree-1"), Temp::new("tree-2"));
-    stage(&made("1.0.0.1"), &mut one.disk(), ".local").unwrap();
-    stage(&made("1.0.0.2"), &mut two.disk(), ".local").unwrap();
+    stage(&made("1.2.0.1"), &mut one.disk(), ".local").unwrap();
+    stage(&made("1.2.0.2"), &mut two.disk(), ".local").unwrap();
     let mode = |path: &str| {
         fs::metadata(temp.0.join(path))
             .unwrap()
@@ -156,12 +156,12 @@ fn linux_steps_on_the_disk() {
     let program_of = |v| made(v).read("xiu").unwrap();
     assert_eq!(
         fs::read(temp.0.join("bin/xiu")).unwrap(),
-        program_of("1.0.0.2")
+        program_of("1.2.0.2")
     );
     place.rollback().unwrap();
     assert_eq!(
         fs::read(temp.0.join("bin/xiu")).unwrap(),
-        program_of("1.0.0.1")
+        program_of("1.2.0.1")
     );
 
     // the links are relative: the root may move
@@ -169,7 +169,7 @@ fn linux_steps_on_the_disk() {
     fs::rename(&temp.0, &moved.0).unwrap();
     assert_eq!(
         fs::read(moved.0.join("bin/xiu")).unwrap(),
-        program_of("1.0.0.1")
+        program_of("1.2.0.1")
     );
     let mut disk = moved.disk();
     let done = Place::new(&mut disk, System::Linux).uninstall().unwrap();
@@ -198,7 +198,7 @@ fn linux_steps_on_the_disk() {
 fn a_program_has_its_mark_and_a_link_does_not_verify() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let temp = Temp::new("mark");
-    stage(&made("1.0.0.2"), &mut temp.disk(), "usr/local").unwrap();
+    stage(&made("1.2.0.2"), &mut temp.disk(), "usr/local").unwrap();
     let tree = temp.0.join("usr/local");
     fs::set_permissions(tree.join("bin/xiu"), fs::Permissions::from_mode(0o644)).unwrap();
     let error = verify(&temp.disk(), "usr/local").unwrap_err().to_string();
@@ -217,7 +217,7 @@ fn a_program_has_its_mark_and_a_link_does_not_verify() {
 fn nothing_goes_behind_a_link_of_the_user() {
     use std::os::unix::fs::symlink;
     let (temp, tree) = (Temp::new("behind"), Temp::new("behind-1"));
-    stage(&made("1.0.0.1"), &mut tree.disk(), ".local").unwrap();
+    stage(&made("1.2.0.1"), &mut tree.disk(), ".local").unwrap();
     let mut disk = temp.disk();
     Place::new(&mut disk, System::Linux)
         .install(&tree.disk(), ".local")

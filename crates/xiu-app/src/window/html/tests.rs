@@ -1,4 +1,5 @@
 mod places;
+mod scrolling;
 use super::*;
 use crate::page::tests::{Folder, written};
 use crate::window::tests::{empty_ui, stroke};
@@ -12,7 +13,7 @@ const PAGE:&str="<body style='margin:0'><div style='height:300px;width:1200px'><
 <lm-api-cards><lm-card title=Example docs='https://example.test/'>Body</lm-card></lm-api-cards>
 <div style='height:850px'></div>";
 
-fn window(tmp: &Folder, html: &str, scale: f64) -> Xiu<()> {
+pub(super) fn window(tmp: &Folder, html: &str, scale: f64) -> Xiu<()> {
     let mut x = empty_ui(WakeSender::new((), |_, _| true));
     x.shell.as_mut().unwrap().set_overlay(false);
     x.html.loader = crate::page::loading::Loader::fixed();
@@ -33,7 +34,7 @@ fn window(tmp: &Folder, html: &str, scale: f64) -> Xiu<()> {
     x.follow_overlay();
     x
 }
-fn finish(x: &mut Xiu<()>) {
+pub(super) fn finish(x: &mut Xiu<()>) {
     let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while x.html.pending.is_some() {
         assert!(std::time::Instant::now() < limit);
@@ -42,7 +43,13 @@ fn finish(x: &mut Xiu<()>) {
     }
 }
 
-fn origin(x: &Xiu<()>) -> [f32; 2] {
+/// Lets the page come to the end of its way, as the turns of the window's loop do.
+pub(super) fn arrive(x: &mut Xiu<()>) {
+    let later = x.started.elapsed().as_millis() as u64 + 1000;
+    x.move_html(later, true, &mut None);
+}
+
+pub(super) fn origin(x: &Xiu<()>) -> [f32; 2] {
     x.html
         .source
         .as_ref()
@@ -65,12 +72,12 @@ fn regions(x: &Xiu<()>) -> Vec<AccessibleRegion> {
 fn focused(x: &Xiu<()>) -> String {
     regions(x).into_iter().find(|r| r.focused).unwrap().name
 }
-fn key(x: &mut Xiu<()>, name: &str, mods: ModifiersState) {
+pub(super) fn key(x: &mut Xiu<()>, name: &str, mods: ModifiersState) {
     let mut k = stroke(name, name);
     k.mods = mods;
     assert!(x.html_key(&k), "{name}");
 }
-fn press(x: &mut Xiu<()>, name: &str) {
+pub(super) fn press(x: &mut Xiu<()>, name: &str) {
     key(x, name, ModifiersState::empty());
 }
 fn point(x: &Xiu<()>, name: &str) -> (f64, f64) {
@@ -112,7 +119,7 @@ fn fractional_wheel_all_scroll_keys_edges_and_resize() {
         let mut x = window(&tmp, PAGE, s);
         x.widget_pointer.point = Some((160. * s, 110. * s));
         assert!(!x.html_send(Command::Scroll(Motion::Top)));
-        assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -0.125)));
+        assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -0.05)));
         assert!(
             x.html_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
                 0.,
@@ -495,7 +502,7 @@ fn typed(x: &mut Xiu<()>, text: &str) {
         assert!(x.html_key(&k));
     }
 }
-fn texts(x: &Xiu<()>) -> String {
+pub(super) fn texts(x: &Xiu<()>) -> String {
     use lhtml_engine::display_list::DisplayItem;
     let mut page = x.html.source.as_ref().unwrap().lock().unwrap();
     let list = page.parts().0;
@@ -575,7 +582,7 @@ fn what_a_scroll_container_hides_is_not_clicked() {
     assert!(!x.html_prompt());
     // The wheel moves the container first and the page with what is left.
     x.widget_pointer.point = Some(inside);
-    assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -1.25)));
+    assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -0.5)));
     assert_eq!(origin(&x), [0.; 2]);
     let now = point(&x, "Hidden");
     assert!((hidden.1 - now.1 - 50.).abs() < 0.01);
@@ -583,7 +590,7 @@ fn what_a_scroll_container_hides_is_not_clicked() {
     assert!(x.html_prompt());
     assert!(x.html_answer(MenuOutcome::Back));
     x.widget_pointer.point = Some(inside);
-    assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -10.)));
+    assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -4.)));
     let rest = origin(&x)[1];
     assert!(rest > 200. && rest < 350., "{rest}");
     press(&mut x, "Home");
@@ -599,7 +606,7 @@ fn keys_scroll_the_container_that_was_scrolled_last() {
     assert_eq!(origin(&x), [0., 40.]);
     press(&mut x, "Home");
     x.widget_pointer.point = Some(seen(&x, 10., 50.));
-    assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -1.)));
+    assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -0.4)));
     press(&mut x, "ArrowDown");
     press(&mut x, "PageDown");
     assert_eq!(origin(&x), [0.; 2]);
@@ -700,7 +707,7 @@ fn a_fragment_leads_to_any_element() {
     assert!((700. ..780.).contains(&there), "{there}");
 }
 
-fn chord(code: &str, letter: &str) -> Stroke {
+pub(super) fn chord(code: &str, letter: &str) -> Stroke {
     let mut key = stroke(code, letter);
     key.mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
     key
@@ -983,6 +990,7 @@ fn explicit_reload_matches_folds_and_clamps_scroll_after_edits() {
     x.html_send(Command::Activate(summary.node));
     assert!(texts(&x).contains("Body"));
     press(&mut x, "PageDown");
+    arrive(&mut x);
     let place = origin(&x);
     assert!(place[1] > 0.);
     tmp.page(&format!("<p>Added</p>{body}"));
@@ -1243,12 +1251,12 @@ fn the_mouse_selects_text_which_is_copied() {
         let below = seen(&x, 600., 250.);
         moved(&mut x, below);
         assert_eq!(copied(&mut x).unwrap(), "two\nThree four five");
-        assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -1.)));
+        assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -0.4)));
         assert_eq!(origin(&x), [0., 40.]);
         let first = seen(&x, 41., 20.);
         moved(&mut x, first);
         assert_eq!(copied(&mut x).unwrap(), "two\nTh");
-        assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., 1.)));
+        assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., 0.4)));
         assert_eq!(copied(&mut x).unwrap(), "e ");
         assert!(x.html_pointer(&mouse(ElementState::Released), 2));
         // A click and Escape let go of it. A small move is a click still.

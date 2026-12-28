@@ -2,7 +2,7 @@
 [package]
 name = "lhtml-engine"
 description = "The page renderer's engine: a document, a viewport and a resource resolver in, a display list and the document's size out"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 edition = "2024"
 rust-version = "1.89"
 license.workspace = true

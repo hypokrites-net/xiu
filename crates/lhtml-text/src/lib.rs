@@ -246,10 +246,14 @@ impl FontQuery {
         // Only automatic coordinates are limited by the face descriptors.
         // A low-level setting on the element still wins over both.
         if face.explicit_weight {
-            query.to_mut().weight = self.weight.clamp(face.weight.0, face.weight.1);
+            let (a, b) = face.weight;
+            query.to_mut().weight = self.weight.clamp(a.min(b), a.max(b));
         }
         let mut axes = settings.variations.clone();
-        if let Some((low, high)) = face.oblique_range {
+        if let Some((a, b)) = face.oblique_range
+            && a.is_finite()
+            && b.is_finite()
+        {
             let degrees = if self.style == FontStyle::Normal {
                 0.
             } else {
@@ -257,7 +261,7 @@ impl FontQuery {
             };
             std::sync::Arc::make_mut(&mut axes)
                 .entry(*b"slnt")
-                .or_insert(-degrees.clamp(low, high));
+                .or_insert(-degrees.clamp(a.min(b), a.max(b)));
             if face.style == FontStyle::Normal {
                 std::sync::Arc::make_mut(&mut axes).entry(*b"ital").or_insert(0.);
             }
@@ -371,6 +375,14 @@ pub struct FontSynthesis {
 }
 
 impl FontSynthesis {
+    /// CSS Fonts 4 §2.8 allows the UA to synthesize missing bold faces.
+    /// For hinted bitmaps, grow by a whole pixel at minimum and keep
+    /// grid-fitted stems on pixel boundaries. Advances are unchanged.
+    #[cfg(feature = "cosmic")]
+    pub(crate) fn raster_weight(self, size: f32) -> f32 {
+        if self.bold { (size / 48.).round().max(1.) } else { 0. }
+    }
+
     /// The skew of a synthesized italic: 14 degrees, cosmic-text's (and about Skia's, a
     /// quarter of the height).
     pub const OBLIQUE_DEGREES: f32 = 14.0;
@@ -531,7 +543,11 @@ impl FontMetrics {
 /// non-finite result, keeps `size`. Each face of a run is adjusted with its own aspect.
 pub fn adjusted_font_size(size: f32, target: f32, aspect: f32) -> f32 {
     let used = size * target / aspect;
-    if aspect > 0. && used.is_finite() { used } else { size }
+    if aspect > 0. && aspect.is_finite() && used.is_finite() {
+        used
+    } else {
+        size
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -629,6 +645,34 @@ pub struct ShapeRequest<'a> {
     /// `font-size-adjust` on the run: each fallback face is shaped at its own adjusted
     /// size. `None` keeps every glyph at `size`.
     pub size_adjust: Option<SizeAdjust>,
+}
+
+/// Unicode §5.8: line and paragraph separators are layout controls. When
+/// retained within a line, give them space glyphs, even if the font maps
+/// them to visible marks. Match and shape the space with its neighbours,
+/// then restore cluster positions in the original UTF-8.
+fn shape_separators(system: &mut dyn TextSystem, request: &ShapeRequest<'_>) -> Option<ShapedRun> {
+    let separators = ['\u{2028}', '\u{2029}'];
+    if !request.text.contains(separators) {
+        return None;
+    }
+    let mut text = String::with_capacity(request.text.len());
+    let mut offsets = Vec::with_capacity(request.text.len());
+    for (start, c) in request.text.char_indices() {
+        text.push(if separators.contains(&c) { ' ' } else { c });
+        offsets.resize(text.len(), start as u32);
+    }
+    // One bounded re-entry: the replacement contains no separators.
+    let mut run = system.shape(&ShapeRequest {
+        text: &text,
+        ..*request
+    });
+    for g in &mut run.glyphs {
+        if let Some(&original) = offsets.get(g.cluster as usize) {
+            g.cluster = original;
+        }
+    }
+    Some(run)
 }
 
 /// `font-size-adjust: <metric> <target>` for a run whose font size (before adjusting) is

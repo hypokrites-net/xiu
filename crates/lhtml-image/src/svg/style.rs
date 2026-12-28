@@ -34,18 +34,25 @@ fn is_css(e: &Element) -> bool {
 }
 
 fn rules(doc: &Document, root: NodeId) -> Result<Vec<StyleRule>> {
-    let mut css = String::new();
+    let mut out = Vec::new();
+    let mut bytes = 0;
     for node in doc.descendants(root) {
         if doc.element(node).is_some_and(is_css) {
-            css.push_str(&doc.text_content(node));
-            css.push('\n');
-            if css.len() > MAX_STYLE_BYTES {
+            let css = doc.text_content(node);
+            // Keep the per-sheet newline in the image's byte budget.
+            bytes += css.len() + 1;
+            if bytes > MAX_STYLE_BYTES {
                 return Err(unsupported("style-limit"));
             }
+            append_sheet(&css, &mut out)?;
         }
     }
-    let mut out = Vec::new();
-    for rule in parse_stylesheet(&css) {
+    Ok(out)
+}
+
+// CSS error recovery ends at the end of each style element.
+fn append_sheet(css: &str, out: &mut Vec<StyleRule>) -> Result<()> {
+    for rule in parse_stylesheet(css) {
         // `@media`, `@import` and every other at-rule are ignored.
         let Rule::Qualified(rule) = rule else { continue };
         // A selector list that does not parse drops its rule, as in CSS.
@@ -69,7 +76,7 @@ fn rules(doc: &Document, root: NodeId) -> Result<Vec<StyleRule>> {
             declarations,
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Split a trailing `!important` off an inline declaration value.
@@ -124,8 +131,13 @@ pub(super) fn apply(doc: &mut Document, root: NodeId) -> Result<()> {
         }
         for d in e.attr("style").unwrap_or("").split(';') {
             if let Some((k, v)) = d.split_once(':') {
+                let k = k.trim();
                 let (v, important) = importance(v);
-                cascade.push((if important { 3 } else { 1 }, Specificity(0, 0, 0), order, k.trim(), v));
+                // Only custom properties can have an empty value.
+                if v.is_empty() && !k.starts_with("--") {
+                    continue;
+                }
+                cascade.push((if important { 3 } else { 1 }, Specificity(0, 0, 0), order, k, v));
                 order += 1;
             } else if !d.trim().is_empty() {
                 return Err(unsupported("style"));

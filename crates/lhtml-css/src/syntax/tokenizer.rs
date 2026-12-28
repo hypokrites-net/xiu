@@ -102,7 +102,7 @@ impl Tokenizer {
 
     /// Whether the two characters at `offset` are a valid escape.
     fn valid_escape(&self, offset: usize) -> bool {
-        self.peek(offset) == Some('\\') && self.peek(offset + 1).is_some_and(|c| c != '\n')
+        self.peek(offset) == Some('\\') && self.peek(offset + 1) != Some('\n')
     }
 
     /// Whether the three characters at `offset` would start an ident sequence.
@@ -316,9 +316,9 @@ impl Tokenizer {
                     self.pos -= 1;
                     return Token::BadUrl;
                 }
-                Some(c) if c.is_control() && c != '\t' => return Token::BadUrl,
+                Some(c) if c.is_ascii_control() => return Token::BadUrl,
                 Some('\\') => {
-                    if self.peek(0).is_some_and(|c| c != '\n') {
+                    if self.peek(0) != Some('\n') {
                         value.push(self.escape());
                     } else {
                         return Token::BadUrl;

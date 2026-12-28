@@ -144,6 +144,13 @@ impl Profile {
                     return Err("SSH accepts -4 or -6 and optional -C");
                 }
             }
+            url if url.starts_with("telnet://") => {
+                if crate::telnet::Choices::from_args(args).is_none() {
+                    return Err(
+                        "Telnet accepts --enter crlf, cr or lf, --echo on or off, and --text with a set of letters",
+                    );
+                }
+            }
             _ => return Err("This session does not accept arguments"),
         }
         Ok(())

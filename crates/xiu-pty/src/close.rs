@@ -3,17 +3,22 @@
 //! it forces anything.
 //!
 //! - **A tab whose only program is the shell, idle at its prompt,** closes at once: Linux and WSL tabs with no
-//!   foreground or background job, ConPTY tabs with nothing but the shell in the job.
-//! - **Programs running, or an opaque tab:** Xiu asks, naming them (or the opaque tab's root program): **Interrupt
+//!   foreground or background job, ConPTY tabs with nothing but the shell in the job. The helpers that zeta keeps
+//!   ready at its prompt are the shell's own; what one of them starts is a program like any other.
+//! - **Programs running, or an opaque tab:** closing the tab asks, naming them, each name once with its number (or
+//!   the opaque tab's root program): **Interrupt
 //!   and close** (the default: Ctrl+C, up to 10 s for the job to end, then the close; still running then, asked
 //!   again), **Close now** (the hang-up, or the console's close event), **Cancel**. **End forcibly** is offered only
 //!   as a second question, after "Close now" did not work. Xiu never forces on its own.
 //! - **An opaque tab always asks**; OSC 133's marks change the question's words only, never skip it (any output can
 //!   write them). What cannot be read is asked about like an opaque tab.
-//! - **Signing out or shutting down:** no question; every tab is interrupted and closed as far as the time allows,
-//!   never blocking the shutdown.
+//! - **Quitting (the whole window), signing out or shutting down:** no question; every tab gets Ctrl+C, a short time
+//!   for its programs to end, then the close, never blocking the exit. Only with the setting that asks before
+//!   quitting does the window ask for one tab after the other, as if each were closed.
 
 use std::time::Duration;
+
+use crate::running::counted;
 
 /// How long "Interrupt and close" waits for the job after Ctrl+C.
 pub const INTERRUPT_WAIT: Duration = Duration::from_secs(10);
@@ -87,7 +92,7 @@ pub enum Act {
 pub fn question(runs: &Runs, prompt_shown: bool) -> Option<Question> {
     let words = match runs {
         Runs::Idle => return None,
-        Runs::Programs(names) => format!("this tab runs {}", names.join(", ")),
+        Runs::Programs(names) => format!("this tab runs {}", counted(names).join(", ")),
         Runs::Unknown => "what runs in this tab could not be read".to_string(),
         Runs::Opaque(root) => {
             let tail = if prompt_shown {
@@ -128,7 +133,8 @@ pub struct Closer {
 }
 
 impl Closer {
-    /// The close is asked for (Ctrl+Shift+W, the window's close): what to do first. An idle tab hangs up at once.
+    /// The close is asked for (Ctrl+Shift+W; the window's close where the setting asks): what to do first. An idle tab
+    /// hangs up at once.
     pub fn ask(runs: &Runs, prompt_shown: bool) -> (Closer, Act) {
         match question(runs, prompt_shown) {
             None => (
@@ -150,7 +156,7 @@ impl Closer {
         }
     }
 
-    /// Signing out or shutting down: no question; Ctrl+C first, then the close when the time is up or the job ends
+    /// Quitting, signing out or shutting down: no question; Ctrl+C first, then the close when the time is up or the job ends
     /// ([`Closer::tick`]). Never blocks the shutdown.
     pub fn shutdown(now: Duration) -> (Closer, Act) {
         (
@@ -228,7 +234,7 @@ impl Closer {
                 if now.saturating_sub(at) >= CLOSE_NOW_GRACE && !matches!(runs, Runs::Opaque(_)) {
                     self.state = State::AskedAgain;
                     let what = match runs {
-                        Runs::Programs(n) => n.join(", "),
+                        Runs::Programs(n) => counted(n).join(", "),
                         _ => "programs".into(),
                     };
                     return Some(Act::Ask(Question {
@@ -276,6 +282,22 @@ mod tests {
             !q.choices.contains(&Choice::EndForcibly),
             "never offered first"
         );
+    }
+
+    /// Both questions that name programs say each name once: a tab with many of one kind stays readable.
+    #[test]
+    fn the_questions_say_a_name_once_with_its_number() {
+        let names = ["cargo.exe", "cargo.exe", "vim.exe", "cargo.exe"];
+        let runs = Runs::Programs(names.map(String::from).into());
+        let (mut c, act) = Closer::ask(&runs, false);
+        let Act::Ask(q) = act else { panic!() };
+        assert_eq!(q.words, "this tab runs cargo.exe (3), vim.exe");
+        c.answer(Choice::CloseNow, Duration::ZERO);
+        let Some(Act::Ask(q)) = c.tick(CLOSE_NOW_GRACE, &runs) else {
+            panic!("no second question")
+        };
+        let words = "cargo.exe (3), vim.exe still running after the close";
+        assert_eq!(q.words, words);
     }
 
     #[test]

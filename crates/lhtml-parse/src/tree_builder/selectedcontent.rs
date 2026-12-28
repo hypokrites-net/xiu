@@ -76,13 +76,14 @@ impl TreeBuilder {
     fn selected_option(&self, select: NodeId) -> Option<NodeId> {
         let mut first_enabled = None;
         let mut selected = None;
-        let mut pending = vec![(self.doc.first_child(select)?, false)];
+        // None outside a group, otherwise the containing optgroup's disabled state.
+        let mut pending = vec![(self.doc.first_child(select)?, None)];
         while let Some((node, group_disabled)) = pending.pop() {
             if let Some(sibling) = self.doc.next_sibling(node) {
                 pending.push((sibling, group_disabled));
             }
             if self.doc.is_html_element(node, "option") {
-                if !group_disabled && self.doc.attr(node, "disabled").is_none() {
+                if group_disabled != Some(true) && self.doc.attr(node, "disabled").is_none() {
                     first_enabled.get_or_insert(node);
                 }
                 if self.doc.attr(node, "selected").is_some() {
@@ -90,10 +91,17 @@ impl TreeBuilder {
                 }
             } else if !self.doc.is_html_element(node, "select")
                 && !self.doc.is_html_element(node, "datalist")
+                && !self.doc.is_html_element(node, "selectedcontent")
                 && let Some(child) = self.doc.first_child(node)
             {
-                let disabled = group_disabled
-                    || (self.doc.is_html_element(node, "optgroup") && self.doc.attr(node, "disabled").is_some());
+                let disabled = if self.doc.is_html_element(node, "optgroup") {
+                    if group_disabled.is_some() {
+                        continue;
+                    }
+                    Some(self.doc.attr(node, "disabled").is_some())
+                } else {
+                    group_disabled
+                };
                 pending.push((child, disabled));
             }
         }

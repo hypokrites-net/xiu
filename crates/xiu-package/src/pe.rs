@@ -52,8 +52,38 @@ impl Image<'_> {
     }
 }
 
+/// Where the linker's part of the program ends: what lies behind it is not loaded, and a signature goes there too.
+/// `None` when the sections cannot be read or are cut.
+pub fn end(bytes: &[u8]) -> Option<usize> {
+    let image = image(bytes)?.0;
+    let ends = image.sections.iter().map(|[_, size, file]| {
+        // a section without bytes in the file says nothing about it
+        if *size == 0 {
+            0
+        } else {
+            *file as usize + *size as usize
+        }
+    });
+    ends.max().filter(|end| (1..=bytes.len()).contains(end))
+}
+
+/// Whether Windows starts it without a console.
+pub fn is_windowed(bytes: &[u8]) -> bool {
+    let subsystem = image(bytes).and_then(|(image, optional)| image.number(optional + 68));
+    subsystem.is_some_and(|s| s & 0xffff == 2)
+}
+
 /// `None` when the tables cannot be read whole.
 pub fn imports(bytes: &[u8]) -> Option<Vec<String>> {
+    let (image, optional) = image(bytes)?;
+    let mut found = Vec::new();
+    image.names(image.number(optional + 112 + 8)?, 20, 12, &mut found)?;
+    image.names(image.number(optional + 112 + 13 * 8)?, 32, 4, &mut found)?;
+    Some(found)
+}
+
+/// The sections, and where the optional header is.
+fn image(bytes: &[u8]) -> Option<(Image<'_>, usize)> {
     let mut image = Image {
         bytes,
         sections: Vec::new(),
@@ -77,10 +107,7 @@ pub fn imports(bytes: &[u8]) -> Option<Vec<String>> {
             image.number(at + 20)?,
         ]);
     }
-    let mut found = Vec::new();
-    image.names(image.number(optional + 112 + 8)?, 20, 12, &mut found)?;
-    image.names(image.number(optional + 112 + 13 * 8)?, 32, 4, &mut found)?;
-    Some(found)
+    Some((image, optional))
 }
 
 #[cfg(test)]
@@ -111,6 +138,7 @@ pub(crate) mod tests {
         put(0x40, b"PE\0\0\x64\x86\x01\0");
         put(0x40 + 20, &240u16.to_le_bytes());
         put(0x58, &0x20bu16.to_le_bytes());
+        put(0x58 + 68, &2u16.to_le_bytes());
         put(0x58 + 108, &16u32.to_le_bytes());
         put(0x58 + 120, &SECTION.to_le_bytes());
         put(0x58 + 112 + 13 * 8, &(SECTION + delay as u32).to_le_bytes());
@@ -146,11 +174,27 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn the_end_is_that_of_the_last_section() {
+        let bytes = program(&["KERNEL32.dll"], &[]);
+        assert_eq!(end(&bytes), Some(bytes.len()));
+        assert_eq!(end(&[&bytes[..], b"behind it"].concat()), Some(bytes.len()));
+        for cut in 0..bytes.len() {
+            assert_eq!(end(&bytes[..cut]), None, "{cut}");
+        }
+        assert!(is_windowed(&bytes));
+        let mut console = bytes;
+        console[0x58 + 68] = 3;
+        assert!(!is_windowed(&console) && !is_windowed(b"MZ"));
+    }
+
     /// The program that runs this test, as the linker made it.
     #[cfg(windows)]
     #[test]
     fn a_real_program_is_read() {
         let own = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(end(&own), Some(own.len()));
+        assert!(!is_windowed(&own));
         let found = imports(&own).unwrap();
         assert!(
             found.iter().any(|n| n.eq_ignore_ascii_case("kernel32.dll")),

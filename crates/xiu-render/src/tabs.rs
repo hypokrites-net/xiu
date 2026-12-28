@@ -39,6 +39,16 @@ pub struct TabLabel<'a> {
     pub place: Place,
 }
 
+/// What the block of such a tab says as long as the tab is there.
+const NOT_SECRET: &str = "not secret";
+
+impl TabLabel<'_> {
+    /// Whether all that comes and goes in the tab can be read on the way, by its address.
+    pub fn not_secret(&self) -> bool {
+        self.url.starts_with("telnet://") || self.url.starts_with("ftp://")
+    }
+}
+
 /// Where a tab's program runs, as the row tells it: a tab on another computer has a colour of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Place {
@@ -63,6 +73,8 @@ pub enum RowLook {
 pub enum Ground {
     /// Darker than the bar: for what is measured.
     Well,
+    /// For what is measured of the graphics card. What is fine there is blue, so that it is never taken for a [`Self::Well`].
+    Card,
     /// Lifted from the bar.
     Slab,
     /// A name tag.
@@ -133,6 +145,8 @@ pub struct TabBars<'a> {
     pub tabs: &'a [TabLabel<'a>],
     /// The one in front: a tab, or the console, which is zero. Any other number when neither is.
     pub active: u64,
+    /// The console, out of sight, printed something: λ has a dot. Not drawn while the console is in front.
+    pub news: bool,
     /// The line in which an address or a name is typed. It covers the row, and nothing else is told meanwhile.
     pub address: Option<&'a str>,
     /// What the line can be completed to, and the one that is chosen.
@@ -204,6 +218,7 @@ pub(super) struct RowColours {
     /// The block of λ while the console is in front: red in every set.
     console: Tone,
     well: Tone,
+    card: Tone,
     slab: Tone,
     tag: Tone,
     edge: Tone,
@@ -228,6 +243,12 @@ const CLASSIC: RowColours = RowColours {
         quiet: [148, 148, 148],
         bright: [240, 241, 244],
         heat: [[135, 175, 0], [215, 175, 0], [255, 110, 100]],
+    },
+    card: Tone {
+        ground: [22, 32, 52],
+        quiet: [158, 164, 176],
+        bright: [240, 241, 244],
+        heat: [[95, 175, 255], [215, 175, 0], [255, 110, 100]],
     },
     slab: Tone {
         ground: [48, 48, 48],
@@ -258,6 +279,12 @@ const VIVID: RowColours = RowColours {
         quiet: [147, 161, 161],
         bright: [255, 255, 255],
         heat: [[0, 215, 0], [255, 215, 0], [255, 70, 70]],
+    },
+    card: Tone {
+        ground: [16, 24, 72],
+        quiet: [170, 178, 205],
+        bright: [255, 255, 255],
+        heat: [[95, 190, 255], [255, 215, 0], [255, 110, 110]],
     },
     slab: Tone {
         ground: [255, 135, 0],
@@ -290,6 +317,13 @@ const CONTRAST: RowColours = RowColours {
         bright: [255; 3],
         heat: [[255; 3]; 3],
     },
+    // Told from the processors by its lightness and its name.
+    card: Tone {
+        ground: [32; 3],
+        quiet: [205; 3],
+        bright: [255; 3],
+        heat: [[255; 3]; 3],
+    },
     slab: Tone {
         ground: [32; 3],
         quiet: [205; 3],
@@ -312,6 +346,7 @@ impl RowColours {
     fn tone(&self, ground: Ground) -> Tone {
         match ground {
             Ground::Well => self.well,
+            Ground::Card => self.card,
             Ground::Slab => self.slab,
             Ground::Tag => self.tag,
             Ground::Remote => Tone::plain(self.remote, self.remote_ink),
@@ -364,9 +399,10 @@ enum Sign {
 impl Sign {
     fn of(state: &str) -> Option<Self> {
         Some(match state {
-            "running" => return None,
-            "ended" => Self::Ended,
-            "verifying" => Self::Waits,
+            // A tab that has no session yet, or a page, says that by its name.
+            "running" | "connected" | "new" | "page" => return None,
+            "ended" | "stopped" => Self::Ended,
+            "verifying" | "connecting" => Self::Waits,
             "asks" | "check key" => Self::Asks,
             _ => Self::Warning,
         })
@@ -392,13 +428,17 @@ impl Sign {
 }
 
 /// What a tab's block holds, in cells: its number, and with room a thin arrow, the mark of an SSH tab, the name,
-/// and a state other than running.
+/// that nothing in it is secret, and a state other than running.
 #[derive(Clone, Copy, Default)]
 struct Shape {
     number: u32,
     named: bool,
     remote: bool,
     name: u32,
+    /// As the state's cells, for [`NOT_SECRET`].
+    open: u32,
+    /// With short names that sign has no words and stands in the place of the thin arrow, where nothing covers it.
+    lone: bool,
     /// The state's cells: its sign, a blank and the word, or the sign alone when the names are gone.
     state: u32,
 }
@@ -408,17 +448,34 @@ impl Shape {
         let number = (index + 1).to_string().len() as u32;
         let remote = tab.place == Place::RemoteNamed;
         let state = match tab.state {
-            "running" => 0,
+            _ if Sign::of(tab.state).is_none() => 0,
             _ if limit == 0 => 1,
             state => 2 + cells(state, TEXT_CELLS),
         };
+        let lone = tab.not_secret() && limit < 12;
+        let open = if tab.not_secret() && !lone {
+            2 + NOT_SECRET.len() as u32
+        } else {
+            0
+        };
         Self {
             number,
-            named: limit > 0 || remote || state > 0,
+            named: limit > 0 || remote || lone || state > 0,
             remote,
             name: cells(tab.title, limit),
+            open,
+            lone,
             state,
         }
+    }
+
+    /// The blank before the sign that nothing is secret, and the one before the state.
+    fn gaps(self) -> (u32, u32) {
+        let named = self.name > 0 || self.remote;
+        (
+            u32::from(self.open > 0 && named),
+            u32::from(self.state > 0 && (named || self.open > 0)),
+        )
     }
 
     /// An arrow's cell and a blank at each end, the number, and the rest behind the thin arrow.
@@ -429,9 +486,8 @@ impl Shape {
             if self.remote {
                 rest += 6 + u32::from(self.name > 0);
             }
-            if self.state > 0 {
-                rest += self.state + u32::from(self.name > 0 || self.remote);
-            }
+            let (open, state) = self.gaps();
+            rest += open + self.open + state + self.state;
         }
         4 + self.number + rest
     }
@@ -498,6 +554,8 @@ pub struct TabHits {
     /// The right side, and the lowest rank that it still shows.
     right: Rect,
     floor: u16,
+    /// The blocks that are shown there, by their number in [`TabBars::right`].
+    plugins: Vec<(usize, Rect)>,
     /// The cells that the tabs leave to the right side. None while they need the whole row.
     spare: Option<u32>,
 }
@@ -590,6 +648,7 @@ impl TabHits {
             let block = match stop {
                 Stop::Tab(id) => self.button(id),
                 Stop::NewTab => self.new_tab(),
+                Stop::Plugin(at) => self.plugin(at),
                 _ => None,
             };
             Some((block?, text))
@@ -620,6 +679,7 @@ impl TabHits {
             ..self.strip
         };
         self.floor = u16::MAX;
+        self.plugins.clear();
         self.spare = None;
         let mut room = (w - self.lambda.width) / col;
         let n = bars.tabs.len();
@@ -691,6 +751,19 @@ impl TabHits {
                     width,
                     ..self.strip
                 };
+                let mut x = self.right.x;
+                for (at, block) in bars.right.iter().enumerate() {
+                    let width = right_cells(std::slice::from_ref(block), floor.into()) * col;
+                    if width > 0 {
+                        let place = Rect {
+                            x,
+                            width,
+                            ..self.strip
+                        };
+                        self.plugins.push((at, place));
+                    }
+                    x += width;
+                }
             }
         }
     }
@@ -793,6 +866,20 @@ impl TabHits {
     /// The right side of the row as drawn: nothing there takes a click. None when the tabs left it no room.
     pub fn right(&self) -> Option<Rect> {
         (self.right.width > 0 && self.right.height > 0).then_some(self.right)
+    }
+
+    /// The block at the right with this number in [`TabBars::right`], while it is seen.
+    fn plugin(&self, at: usize) -> Option<Rect> {
+        let shown = self.plugins.iter().find(|(n, _)| *n == at);
+        shown
+            .map(|(_, place)| *place)
+            .filter(|place| place.height > 0 && !self.covered)
+    }
+
+    /// The number of the block at the right that is there. It takes no click, but it can have a hint.
+    pub fn plugin_hit(&self, x: f64, y: f64) -> Option<usize> {
+        let on = |(_, place): &&(usize, Rect)| !self.covered && place.contains((x, y));
+        self.plugins.iter().find(on).map(|(at, _)| *at)
     }
 
     /// The cells that the tabs leave to the right side, whatever stands there. None while the tabs need the whole
@@ -926,7 +1013,7 @@ impl Labels<'_> {
 
     /// λ on the block at the far left, and its arrow onto the bar. The letter is bold while the console is in
     /// front, so that not only the colour tells it.
-    fn lambda(&mut self, lambda: Rect, front: bool) {
+    fn lambda(&mut self, lambda: Rect, front: bool, news: bool) {
         let col = self.cell.width;
         let tone = self.lambda_tone(front);
         let block = Rect {
@@ -936,6 +1023,17 @@ impl Labels<'_> {
         self.fill(block, tone.ground, 1.);
         let face = if front { Face::Bold } else { Face::Regular };
         self.middle(block, "λ", face, tone.bright);
+        // Beside the letter's head, in its own colour: told without a colour, and in every font.
+        let side = (col / 2).max(2);
+        if news && !front && block.width == (LAMBDA_CELLS - 1) * col {
+            let dot = Rect {
+                x: block.x + 2 * col + (col - side) / 2,
+                y: block.y + (block.height / 5).min(block.height.saturating_sub(side)),
+                width: side,
+                height: side.min(block.height),
+            };
+            self.fill(dot, tone.bright, 1.);
+        }
         let arrow = Rect {
             x: lambda.x + block.width,
             width: lambda.width - block.width,
@@ -998,34 +1096,49 @@ impl Labels<'_> {
         if !shape.named {
             return;
         }
-        self.put(text, &mut at, 2, THIN, Face::Regular, number);
+        if shape.lone {
+            self.sign(text, &mut at, Sign::Warning, selected);
+            at += 1;
+        } else {
+            self.put(text, &mut at, 2, THIN, Face::Regular, number);
+        }
         if shape.remote {
             let gap = u32::from(shape.name > 0);
             self.put(text, &mut at, 6 + gap, "remote", Face::Bold, name);
         }
-        let gap = u32::from(shape.state > 0 && (shape.name > 0 || shape.remote));
+        let gaps = shape.gaps();
         let cells = shape.name;
         self.put(text, &mut at, cells, tab.title, bold, name);
-        at += gap;
-        if let Some(sign) = Sign::of(tab.state) {
-            let ink = sign.ink(&c);
-            // On a selected block the sign keeps its colour, on a chip of the bar.
-            if selected && (at + 1) * col <= text.width {
-                let chip = Rect {
-                    x: text.x + at * col,
-                    width: col,
-                    ..text
-                };
-                self.fill(chip, c.bar, 1.);
-            }
-            self.put(text, &mut at, 1, sign.text(), Face::Bold, ink);
-            if shape.state > 1 {
+        let open = (shape.open > 0).then_some(Sign::Warning);
+        let signs = [
+            (open, gaps.0, shape.open, NOT_SECRET),
+            (Sign::of(tab.state), gaps.1, shape.state, tab.state),
+        ];
+        for (sign, gap, cells, word) in signs {
+            let Some(sign) = sign else { continue };
+            at += gap;
+            self.sign(text, &mut at, sign, selected);
+            if cells > 1 {
                 at += 1;
-                let ink = if selected { name } else { ink };
-                let cells = shape.state - 2;
-                self.put(text, &mut at, cells, tab.state, Face::Regular, ink);
+                let ink = if selected { name } else { sign.ink(&c) };
+                self.put(text, &mut at, cells - 2, word, Face::Regular, ink);
             }
         }
+    }
+
+    /// On a selected block a sign keeps its colour, on a chip of the bar.
+    fn sign(&mut self, text: Rect, at: &mut u32, sign: Sign, selected: bool) {
+        let col = self.cell.width;
+        if selected && (*at + 1) * col <= text.width {
+            let chip = Rect {
+                x: text.x + *at * col,
+                width: col,
+                ..text
+            };
+            self.fill(chip, self.row.bar, 1.);
+        }
+        let ink = sign.ink(&self.row);
+        self.put(text, at, 1, sign.text(), Face::Bold, ink);
     }
 
     /// The blocks of the plug-ins, against the right end of the row.
@@ -1126,7 +1239,7 @@ impl Labels<'_> {
             self.note(place, text);
         }
         self.fill(hits.strip, self.row.bar, 1.);
-        self.lambda(hits.lambda, bars.active == 0);
+        self.lambda(hits.lambda, bars.active == 0, bars.news);
         for (i, &(_, button)) in hits.buttons.iter().enumerate() {
             let index = hits.first + i;
             let tab = &bars.tabs[index];
@@ -1484,6 +1597,119 @@ mod tests {
     }
 
     #[test]
+    fn a_telnet_tab_says_in_every_state_and_width_that_it_is_not_secret() {
+        for (state, sign) in [
+            ("connected", None),
+            ("connecting", Some(Sign::Waits)),
+            ("stopped", Some(Sign::Ended)),
+            ("ended", Some(Sign::Ended)),
+            ("refused", Some(Sign::Warning)),
+            ("no answer", Some(Sign::Warning)),
+        ] {
+            assert_eq!(Sign::of(state), sign, "{state}");
+            for place in [Place::Remote, Place::RemoteNamed] {
+                let tab = TabLabel {
+                    url: "telnet://box",
+                    state,
+                    place,
+                    ..tab(1, "box")
+                };
+                for limit in NAME_CELLS {
+                    let shape = Shape::new(&tab, 0, limit);
+                    let whole = if limit >= 12 { 12 } else { 0 };
+                    let told = (shape.open, shape.lone, shape.named);
+                    assert_eq!(told, (whole, limit < 12, true), "{state} {limit}");
+                    // As many cells more as the words and their blank have.
+                    let other = TabLabel {
+                        url: "ssh://a@box",
+                        ..tab
+                    };
+                    let less = Shape::new(&other, 0, limit);
+                    assert_eq!((less.open, less.state), (0, shape.state));
+                    if limit > 0 {
+                        let gap = u32::from(whole > 0);
+                        assert_eq!(shape.cells(), less.cells() + whole + gap);
+                    }
+                }
+            }
+        }
+        for (url, open) in [("ftp://box", true), ("sftp://box", false)] {
+            let tab = TabLabel {
+                url,
+                ..tab(1, "box")
+            };
+            assert_eq!(tab.not_secret(), open, "{url}");
+        }
+        // A number alone still has the sign beside it, before the three cells that a cross takes.
+        let tab = TabLabel {
+            url: "telnet://box",
+            ..tab(1, "box")
+        };
+        assert_eq!(Shape::new(&tab, 0, 0).cells(), 8);
+    }
+
+    #[test]
+    fn the_sign_that_nothing_is_secret_is_drawn_whichever_tab_is_selected() {
+        use crate::snapshot::console_fixture::{TestConsole, term};
+        let Some(gpu) = xiu_draw::headless_device() else {
+            return;
+        };
+        // Behind λ (4 cells), an arrow, a blank, the number, a blank, a thin arrow, a blank, the name and a blank.
+        let whole = 40 + 10 * (2 + 2 + 2 + 3 + 1);
+        // In place of the thin arrow with names cut short, and with numbers alone.
+        let lone = 40 + 10 * (2 + 2);
+        let cross = Some(Stop::CloseTab(1));
+        for (cols, count, sign, active, focus) in [
+            (84, 1, whole, 0, None),
+            (84, 1, whole, 1, None),
+            (84, 1, whole, 1, cross),
+            (40, 5, lone, 1, None),
+            (40, 5, lone, 2, None),
+            (40, 5, lone, 1, cross),
+            (23, 5, lone, 1, None),
+            (23, 5, lone, 1, cross),
+        ] {
+            let mut scene = TestConsole::new(&gpu, &term(cols, 6), 1., 5 * 512 * 512);
+            scene.painter.set_tab_bars(true);
+            let grid = term(cols, 4);
+            let (width, height) = scene.size;
+            let mut warned = |url| {
+                let name = if count == 1 {
+                    "box"
+                } else {
+                    "a-computer-with-a-long-name"
+                };
+                let tabs: Vec<_> = (1..=count)
+                    .map(|id| TabLabel {
+                        url,
+                        state: "connected",
+                        place: Place::Remote,
+                        ..tab(id, name)
+                    })
+                    .collect();
+                let bars = TabBars {
+                    tabs: &tabs,
+                    active,
+                    focus,
+                    ..Default::default()
+                };
+                let widgets = crate::Widgets {
+                    tabs: Some(bars),
+                    ..Default::default()
+                };
+                scene.full_frame(&gpu, &grid, widgets);
+                let pixels = scene.pixels(&gpu, false);
+                let cell =
+                    (height - 14..height).flat_map(|y| (sign..sign + 10).map(move |x| (x, y)));
+                let at = cell.map(|(x, y)| ((y * width + x) * 4) as usize);
+                at.filter(|&at| pixels[at..at + 3] == CLASSIC.warn).count()
+            };
+            assert!(warned("telnet://box") > 0, "{cols} {active} {focus:?}");
+            assert_eq!(warned("ssh://a@box"), 0, "{cols} {active} {focus:?}");
+        }
+    }
+
+    #[test]
     fn every_text_of_the_row_is_readable_on_its_block_in_each_set() {
         for (set, least) in [(CLASSIC, 4.5), (VIVID, 4.5), (CONTRAST, 7.)] {
             let mut pairs = vec![
@@ -1499,6 +1725,7 @@ mod tests {
             ];
             let grounds = [
                 Ground::Well,
+                Ground::Card,
                 Ground::Slab,
                 Ground::Tag,
                 Ground::Remote,
@@ -1528,16 +1755,25 @@ mod tests {
                     "{mark:?} on {ground:?}"
                 );
             }
+            // Beside the processors the graphics card is a block of its own.
+            let (load, card) = (set.tone(Ground::Well), set.tone(Ground::Card));
+            assert_ne!(load.ground, card.ground);
             // λ is on red in every set while the console is in front, and on no red otherwise.
             let red = |[r, g, b]: Rgb| r >= 150 && u32::from(r) > 5 * u32::from(g.max(b));
             assert!(red(set.console.ground) && !red(set.edge.ground));
         }
         for set in [CLASSIC, VIVID] {
+            // A share that is fine is blue for the card and green for the processors.
+            let ([r, g, b], [_, green, blue]) = (
+                set.tone(Ground::Card).ink(Ink::Calm),
+                set.tone(Ground::Well).ink(Ink::Calm),
+            );
+            assert!(b > g && g > r && green > blue);
             // Another computer's colours are used for nothing else in the row.
             let mut others = vec![set.bar, set.number, set.name, set.warn, set.wait];
             others.push(set.select);
             others.push(set.select_number);
-            for tone in [set.well, set.slab, set.tag, set.edge, set.console] {
+            for tone in [set.well, set.card, set.slab, set.tag, set.edge, set.console] {
                 others.extend([tone.ground, tone.quiet, tone.bright]);
                 others.extend(tone.heat);
             }
@@ -1669,6 +1905,31 @@ mod tests {
             let floor = (!kept.is_empty()).then_some(kept.start);
             assert_eq!(right_floor(&RIGHT, cells - 41), floor, "{cells} cells");
         }
+        // Each block is found where it is drawn, by its number, also when one before it has gone.
+        let place = |hits: &TabHits, x: u32| hits.plugin_hit(f64::from(x * 10), 40.);
+        let hits = at_top((1200, 100), CELL, 1., row(&tabs, 2, &RIGHT));
+        for (at, from, to) in [(0, 58, 89), (1, 89, 102), (2, 102, 110), (3, 110, 120)] {
+            assert_eq!(
+                (place(&hits, from), place(&hits, to - 1)),
+                (Some(at), Some(at))
+            );
+            assert_eq!(
+                hits.plugin(at).map(|r| (r.x, r.width)),
+                Some((from * 10, (to - from) * 10))
+            );
+        }
+        assert_eq!(
+            (place(&hits, 57), hits.plugin_hit(600., 100.)),
+            (None, None)
+        );
+        let hits = at_top((780, 100), CELL, 1., row(&tabs, 2, &RIGHT));
+        assert_eq!((place(&hits, 47), place(&hits, 46)), (Some(1), None));
+        assert!(hits.plugin(0).is_none());
+        let typed = TabBars {
+            address: Some("URL |"),
+            ..row(&tabs, 2, &RIGHT)
+        };
+        assert_eq!(place(&at_top((1200, 100), CELL, 1., typed), 60), None);
         // The right side is gone before a name is cut, and names are cut before a tab beside the selected one
         // is hidden.
         let hits = at_top((370, 100), CELL, 1., row(&tabs, 2, &RIGHT));
@@ -1796,11 +2057,18 @@ mod tests {
         let mask = |face| StandIn(1.).draw_for("λ", 10, 14, face).unwrap();
         assert_ne!(mask(Face::Bold), mask(Face::Regular));
         // The console, a tab, and what is neither.
-        for active in [0, 1, u64::MAX] {
+        for (active, news) in [
+            (0, false),
+            (0, true),
+            (1, false),
+            (1, true),
+            (u64::MAX, true),
+        ] {
             let front = active == 0;
             let bars = TabBars {
                 tabs: &tabs,
                 active,
+                news,
                 ..Default::default()
             };
             scene.full_frame(
@@ -1821,6 +2089,10 @@ mod tests {
             // λ stands in the middle of its three cells, in the last line.
             let y = height - 14;
             assert_eq!(at(2, y + 1), tone.ground, "{active}");
+            // What the console printed out of sight is a dot behind the letter, which it leaves as it is.
+            let dot = (20..30).flat_map(|x| (y..height).map(move |y| (x, y)));
+            let dark = dot.filter(|&(x, y)| at(x, y) == tone.bright).count();
+            assert_eq!(dark, if news && !front { 25 } else { 0 }, "{active} {news}");
             let face = if front { Face::Bold } else { Face::Regular };
             for (i, value) in mask(face).iter().enumerate() {
                 let is = at(10 + i as u32 % 10, y + i as u32 / 10);

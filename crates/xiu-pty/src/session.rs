@@ -197,6 +197,7 @@ impl Session {
             reader,
             writer,
             pty,
+            ..
         } = spawned;
         pty.prepare_session_input()?;
         let shared = Arc::new(Shared {
@@ -866,6 +867,7 @@ mod tests {
                     nonblocking: false,
                 }),
                 pty: pty.clone(),
+                data: None,
             }),
             log,
             out: Some(out_tx),
@@ -1235,6 +1237,7 @@ mod tests {
         r.pty.descendants.lock().push(Proc {
             pid: 43,
             name: "worker.exe".into(),
+            idle_helper: false,
         });
         r.exit.send(Ended::Exit(0)).unwrap();
         assert_eq!(
@@ -1549,6 +1552,7 @@ mod tests {
                 reader: Box::new(Breaking(at, reader)),
                 writer: Box::new(Breaking(at, writer)),
                 pty: Arc::new(Breaking(at, p.pty.clone())),
+                data: None,
             });
             let told = p.notify.clone();
             p.notify = Arc::new(move |event| {

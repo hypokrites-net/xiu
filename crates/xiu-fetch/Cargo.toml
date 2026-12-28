@@ -1,0 +1,28 @@
+[package]
+name = "xiu-fetch"
+description = "Fetches one web page for Liminal Xiu: https only, within fixed limits, and nothing kept on disk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# the version, for the User-Agent
+xiu-command = { path = "../xiu-command" }
+url.workspace = true
+# gzip, undone here and not by the system, so that the limit holds for what comes out of it; png uses the same crate
+flate2 = "1.1"
+
+# WinHTTP: certificates, proxies and the protocol are the system's
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }
+
+# with ring and without aws-lc; the certificates are the system's
+[target.'cfg(target_os = "linux")'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# the tests' own server on the loopback address, and the certificates that it makes for itself at each start
+[target.'cfg(any(windows, target_os = "linux"))'.dev-dependencies]
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

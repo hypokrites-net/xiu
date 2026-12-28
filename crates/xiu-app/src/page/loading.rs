@@ -42,7 +42,7 @@ impl ResourceResolver for Resources<'_> {
     }
 }
 
-type History = Vec<(Url, [f32; 2])>;
+pub(super) type History = Vec<(Url, [f32; 2])>;
 
 #[derive(Clone, Default)]
 pub(super) struct Folds(HashMap<String, bool>);
@@ -102,12 +102,20 @@ impl Folds {
 enum Target {
     File(PathBuf),
     Local(Url),
+    Web(Url),
 }
 
 pub(crate) struct Request {
     target: Target,
-    origin: [f32; 2],
-    back: History,
+    pub(super) origin: [f32; 2],
+    pub(super) back: History,
+    pub(super) forward: History,
+    /// The page was seen before: it is shown at `origin`, and not at the part that its address names.
+    pub(super) returns: bool,
+    /// What there is of a web page already, and how the web is reached. A local page has no use for them.
+    pub(super) kept: Option<Arc<web::Kept>>,
+    pub(super) net: web::Net,
+    pub(super) stop: xiu_fetch::Stop,
     pub(super) folds: Folds,
     pub(crate) generation: u64,
     pub(crate) viewport: Viewport,
@@ -115,18 +123,32 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn file(path: PathBuf) -> Self {
-        Self::new(Target::File(path), [0.; 2], Vec::new())
+        Self::new(Target::File(path), [0.; 2], Vec::new(), Vec::new())
     }
 
-    pub(super) fn local(url: Url, origin: [f32; 2], back: History) -> Self {
-        Self::new(Target::Local(url), origin, back)
+    pub(super) fn local(url: Url, origin: [f32; 2], back: History, forward: History) -> Self {
+        Self::new(Target::Local(url), origin, back, forward)
     }
 
-    fn new(target: Target, origin: [f32; 2], back: History) -> Self {
+    /// A page of a site that Xiu shows itself, at an address that somebody opened.
+    pub(crate) fn site(url: Url) -> Self {
+        Self::web(url, [0.; 2], Vec::new(), Vec::new())
+    }
+
+    pub(super) fn web(url: Url, origin: [f32; 2], back: History, forward: History) -> Self {
+        Self::new(Target::Web(url), origin, back, forward)
+    }
+
+    fn new(target: Target, origin: [f32; 2], back: History, forward: History) -> Self {
         Self {
             target,
             origin,
             back,
+            forward,
+            returns: false,
+            kept: None,
+            net: Default::default(),
+            stop: Default::default(),
             folds: Default::default(),
             generation: 0,
             viewport: viewport(960., 540., 1.),
@@ -139,6 +161,27 @@ impl Request {
             Target::Local(url) => url
                 .to_file_path()
                 .map_err(|_| "invalid local page address".into()),
+            Target::Web(_) => Err("a web page is no file".into()),
+        }
+    }
+
+    /// The address of a web page.
+    pub(crate) fn address(&self) -> Option<&Url> {
+        match &self.target {
+            Target::Web(url) => Some(url),
+            _ => None,
+        }
+    }
+
+    fn load<T: TextSystem + GlyphRasterizer + Send>(
+        self,
+        make: fn() -> Engine<T>,
+        font_file: FontFile<T>,
+        cancel: &AtomicBool,
+    ) -> Result<LocalPage<T>, String> {
+        match self.address().cloned() {
+            Some(address) => web::open(self, address, make, font_file, cancel),
+            None => self.read(make(), font_file, cancel),
         }
     }
 
@@ -151,7 +194,8 @@ impl Request {
         check(cancel)?;
         let (files, checked, size) = files::PageFiles::open(&self.path()?)?;
         let mut fragment = None;
-        if let Target::Local(mut expected) = self.target {
+        if let Target::Local(expected) = &self.target {
+            let mut expected = expected.clone();
             fragment = expected.fragment().map(str::to_owned);
             expected.set_fragment(None);
             if expected != checked {
@@ -164,9 +208,21 @@ impl Request {
             resolver: &resolver,
             cancel,
         };
-        let mut session = engine
+        let session = engine
             .load(&input, self.viewport, &resources)
             .map_err(|e| e.to_string())?;
+        self.finish(session, fragment.as_deref(), engine, font_file, cancel)
+    }
+
+    /// The loaded document as a page, at the place and with the history that were asked for.
+    pub(super) fn finish<T: TextSystem + GlyphRasterizer + Send>(
+        self,
+        mut session: DocumentSession,
+        part: Option<&str>,
+        mut engine: Engine<T>,
+        font_file: FontFile<T>,
+        cancel: &AtomicBool,
+    ) -> Result<LocalPage<T>, String> {
         if !self.viewport.reduced_motion {
             engine.set_animation_time(&mut session, 0.);
         }
@@ -174,11 +230,16 @@ impl Request {
         let folds = self.folds.restore(&mut session, &mut engine, cancel)?;
         let mut page = LocalPage::from_session(session, engine, font_file, true)?;
         page.navigation.back = self.back;
+        page.navigation.forward = self.forward;
         page.navigation.generation = self.generation;
         page.navigation.folds = folds;
         page.pan(self.origin);
-        if let Some(f) = fragment {
-            page.fragment(&f, &mut Default::default())?;
+        if let Some(part) = part {
+            // Also what comes back needs its part: a tab may be chosen by it, or a style.
+            page.fragment(part, &mut Default::default())?;
+            if self.returns {
+                page.pan(self.origin);
+            }
         }
         if page.failed() {
             return Err(PAGE_STOPPED.into());
@@ -187,7 +248,7 @@ impl Request {
     }
 }
 
-fn check(cancel: &AtomicBool) -> Result<(), String> {
+pub(super) fn check(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         Err("cancelled".into())
     } else {
@@ -200,11 +261,8 @@ type ReadPage = fn(Request, &AtomicBool) -> ResultPage;
 
 fn system(request: Request, cancel: &AtomicBool) -> ResultPage {
     let _time = xiu_core::timed::Timed::new("load HTML page and fonts");
-    let page = request.read(
-        Engine::with_system_fonts(),
-        CosmicTextSystem::font_file,
-        cancel,
-    )?;
+    let make = Engine::with_system_fonts;
+    let page = request.load(make, CosmicTextSystem::font_file, cancel)?;
     Ok(Arc::new(Mutex::new(page)))
 }
 
@@ -213,6 +271,8 @@ pub(crate) struct Pending {
     pub started: u64,
     result: mpsc::Receiver<ResultPage>,
     cancel: Arc<AtomicBool>,
+    /// Breaks off what is on its way from a server.
+    stop: xiu_fetch::Stop,
 }
 
 impl Pending {
@@ -228,6 +288,7 @@ impl Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.stop.stop();
     }
 }
 
@@ -245,10 +306,13 @@ struct Queue {
 pub(crate) struct Loader {
     queue: Weak<Mutex<Queue>>,
     pub(crate) read: Option<ReadPage>,
+    pub(crate) net: web::Net,
 }
 
 impl Loader {
-    pub fn start(&mut self, request: Request, name: String, started: u64) -> Pending {
+    pub fn start(&mut self, mut request: Request, name: String, started: u64) -> Pending {
+        request.net = self.net.clone();
+        let stop = request.stop.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, result) = mpsc::channel();
         let pending = Pending {
@@ -256,6 +320,7 @@ impl Loader {
             started,
             result,
             cancel: cancel.clone(),
+            stop,
         };
         let read = self.read.unwrap_or(system);
         let job: Job = Box::new(move || {
@@ -297,7 +362,7 @@ impl Loader {
     pub(crate) fn fixed() -> Self {
         Self {
             read: Some(|request, cancel| {
-                let page = request.read(Engine::with_fixed_font(), |_, _| None, cancel)?;
+                let page = request.load(Engine::with_fixed_font, |_, _| None, cancel)?;
                 Ok(Arc::new(Mutex::new(page)))
             }),
             ..Default::default()

@@ -115,6 +115,9 @@ impl ComputedValues {
 
     /// `opacity` at `now`, in ms since the page was loaded.
     pub fn animated_opacity(&self, keyframes: &KeyframesByName<'_>, now: f32) -> f32 {
+        if self.important_opacity {
+            return self.opacity;
+        }
         self.animated(keyframes, now, self.opacity, |around| {
             let find = |d: &PropertyDeclaration| match d {
                 PropertyDeclaration::Opacity(value) => Some(value.clamp(0., 1.)),
@@ -130,6 +133,9 @@ impl ComputedValues {
 
     /// `filter` at `now`.
     pub fn animated_filter(&self, keyframes: &KeyframesByName<'_>, now: f32) -> Vec<FilterFunction> {
+        if self.important_filter {
+            return self.filter.clone();
+        }
         self.animated(keyframes, now, self.filter.clone(), |around| {
             let find = |d: &PropertyDeclaration| match d {
                 PropertyDeclaration::Filter(value) => Some(value.clone()),
@@ -141,6 +147,9 @@ impl ComputedValues {
 
     /// The functions of `backdrop-filter` at `now`.
     pub fn animated_backdrop(&self, keyframes: &KeyframesByName<'_>, now: f32) -> Vec<FilterFunction> {
+        if self.important_backdrop_filter {
+            return self.backdrop_filter.functions.clone();
+        }
         self.animated(keyframes, now, self.backdrop_filter.functions.clone(), |around| {
             let find = |d: &PropertyDeclaration| match d {
                 PropertyDeclaration::BackdropFilter(value) if value.reference.is_none() => {
@@ -330,6 +339,7 @@ fn own_function(block: &DeclarationBlock) -> Option<&AnimationTimingFunction> {
         .declarations
         .iter()
         .rev()
+        .filter(|(_, importance)| *importance == Importance::Normal)
         .find_map(|(declaration, _)| match declaration.typed() {
             PropertyDeclaration::AnimationTimingFunction(list) => list.first(),
             _ => None,

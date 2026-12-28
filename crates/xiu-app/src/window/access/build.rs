@@ -118,7 +118,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 Stop::Control(symbol) => Key::Control(symbol),
                 Stop::Tab(id) => Key::Tab(id),
                 Stop::CloseTab(id) => Key::CloseTab(id),
-                Stop::NewTab => Key::NewTab,
+                // The keys do not go to the right side.
+                Stop::NewTab | Stop::Plugin(_) => Key::NewTab,
             };
         }
         if s.address.is_some() {
@@ -282,7 +283,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
         let mut node = Node::new(Role::Label, &title);
         let (width, top) = (frame.size.0, frame.title);
-        let place = title_place(width, frame.cell, top, frame.scale, &title);
+        let end = xiu_render::StripEnd {
+            frames: self.surfaces.frames.as_ref().map(|frames| frames.text()),
+            version: Some(xiu_command::VERSION),
+        };
+        let place = title_place(width, frame.cell, top, frame.scale, &title, end);
         let place = place.filter(|_| self.surfaces.find.is_none() || !self.shown());
         node.area = place.and_then(|(place, _)| area(place));
         d.add(Some(window), Key::Title, node);
@@ -358,14 +363,19 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             let label = slot.label();
             let mut node = tab(slot.id, label.title);
             let remote = label.place != xiu_render::Place::Here;
-            let place = if remote { "remote, " } else { "" };
-            node.describe(&format!("{place}{}, {}", label.state, label.url));
+            let place = match remote {
+                true if label.not_secret() => "remote, not secret, ",
+                true => "remote, ",
+                false => "",
+            };
+            let url = if label.url.is_empty() { "" } else { ", " };
+            node.describe(&format!("{place}{}{url}{}", label.state, label.url));
             let closing = slot
                 .pty
                 .as_ref()
                 .is_some_and(|t| t.status() == Some("closing"));
-            node.state.busy = closing || label.state == "verifying";
-            node.state.ended = label.state == "ended";
+            node.state.busy = closing || matches!(label.state, "verifying" | "connecting");
+            node.state.ended = matches!(label.state, "ended" | "stopped");
             node.state.failed = matches!(
                 label.state,
                 "failed start"
@@ -374,6 +384,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     | "key changed"
                     | "key refused"
                     | "SSH error"
+                    | "refused"
+                    | "no answer"
+                    | "not reached"
+                    | "name not found"
+                    | "lost"
             );
             let place = node.area;
             let node = d.add(Some(list), Key::Tab(slot.id), node);

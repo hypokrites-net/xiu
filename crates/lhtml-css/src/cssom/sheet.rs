@@ -817,13 +817,14 @@ fn page_selectors(prelude: &[ComponentValue]) -> Option<String> {
 
 /// The name of `@keyframes`, as a string where the word would say something else.
 fn name_text(name: &str) -> String {
-    const WORDS: [&str; 7] = [
+    const WORDS: [&str; 8] = [
         "none",
         "initial",
         "inherit",
         "unset",
         "revert",
         "revert-layer",
+        "revert-rule",
         "default",
     ];
     let mut out = String::new();

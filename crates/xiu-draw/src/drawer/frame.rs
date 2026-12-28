@@ -1,4 +1,4 @@
-use super::*;
+use super::{index::Walk, *};
 use crate::{
     geometry::{Affine, CHUNK_BYTES, COMMAND_BYTES, Shape},
     page_text::{self, GlyphStats, PinnedRun},
@@ -7,7 +7,7 @@ use crate::{
 use lhtml_display_list::{
     DisplayItem, FillRule, FontDescriptor, Point, Rect, TextRun, polygon_coverage, sticky_offset,
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Instant};
 
 /// A box that is fixed in the window, or one that sticks to the page and that scrolling moved.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,7 +105,7 @@ impl<'a> Sticking<'a> {
 }
 
 /// The space that items are written in, inside all that is open around them.
-struct Spaces<'a> {
+pub(super) struct Spaces<'a> {
     sticking: Sticking<'a>,
     open: Vec<Affine>,
     /// The page at its start. That is where a fixed box is, and nothing transformed is around it.
@@ -113,7 +113,7 @@ struct Spaces<'a> {
 }
 
 impl<'a> Spaces<'a> {
-    fn new(list: &'a DisplayList, root: Affine, origin: [f32; 2]) -> Self {
+    pub fn new(list: &'a DisplayList, root: Affine, origin: [f32; 2]) -> Self {
         let [x, y] = origin;
         let still = root.then([1., 0., 0., 1., x, y]);
         Self {
@@ -123,12 +123,12 @@ impl<'a> Spaces<'a> {
         }
     }
 
-    fn now(&self) -> Affine {
+    pub fn now(&self) -> Affine {
         *self.open.last().unwrap()
     }
 
     /// Whether the item only changed the space.
-    fn enter(&mut self, item: &DisplayItem) -> bool {
+    pub fn enter(&mut self, item: &DisplayItem) -> bool {
         let now = self.now();
         match item {
             DisplayItem::PushTransform { matrix } => {
@@ -156,13 +156,12 @@ pub(super) fn pin(
     device: &wgpu::Device,
     cache: &mut GlyphCache,
     list: &DisplayList,
+    walk: Walk<'_>,
     rasterizer: &mut dyn PageRasterizer,
-    root: Affine,
-    origin: [f32; 2],
     scale: f32,
 ) -> Result<VecDeque<PinnedRun>, DrawError> {
     let mut runs = VecDeque::new();
-    visit_runs(list, root, origin, |face, run, transform| {
+    visit_runs(list, walk, |face, run, transform| {
         runs.push_back(page_text::pin_run(
             cache, device, rasterizer, face, run, transform, scale,
         )?);
@@ -174,20 +173,17 @@ pub(super) fn pin(
 // Keep the preload and pinning transforms identical, including nested scales.
 fn visit_runs(
     list: &DisplayList,
-    root: Affine,
-    origin: [f32; 2],
+    walk: Walk<'_>,
     mut visit: impl FnMut(&FontDescriptor, &TextRun, [f32; 6]) -> Result<(), DrawError>,
 ) -> Result<(), DrawError> {
-    let mut spaces = Spaces::new(list, root, origin);
     let mut glyphs = 0usize;
-    for item in &list.items {
-        spaces.enter(item);
+    for (item, space) in walk {
         if let DisplayItem::Text(run) = item {
             glyphs += run.glyphs.len();
             if Text::page_bytes(glyphs) > INSTANCE_BYTES {
                 return Err(DrawError::Budget("glyph instances"));
             }
-            visit(&list.fonts[run.font.0 as usize], run, spaces.now().0)?;
+            visit(&list.fonts[run.font.0 as usize], run, space.0)?;
         }
     }
     Ok(())
@@ -206,7 +202,8 @@ pub fn page_strikes(
     }
     let root = Affine::root(scale, [0.; 2], [0; 2]);
     let mut strikes = Vec::new();
-    visit_runs(list, root, [0.; 2], |face, run, transform| {
+    let all = Walk::new(list, None, root, [0.; 2], Bounds::default());
+    visit_runs(list, all, |face, run, transform| {
         if strikes.len() < xiu_glyphs::disk::PRELOAD_GLYPHS && !run.glyphs.is_empty() {
             let strike = page_text::page_strike(face, run, transform, scale);
             let size = f32::from_bits(strike.pixel_size_bits);
@@ -233,6 +230,67 @@ pub(super) struct Clip {
 pub(super) struct Mask {
     pub shape: Shape,
     pub parent: Option<usize>,
+    /// Nothing reads the mask outside of these pixels, not even a mask inside it.
+    pub needed: Bounds,
+    /// What is painted with this very mask is in these pixels.
+    pub ink: Bounds,
+}
+
+/// Paints one after the other that a single render pass can hold.
+pub(super) struct Batch {
+    /// The operation after the last of them.
+    pub end: usize,
+    /// Their masks. If there are several, their ink does not overlap, so one texture holds them all.
+    pub masks: Vec<usize>,
+}
+
+impl Batch {
+    /// A mask inside so many others is alone in its batch, since `MaskCache` can then go on from the
+    /// ones around it.
+    const DEPTH: usize = 4;
+    /// Each new one is compared with all before it.
+    const MOST: usize = 256;
+
+    pub fn new(ops: &[Op], masks: &[Mask], start: usize) -> Self {
+        let mut batch = Self {
+            end: start,
+            masks: Vec::new(),
+        };
+        let mut deep = false;
+        while let Some(Op::Paint(clip, _)) = ops.get(batch.end) {
+            if let Some(id) = clip.mask
+                && !batch.masks.iter().rev().any(|&other| other == id)
+            {
+                let ink = masks[id].ink;
+                let ends = deep
+                    || batch.masks.len() == Self::MOST
+                    || batch
+                        .masks
+                        .iter()
+                        .any(|&other| !masks[other].ink.intersection(ink).is_empty());
+                deep = chain(masks, id).nth(Self::DEPTH).is_some();
+                if ends || (deep && !batch.masks.is_empty()) {
+                    break;
+                }
+                batch.masks.push(id);
+            }
+            batch.end += 1;
+        }
+        batch
+    }
+}
+
+/// A mask and those around it, outwards.
+fn chain(masks: &[Mask], id: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(id), |&id| masks[id].parent)
+}
+
+/// One mask that a pass draws.
+pub(super) struct Step {
+    pub node: usize,
+    /// It is cut by the one around it, which is in the other texture.
+    pub inside: bool,
+    pub scissor: Bounds,
 }
 
 /// Two scratch textures hold the last two intersections. On a push (and often
@@ -242,14 +300,52 @@ pub(super) struct Mask {
 pub(super) struct MaskCache {
     slots: [Option<usize>; 2],
     chain: Vec<usize>,
+    /// Several masks that are side by side in one texture, and which one. The slots are then empty.
+    beside: (Vec<usize>, usize),
 }
 
 impl MaskCache {
+    /// Calls `draw` for each pass, with the texture it draws in. Returns the one with the masks.
     pub fn visit(
         &mut self,
         nodes: &[Mask],
+        masks: &[usize],
+        mut draw: impl FnMut(usize, &[Step]),
+    ) -> usize {
+        if masks.iter().all(|id| self.beside.0.contains(id)) {
+            return self.beside.1;
+        }
+        self.beside.0.clear();
+        if let [id] = masks {
+            return self.visit_one(nodes, *id, draw);
+        }
+        self.slots = [None; 2];
+        let depth = |id| chain(nodes, id).count();
+        let most = masks.iter().map(|&id| depth(id)).max().unwrap_or(0);
+        // All of them are complete after the last pass, so those with less around them start later.
+        for left in (0..most).rev() {
+            let steps: Vec<_> = masks
+                .iter()
+                .filter_map(|&id| {
+                    let node = chain(nodes, id).nth(left)?;
+                    Some(Step {
+                        node,
+                        inside: nodes[node].parent.is_some(),
+                        scissor: nodes[id].ink,
+                    })
+                })
+                .collect();
+            draw(left % 2, &steps);
+        }
+        self.beside = (masks.to_vec(), 0);
+        0
+    }
+
+    fn visit_one(
+        &mut self,
+        nodes: &[Mask],
         id: usize,
-        mut draw: impl FnMut(usize, usize, Option<usize>),
+        mut draw: impl FnMut(usize, &[Step]),
     ) -> usize {
         self.chain.clear();
         let mut node = Some(id);
@@ -264,7 +360,12 @@ impl MaskCache {
         }
         for &i in self.chain.iter().rev() {
             let output = input.map_or(0, |slot| 1 - slot);
-            draw(i, output, input);
+            let step = Step {
+                node: i,
+                inside: input.is_some(),
+                scissor: nodes[i].needed,
+            };
+            draw(output, &[step]);
             self.slots[output] = Some(i);
             input = Some(output);
         }
@@ -359,15 +460,14 @@ pub(super) enum Image {
 impl Frame {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
-        drawer: &Drawer,
+        drawer: &mut Drawer,
         list: &DisplayList,
+        walk: Walk<'_>,
         cache: &mut GlyphCache,
         rasterizer: &mut dyn PageRasterizer,
         source: &mut dyn ImageSource,
         viewport: Bounds,
         underlay: Option<Color>,
-        root: Affine,
-        origin: [f32; 2],
         mut pinned: VecDeque<PinnedRun>,
     ) -> Result<Self, DrawError> {
         let mut frame = Self {
@@ -377,7 +477,6 @@ impl Frame {
             layer_sizes: Vec::new(),
             report: DrawReport::default(),
         };
-        let mut spaces = Spaces::new(list, root, origin);
         let mut clips = vec![Clip {
             scissor: viewport,
             mask: None,
@@ -398,11 +497,7 @@ impl Frame {
                 .ops
                 .push(Op::Paint(clips[0], Primitive::Shape(Box::new(shape), None)));
         }
-        for item in &list.items {
-            if spaces.enter(item) {
-                continue;
-            }
-            let t = spaces.now();
+        for (item, t) in walk {
             let clip = *clips.last().unwrap();
             // New display-list variants must compile under the engine's Cargo patch.
             #[allow(unreachable_patterns)]
@@ -427,9 +522,27 @@ impl Frame {
                     rect,
                     rendering,
                 } => {
+                    let start = Instant::now();
                     let img = frame.images.entry(*image).or_insert_with(|| {
-                        upload_image(drawer, source.image(*image), &mut image_bytes)
+                        let name = source.name(*image);
+                        let there = source.uploaded(*image).cloned();
+                        if let Some(view) =
+                            there.or_else(|| name.and_then(|name| drawer.pictures.get(name)))
+                        {
+                            let bytes = texture_bytes(view.texture());
+                            if bytes > IMAGE_BYTES - image_bytes {
+                                return Image::Limited;
+                            }
+                            image_bytes += bytes;
+                            return Image::Ready(view);
+                        }
+                        let img = upload_image(drawer, source.image(*image), &mut image_bytes);
+                        if let (Image::Ready(view), Some(name)) = (&img, name) {
+                            drawer.pictures.keep(name, view);
+                        }
+                        img
                     });
+                    frame.report.spent.pictures += start.elapsed();
                     match img {
                         Image::Ready(_) => {
                             Primitive::shape(Shape::image(t, *rect, *rendering), Some(*image), clip)
@@ -465,7 +578,7 @@ impl Frame {
                         DisplayItem::PushScrollFrame { clip, .. } => (clip, None),
                         _ => unreachable!(),
                     };
-                    let shape = Shape::clip(t, *rect, radii);
+                    let shape = Shape::clip(t, *rect, radii).within(viewport);
                     let scissor = shape.bounds(clip.scissor);
                     let mask = if scissor.is_empty() || shape.scissor_clip() {
                         clip.mask
@@ -474,6 +587,8 @@ impl Frame {
                         frame.masks.push(Mask {
                             shape,
                             parent: clip.mask,
+                            needed: Bounds::default(),
+                            ink: Bounds::default(),
                         });
                         Some(id)
                     };
@@ -502,12 +617,20 @@ impl Frame {
                         let begin = layers.pop().unwrap();
                         let end_index = frame.ops.len();
                         let Op::Begin {
-                            end, bounds, cut, ..
+                            end,
+                            bounds,
+                            cut,
+                            opacity,
+                            ..
                         } = &mut frame.ops[begin]
                         else {
                             unreachable!()
                         };
                         *end = end_index;
+                        if *opacity <= 0. {
+                            // Nobody sees it, so there is nothing to draw.
+                            *bounds = Bounds::default();
+                        }
                         if let Some(cut) = cut {
                             *bounds = bounds.intersection(cut.bounds());
                         }
@@ -524,6 +647,37 @@ impl Frame {
                 continue;
             }
             frame.extend_layer(layers.last(), bounds);
+            let whole = match &primitive {
+                Primitive::Shape(shape, _) => shape.bounds(viewport),
+                Primitive::Glyphs(quads) => quads.iter().fold(Bounds::default(), |b, q| {
+                    b.union(Bounds::quad(q.bounds(), viewport))
+                }),
+            };
+            let stays = match &primitive {
+                Primitive::Shape(shape, _) => shape.stays_in_bounds(),
+                Primitive::Glyphs(_) => true,
+            };
+            let clip = if drawer.plain() {
+                Clip {
+                    mask: frame.mask_for(clip.mask, viewport),
+                    ..clip
+                }
+            } else if !stays {
+                Clip {
+                    mask: frame.mask_for(clip.mask, clip.scissor),
+                    ..clip
+                }
+            } else {
+                Clip {
+                    // Items that no edge cuts can be drawn together, whatever clips are around them.
+                    scissor: if whole == bounds {
+                        viewport
+                    } else {
+                        clip.scissor
+                    },
+                    mask: frame.mask_for(clip.mask, bounds),
+                }
+            };
             match (frame.ops.last_mut(), primitive) {
                 (
                     Some(Op::Paint(previous_clip, Primitive::Glyphs(previous))),
@@ -537,6 +691,31 @@ impl Frame {
         frame.report.skipped.atlas_full = glyph_stats.atlas_full;
         frame.report.skipped.glyph_too_large = glyph_stats.glyph_too_large;
         Ok(frame)
+    }
+
+    /// The mask of the clips that change something in `ink`. It is drawn there, with those around it.
+    /// One that is not needed is taken all the same if the item before has it: to change costs more.
+    fn mask_for(&mut self, mut mask: Option<usize>, ink: Bounds) -> Option<usize> {
+        let before = match self.ops.last() {
+            Some(Op::Paint(clip, _)) => clip.mask,
+            _ => None,
+        };
+        while let Some(id) = mask
+            && mask != before
+            && self.masks[id].shape.spares(ink)
+        {
+            mask = self.masks[id].parent;
+        }
+        if let Some(id) = mask {
+            self.masks[id].ink = self.masks[id].ink.union(ink);
+        }
+        let mut node = mask;
+        while let Some(id) = node {
+            let mask = &mut self.masks[id];
+            mask.needed = mask.needed.union(ink);
+            node = mask.parent;
+        }
+        mask
     }
 
     /// Where the layer starts in the commands. Its bounds and its end are known when it is popped.
@@ -560,34 +739,74 @@ impl Frame {
         }
     }
 
-    /// Assign exact-size pool slots by their command-stream lifetimes. All reservation
-    /// and limit checks finish before we record the first pass into the caller's encoder.
-    pub(super) fn budget(&mut self, viewport: Bounds) -> Result<(), DrawError> {
+    /// Gives each layer a surface. Those of the same depth follow one another, so they can share one that holds the
+    /// largest. Or else only layers of the same size share one. Whether the surfaces are within the limit.
+    fn assign_surfaces(&mut self, viewport: Bounds, by_depth: bool) -> bool {
         self.layer_sizes.clear();
         let mut free: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
-        let mut layer_bytes = 0u64;
+        let mut depth = 0;
+        let mut i = 0;
+        while i < self.ops.len() {
+            match &mut self.ops[i] {
+                Op::Paint(..) => {}
+                Op::Begin {
+                    bounds, slot, end, ..
+                } => {
+                    let bounds = bounds.intersection(viewport);
+                    if bounds.is_empty() {
+                        i = *end + 1;
+                        continue;
+                    }
+                    let there = if by_depth {
+                        (depth < self.layer_sizes.len()).then_some(depth)
+                    } else {
+                        free.get_mut(&[bounds.w, bounds.h]).and_then(Vec::pop)
+                    };
+                    *slot = there.unwrap_or_else(|| {
+                        self.layer_sizes.push([0; 2]);
+                        self.layer_sizes.len() - 1
+                    });
+                    let [w, h] = &mut self.layer_sizes[*slot];
+                    (*w, *h) = (bounds.w.max(*w), bounds.h.max(*h));
+                    depth += 1;
+                }
+                &mut Op::End(begin) => {
+                    depth -= 1;
+                    if let Op::Begin { slot, .. } = self.ops[begin] {
+                        free.entry(self.layer_sizes[slot]).or_default().push(slot);
+                    }
+                }
+            }
+            i += 1;
+        }
+        layer_bytes(&self.layer_sizes) <= LAYER_BYTES
+    }
+
+    /// All reservation and limit checks finish before we record the first pass into the caller's encoder.
+    pub(super) fn budget(&mut self, viewport: Bounds) -> Result<(), DrawError> {
         let mut cut_work = 0u64;
         let mut command_bytes = 0usize;
         let mut glyph_bytes = 0usize;
         let mut cached = MaskCache::default();
         let mut i = 0;
+        let mut batched = 0;
         while i < self.ops.len() {
-            match &mut self.ops[i] {
-                Op::Paint(clip, primitive) => {
-                    if let Some(id) = clip.mask {
-                        cached.visit(&self.masks, id, |_, _, _| command_bytes += COMMAND_BYTES);
-                    }
-                    match primitive {
-                        Primitive::Shape(..) => command_bytes += COMMAND_BYTES,
-                        Primitive::Glyphs(q) => glyph_bytes += Text::page_bytes(q.len()),
-                    }
+            if i >= batched && matches!(self.ops[i], Op::Paint(..)) {
+                let batch = Batch::new(&self.ops, &self.masks, i);
+                batched = batch.end;
+                if !batch.masks.is_empty() {
+                    cached.visit(&self.masks, &batch.masks, |_, steps| {
+                        command_bytes += steps.len() * COMMAND_BYTES;
+                    });
                 }
+            }
+            match &mut self.ops[i] {
+                Op::Paint(_, primitive) => match primitive {
+                    Primitive::Shape(..) => command_bytes += COMMAND_BYTES,
+                    Primitive::Glyphs(q) => glyph_bytes += Text::page_bytes(q.len()),
+                },
                 Op::Begin {
-                    bounds,
-                    slot,
-                    end,
-                    cut,
-                    ..
+                    bounds, end, cut, ..
                 } => {
                     let bounds = bounds.intersection(viewport);
                     if bounds.is_empty() {
@@ -598,34 +817,65 @@ impl Frame {
                     if cut_work > CUT_WORK {
                         return Err(DrawError::Budget("polygon clips"));
                     }
-                    let size = [bounds.w, bounds.h];
-                    *slot = if let Some(index) = free.get_mut(&size).and_then(Vec::pop) {
-                        index
-                    } else {
-                        layer_bytes += 4 * u64::from(size[0]) * u64::from(size[1]);
-                        if layer_bytes > LAYER_BYTES {
-                            return Err(DrawError::Budget("opacity textures"));
-                        }
-                        self.layer_sizes.push(size);
-                        self.layer_sizes.len() - 1
-                    };
                     command_bytes += COMMAND_BYTES;
                 }
-                Op::End(begin) => {
-                    let begin = *begin;
-                    let Op::Begin { bounds, slot, .. } = self.ops[begin] else {
-                        unreachable!()
-                    };
-                    let bounds = bounds.intersection(viewport);
-                    free.entry([bounds.w, bounds.h]).or_default().push(slot);
-                }
+                Op::End(_) => {}
             }
             i += 1;
             if command_bytes.next_multiple_of(CHUNK_BYTES) + glyph_bytes > INSTANCE_BYTES {
                 return Err(DrawError::Budget("draw data"));
             }
         }
+        if !self.assign_surfaces(viewport, true) {
+            // A wide layer and a high one of the same depth would share a surface as wide and as high as both.
+            return match self.assign_surfaces(viewport, false) {
+                true => Ok(()),
+                false => Err(DrawError::Budget("opacity textures")),
+            };
+        }
+        // A step of the wheel changes the sizes a little. In larger steps the next frame can have the same surfaces.
+        const STEP: u32 = 256;
+        let rounded: Vec<_> = self
+            .layer_sizes
+            .iter()
+            .map(|&[w, h]| {
+                [(w, viewport.w), (h, viewport.h)]
+                    .map(|(side, most)| side.next_multiple_of(STEP).min(most))
+            })
+            .collect();
+        if layer_bytes(&rounded) <= LAYER_BYTES {
+            self.layer_sizes = rounded;
+        }
         Ok(())
+    }
+}
+
+fn layer_bytes(sizes: &[[u32; 2]]) -> u64 {
+    let of = |&[w, h]: &[u32; 2]| 4 * u64::from(w) * u64::from(h);
+    sizes.iter().map(of).sum()
+}
+
+impl Drawer {
+    /// Consume a frame's generated images. Only device textures survive the upload.
+    pub fn upload_pictures(
+        &self,
+        pictures: Vec<lhtml_display_list::Picture>,
+    ) -> Result<Vec<wgpu::TextureView>, DrawError> {
+        let mut used = 0;
+        pictures
+            .into_iter()
+            .map(|picture| {
+                let image = Rgba8Image {
+                    width: picture.width,
+                    height: picture.height,
+                    pixels: picture.pixels,
+                };
+                match upload_image(self, Some(image), &mut used) {
+                    Image::Ready(view) => Ok(view),
+                    _ => Err(DrawError::Budget("generated images")),
+                }
+            })
+            .collect()
     }
 }
 
@@ -732,6 +982,70 @@ mod tests {
         assert_eq!(image.pixels, [255, 0, 0, 255]);
     }
 
+    /// What was uploaded before takes memory as well: without counting it a frame could hold
+    /// twice the limit.
+    #[test]
+    fn images_uploaded_before_count_against_the_frames_budget() {
+        use lhtml_display_list::{ImageDescriptor, Picture, Rect, Size};
+
+        struct Source(wgpu::TextureView, u32);
+        impl ImageSource for Source {
+            fn uploaded(&self, index: ImageIndex) -> Option<&wgpu::TextureView> {
+                (index.0 < self.1).then_some(&self.0)
+            }
+            fn image(&mut self, _: ImageIndex) -> Option<Rgba8Image> {
+                Some(Rgba8Image {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![255, 0, 0, 255],
+                })
+            }
+        }
+
+        let Some(gpu) = crate::headless_device() else {
+            return;
+        };
+        let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+        let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+        const SIDE: u32 = 2048;
+        let clear = Picture {
+            width: SIDE,
+            height: SIDE,
+            pixels: vec![0; 4 * SIDE.pow(2) as usize],
+        };
+        let view = drawer.upload_pictures(vec![clear]).unwrap().remove(0);
+        // Four of them are the whole budget, so a red pixel behind them has no room.
+        for (uploaded, limited, pixel) in
+            [(3, 0, [255, 0, 0, 255]), (4, 1, [255; 4]), (5, 2, [255; 4])]
+        {
+            let mut list = DisplayList::new(Size {
+                width: 1.,
+                height: 1.,
+            });
+            for index in 0..=uploaded {
+                let side = if index == uploaded { 1 } else { SIDE };
+                list.images.push(ImageDescriptor {
+                    url: format!("image-{index}"),
+                    media_type: None,
+                    width: side,
+                    height: side,
+                    fingerprint: None,
+                });
+                list.items.push(DisplayItem::Image {
+                    image: ImageIndex(index),
+                    rect: Rect::new(0., 0., 1., 1.),
+                    rendering: Default::default(),
+                });
+            }
+            let mut source = Source(view.clone(), uploaded);
+            let (image, report) = drawer
+                .render_offscreen(&list, 1., &mut cache, &mut (), &mut source)
+                .unwrap();
+            assert_eq!(report.skipped.image_limit, limited, "{uploaded}");
+            assert_eq!(image.pixels, pixel, "{uploaded}");
+        }
+    }
+
     #[test]
     fn pin_limits_glyph_instances_across_valid_runs() {
         use lhtml_display_list::{FontIndex, Glyph, MAX_RUN_GLYPHS, TextRun};
@@ -766,9 +1080,8 @@ mod tests {
                 &gpu.device,
                 &mut cache,
                 list,
+                Walk::new(list, None, Affine::IDENTITY, [0.; 2], Bounds::full([1; 2])),
                 &mut (),
-                Affine::IDENTITY,
-                [0.; 2],
                 1.,
             )
         };
@@ -873,5 +1186,30 @@ mod tests {
             frame.budget(Bounds::full([8192, 4096])),
             Err(DrawError::Budget("opacity textures"))
         ));
+    }
+
+    /// Three surfaces that are as wide as one layer and as high as the other are more than a frame may have. The layers
+    /// themselves are small, and the page must not go away for them.
+    #[test]
+    fn wide_and_high_layers_side_by_side_do_not_need_a_surface_for_both() {
+        let mut frame = empty_frame();
+        for size in [[8192, 100], [100, 4096]] {
+            let start = frame.ops.len();
+            for _ in 0..3 {
+                frame.begin_layer(0.5, None);
+                let Some(Op::Begin { bounds, .. }) = frame.ops.last_mut() else {
+                    unreachable!()
+                };
+                *bounds = Bounds::full(size);
+            }
+            frame.ops.extend((start..start + 3).rev().map(Op::End));
+        }
+        frame.budget(Bounds::full([8192, 4096])).unwrap();
+        assert_eq!(frame.layer_sizes.len(), 6);
+        for op in &frame.ops {
+            if let Op::Begin { bounds, slot, .. } = op {
+                assert_eq!(frame.layer_sizes[*slot], [bounds.w, bounds.h]);
+            }
+        }
     }
 }

@@ -7,9 +7,7 @@ use lhtml_dom::QuirksMode;
 use url::Url;
 
 use crate::media::{MediaContext, evaluate};
-use crate::properties::{
-    BackgroundImage, Content, ContentItem, DeclarationError, LonghandId, PropertyDeclaration, contains_var,
-};
+use crate::properties::{Content, ContentItem, DeclarationError, LonghandId, PropertyDeclaration, contains_var};
 use crate::selectors::{Namespaces, Selector, parse_namespaced};
 use crate::syntax::{
     BlockItem, BlockKind, ComponentValue, Declaration, Rule, Token, block_contents, declarations,
@@ -50,7 +48,14 @@ pub struct DeclarationBlock {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ContentImages {
     pub items: Arc<[ContentItem]>,
-    pub images: Vec<(usize, Arc<OnceLock<usize>>, f32)>,
+    pub images: Vec<MixedContentImage>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MixedContentImage {
+    pub at: usize,
+    pub slots: Arc<[Arc<OnceLock<usize>>]>,
+    pub density: f32,
 }
 
 fn mixed_content(values: &[ComponentValue], quirks: QuirksMode, urls: &SheetUrls) -> Option<ContentImages> {
@@ -66,9 +71,18 @@ fn mixed_content(values: &[ComponentValue], quirks: QuirksMode, urls: &SheetUrls
         }
         let parsed = parse_declaration("content", std::slice::from_ref(value), quirks).ok()?;
         match parsed.as_slice() {
-            [PropertyDeclaration::Content(Some(Content::Image((BackgroundImage::Url(url), density))))] => {
-                if let Some(slot) = urls.seen_images.get(url) {
-                    images.push((items.len(), slot.clone(), *density));
+            [PropertyDeclaration::Content(Some(Content::Image((image, density))))] => {
+                let slots: Vec<_> = image
+                    .urls()
+                    .iter()
+                    .filter_map(|url| urls.seen_images.get(url).cloned())
+                    .collect();
+                if !slots.is_empty() {
+                    images.push(MixedContentImage {
+                        at: items.len(),
+                        slots: slots.into(),
+                        density: *density,
+                    });
                 }
             }
             [PropertyDeclaration::Content(Some(Content::Text(text)))] => items.push(ContentItem::Text(text.clone())),
@@ -110,7 +124,7 @@ impl Appearance {
                 _ => None,
             };
         }
-        contains_var(value).then(|| Self::Variables(Arc::from(value)))
+        (contains_var(value) && crate::properties::valid_vars(value)).then(|| Self::Variables(Arc::from(value)))
     }
 }
 
@@ -132,6 +146,26 @@ fn image_url(args: &[ComponentValue]) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+fn image_function_urls(args: &[ComponentValue]) -> Vec<&str> {
+    let mut urls = Vec::new();
+    let mut input = ValueParser::new(args);
+    let _ = input.keyword("ltr") || input.keyword("rtl");
+    while !input.is_exhausted() {
+        if let Some(url) = input.attempt(|p| image_url(std::slice::from_ref(p.next_value()?))) {
+            urls.push(url);
+        } else {
+            let _ = input.next_value();
+        }
+        if input.is_exhausted() {
+            break;
+        }
+        if !matches!(input.next_token(), Some(Token::Comma)) {
+            break;
+        }
+    }
+    urls
 }
 
 /// `None` is invalid syntax. A valid set can have no eligible candidate.
@@ -263,9 +297,9 @@ impl crate::ComputedValues {
     }
 }
 
-/// A single-source image() is either a URL or a solid image without natural
-/// dimensions. A one-stop gradient has the latter's sizing and color semantics,
-/// including resolving currentcolor separately for each painted element.
+/// `image()` with only a colour is a generated image without natural size (a
+/// one-stop gradient). Several sources load in order; the colour is used when
+/// none of them can be displayed.
 pub(crate) fn parse_declaration(
     name: &str,
     values: &[ComponentValue],
@@ -275,7 +309,8 @@ pub(crate) fn parse_declaration(
         let mut p = ValueParser::new(values);
         let wide = (p.keyword("inherit") || p.keyword("unset") || p.keyword("revert") || p.keyword("revert-layer"))
             && p.is_exhausted();
-        if !wide && WordSpaceTransform::parse(values).is_none() && !contains_var(values) {
+        let deferred = contains_var(values) && crate::properties::valid_vars(values);
+        if !wide && WordSpaceTransform::parse(values).is_none() && !deferred {
             return Err(DeclarationError::InvalidValue);
         }
         return Ok(vec![PropertyDeclaration::Custom(
@@ -333,27 +368,11 @@ fn supported<'a>(
             let ComponentValue::Function { name, args } = &values[i] else {
                 continue;
             };
-            if name.eq_ignore_ascii_case("image-set") {
-                if let Some(source) = background_image_set(args) {
-                    values.to_mut()[i] = source;
-                }
-                continue;
+            if name.eq_ignore_ascii_case("image-set")
+                && let Some(source) = background_image_set(args)
+            {
+                values.to_mut()[i] = source;
             }
-            if !name.eq_ignore_ascii_case("image") {
-                continue;
-            }
-            let mut input = ValueParser::new(args);
-            let source = if let Some(url) = image_url(args) {
-                ComponentValue::Token(Token::Url(url.to_owned()))
-            } else if input.color().is_some() && input.is_exhausted() {
-                ComponentValue::Function {
-                    name: "linear-gradient".into(),
-                    args: args.clone(),
-                }
-            } else {
-                continue;
-            };
-            values.to_mut()[i] = source;
         }
     }
     Ok(values)
@@ -410,6 +429,9 @@ pub(crate) fn parse_padding_pair(
         PaddingAxis::Inline => ["padding-inline-start", "padding-inline-end"],
     };
     if contains_var(values) {
+        if !crate::properties::valid_vars(values) {
+            return Err(DeclarationError::InvalidValue);
+        }
         let value = Arc::new(values.to_vec());
         return Ok([start, end]
             .into_iter()
@@ -904,6 +926,8 @@ impl StyleSheet {
         urls: &mut SheetUrls,
     ) -> Vec<CssRule> {
         let mut out = Vec::new();
+        let mut leading = top_level;
+        let mut saw_namespace = false;
         for rule in parsed {
             match rule {
                 Rule::Qualified(rule) => self.style_rule(
@@ -922,6 +946,10 @@ impl StyleSheet {
                             if let Some(names) = layer_name_list(&at.prelude)
                                 && !names.is_empty()
                             {
+                                // Layer statements may precede the imports and namespaces, never split them.
+                                if saw_namespace || !self.import_references.is_empty() {
+                                    leading = false;
+                                }
                                 out.push(CssRule::LayerStatement { names });
                             }
                         }
@@ -944,12 +972,19 @@ impl StyleSheet {
                             }
                             _ => {}
                         },
-                        ("namespace", None) if top_level && out.iter().all(|r| matches!(r, CssRule::Import { .. })) => {
+                        ("namespace", None)
+                            if leading
+                                && out
+                                    .iter()
+                                    .all(|r| matches!(r, CssRule::Import { .. } | CssRule::LayerStatement { .. })) =>
+                        {
                             if let Some((prefix, uri)) = declared_namespace(&at.prelude) {
+                                saw_namespace = true;
                                 namespaces.insert(prefix.into(), namespace(uri));
                             }
                         }
                         ("supports", Some(block)) => {
+                            leading = false;
                             if crate::supports::evaluate(&at.prelude) {
                                 let inner = rules(block, false);
                                 let rules = self.interpret(&inner, quirks_mode, false, namespaces, urls);
@@ -966,31 +1001,21 @@ impl StyleSheet {
                                 rules,
                             });
                         }
-                        // @import is valid only before every style and @media rule; an
-                        // at-rule this sheet drops or does not apply does not end the run
+                        // Dropped rules do not end the import run.
                         ("import", None)
-                            if top_level
-                                && !out.iter().any(|r| {
+                            if leading
+                                && !saw_namespace
+                                && out.iter().all(|r| {
                                     matches!(
                                         r,
-                                        CssRule::Style(_)
-                                            | CssRule::Media { .. }
-                                            | CssRule::Supports { .. }
-                                            | CssRule::Layer { .. }
+                                        CssRule::Import { .. }
+                                            | CssRule::LayerStatement { .. }
+                                            | CssRule::Unsupported(_)
                                     )
                                 }) =>
                         {
                             let mut prelude = at.prelude.iter().skip_while(|v| v.is_whitespace());
-                            let url = prelude.next().and_then(|v| match v {
-                                ComponentValue::Token(Token::Url(u) | Token::String(u)) => Some(u.as_str()),
-                                ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("url") => {
-                                    args.iter().find_map(|a| match a {
-                                        ComponentValue::Token(Token::String(u)) => Some(u.as_str()),
-                                        _ => None,
-                                    })
-                                }
-                                _ => None,
-                            });
+                            let url = prelude.next().and_then(address);
                             // after the URL: an optional layer, an optional supports(), a
                             // media query list. A malformed layer name is an unknown media
                             // query (the import is dropped). supports() is evaluated here.
@@ -1056,6 +1081,7 @@ impl StyleSheet {
                         }
                         ("font-face", Some(block)) if top_level => {
                             use crate::properties::FontSource;
+                            leading = false;
                             let decls = declarations(block);
                             let mut rule = CssRule::Unsupported(name);
                             if self.font_faces.len() < 64
@@ -1124,28 +1150,14 @@ impl StyleSheet {
                                     &mut self.unknown_properties,
                                 );
                                 for (declaration, _) in &mut decl_block.declarations {
-                                    if let PropertyDeclaration::BackgroundImage((image, _))
-                                    | PropertyDeclaration::Content(Some(crate::properties::Content::Image((
-                                        image,
-                                        _,
-                                    ))))
-                                    | PropertyDeclaration::ListStyleImage((image, _)) = declaration
-                                        && let BackgroundImage::Url(url) = image
-                                    {
-                                        *image = urls
-                                            .seen_images
-                                            .get(url)
-                                            .map_or(BackgroundImage::None, |slot| BackgroundImage::Slot(slot.clone()));
-                                    }
+                                    bind_declaration_images(declaration, urls);
                                 }
                                 frames.push(Keyframe {
                                     selectors,
                                     block: Arc::new(decl_block),
                                 });
                             }
-                            if !frames.is_empty() {
-                                out.push(CssRule::Keyframes { name, frames });
-                            }
+                            out.push(CssRule::Keyframes { name, frames });
                         }
                         _ => out.push(CssRule::Unsupported(name)),
                     }
@@ -1174,16 +1186,7 @@ impl StyleSheet {
         }
         let mut block = DeclarationBlock::parse_block(parsed, quirks_mode, &mut self.unknown_properties, Some(urls));
         for (declaration, _) in &mut block.declarations {
-            if let PropertyDeclaration::BackgroundImage((image, _))
-            | PropertyDeclaration::Content(Some(crate::properties::Content::Image((image, _))))
-            | PropertyDeclaration::ListStyleImage((image, _)) = declaration
-                && let BackgroundImage::Url(url) = image
-            {
-                *image = urls
-                    .seen_images
-                    .get(url)
-                    .map_or(BackgroundImage::None, |slot| BackgroundImage::Slot(slot.clone()));
-            }
+            bind_declaration_images(declaration, urls);
         }
         block
     }
@@ -1224,7 +1227,12 @@ impl StyleSheet {
             .collect();
         let pseudo = selectors.iter().any(|s| s.pseudo_element().is_some());
         self.push_style(selectors.clone(), &parsed, quirks_mode, urls, out);
-        let nested_declarations = if pseudo { Some(selectors) } else { None };
+        // Wrapping a list in :is() would give every nested declaration the highest specificity.
+        let nested_declarations = if pseudo || selectors.len() > 1 {
+            Some(selectors)
+        } else {
+            None
+        };
         self.nested_items(
             &items[leading..],
             &resolved,
@@ -1262,9 +1270,8 @@ impl StyleSheet {
     }
 
     /// The items nested in a style rule (or in a group rule nested in one): each run of
-    /// declarations becomes a nested declarations rule matching like `&`, each rule is
-    /// resolved against `parent`. `pseudo` holds the parent's own selectors when they name
-    /// a pseudo-element, which `&` cannot represent but nested declarations still style.
+    /// declarations matches its parent's selectors. Keep them when wrapping in :is() would
+    /// lose a pseudo-element or change specificity. Each nested rule is resolved against `parent`.
     #[allow(clippy::too_many_arguments)]
     fn nested_items(
         &mut self,
@@ -1497,6 +1504,17 @@ pub(crate) fn nest_selector(
     Some(out)
 }
 
+fn bind_declaration_images(declaration: &mut PropertyDeclaration, urls: &SheetUrls) {
+    match declaration {
+        PropertyDeclaration::BackgroundImage((image, _))
+        | PropertyDeclaration::Content(Some(crate::properties::Content::Image((image, _))))
+        | PropertyDeclaration::ListStyleImage((image, _)) => {
+            image.bind_slots(|url| urls.seen_images.get(url).cloned());
+        }
+        _ => {}
+    }
+}
+
 fn collect_images(declaration: &Declaration, out: &mut Vec<String>, urls: &mut SheetUrls) {
     collect_image_values(&declaration.value, is_background_source(&declaration.name), out, urls);
 }
@@ -1522,7 +1540,7 @@ fn collect_image_values(values: &[ComponentValue], background: bool, out: &mut V
                 }
             }
             ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("image") => {
-                if let Some(url) = image_url(args) {
+                for url in image_function_urls(args) {
                     add(url, out, urls);
                 }
             }

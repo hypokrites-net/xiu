@@ -2,6 +2,7 @@
 //! The contents are laid out once in a single column of that width, which [`super::columns`] then
 //! cuts into columns, balanced or (`column-fill: auto` with a definite height) filled in turn.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -41,20 +42,27 @@ pub(super) fn has_horizontal_columns(style: &ComputedValues) -> bool {
     style.writing_mode == WritingMode::HorizontalTb && is_multicol(style)
 }
 
-/// The used gap between columns. `normal` is 1em here (css-multicol-1 §4.1), not the zero
+/// The gap between columns or rows. `normal` is 1em here (css-multicol-1 §4.1), not the zero
 /// that it is in grid and flex containers.
-fn column_gap(style: &ComputedValues, available: Option<f32>) -> f32 {
-    if style.column_gap.is_auto() {
-        style.font_size
+fn used_gap(gap: ComputedLengthOrAuto, available: Option<f32>, font_size: f32) -> f32 {
+    let gap = if gap.is_auto() {
+        font_size
     } else {
-        style.column_gap.resolve(available).unwrap_or_default().max(0.)
-    }
+        gap.resolve(available).unwrap_or_default()
+    };
+    if gap.is_finite() { gap.max(0.) } else { 0. }
 }
 
 /// css-multicol-1 §3.4: the used column count and the size of a column and of a gap along
 /// the inline axis, for an available inline size.
 pub(crate) fn used_columns(style: &ComputedValues, available: f32) -> (usize, f32, f32) {
-    let gap = column_gap(style, Some(available));
+    // A finite sum of lengths can exceed the limit for an individual CSS length.
+    let available = if available.is_finite() {
+        available
+    } else {
+        lhtml_css::clamp_length(available)
+    };
+    let gap = used_gap(style.column_gap, Some(available), style.font_size);
     let count = style.column_count.map(|c| c.max(1) as usize);
     let width = match style.column_width {
         ComputedLengthOrAuto::Length(l) => Some(l.resolve(Some(available)).max(0.)),
@@ -84,9 +92,12 @@ pub(crate) fn used_columns(style: &ComputedValues, available: f32) -> (usize, f3
 /// container narrows; without one it always has them all.
 pub(super) fn intrinsic_widths(style: &ComputedValues, (min, max): (f32, f32)) -> (f32, f32) {
     let n = style.column_count.map_or(1, |c| c.clamp(1, 1000)) as f32;
-    let gaps = (n - 1.) * column_gap(style, None);
+    let gaps = (n - 1.) * used_gap(style.column_gap, None, style.font_size);
     match style.column_width {
-        ComputedLengthOrAuto::Length(l) => (min.min(l.resolve(None)), max.max(l.resolve(None)) * n + gaps),
+        ComputedLengthOrAuto::Length(l) => {
+            let width = l.resolve(None).max(0.);
+            (min.min(width), max.max(width) * n + gaps)
+        }
         _ => (min * n + gaps, max * n + gaps),
     }
 }
@@ -99,6 +110,47 @@ fn shift(fragment: &mut Fragment, dx: f32, dy: f32) {
     };
     rect.x += dx;
     rect.y += dy;
+}
+
+// CSS Align 3 §9.1: find the first and last baseline of each column (or
+// spanner) in flow order, then take the outermost baselines across columns.
+fn column_baselines(walk: &Walk, slices: &[(Place, Fragment)], spanners: &[Vec<(f64, Fragment)>]) -> [Option<f32>; 2] {
+    let mut columns = HashMap::<Place, [Option<f32>; 2]>::new();
+    let record = |edges: &mut [Option<f32>; 2], fragment: &Fragment, top: f64| {
+        let baseline = |last| match fragment {
+            Fragment::Line(line) if !is_placeholder_line(line) => Some(line.rect.y + line.baseline),
+            Fragment::Box(b) if b.style.float == Float::None && !b.style.position.is_absolute() => {
+                crate::inline::natural_flex_baseline(b, last)
+            }
+            _ => None,
+        };
+        if edges[0].is_none() {
+            edges[0] = baseline(false).map(|y| y + top as f32);
+        }
+        if let Some(y) = baseline(true) {
+            edges[1] = Some(y + top as f32);
+        }
+    };
+    for &(place @ (row, column), ref fragment) in slices {
+        let (line, _) = walk.rows[row].line(column);
+        record(columns.entry(place).or_default(), fragment, walk.rows[row].top(line));
+    }
+    let spanner_edges = spanners.iter().map(|spanner| {
+        let mut edges = [None; 2];
+        for (top, fragment) in spanner {
+            record(&mut edges, fragment, *top);
+        }
+        edges
+    });
+    columns
+        .into_values()
+        .chain(spanner_edges)
+        .fold([None; 2], |edges, column| {
+            [
+                edges[0].into_iter().chain(column[0]).reduce(f32::min),
+                edges[1].into_iter().chain(column[1]).reduce(f32::max),
+            ]
+        })
 }
 
 /// The last line in a flow, with its block container's content width and style, when
@@ -171,7 +223,7 @@ impl Layout<'_> {
             definite: cb.height,
             limit,
         };
-        (flow.children, flow.content_height) = self.deal(id, container);
+        (flow.children, flow.content_height, flow.flex_baselines) = self.deal(id, container);
         flow.margins = Default::default();
         flow
     }
@@ -217,7 +269,7 @@ impl Layout<'_> {
             definite: cb.height,
             limit,
         };
-        let (mut children, used) = self.deal(id, container);
+        let (mut children, used, _) = self.deal(id, container);
         for child in &mut children {
             to_physical(child, mode, None);
         }
@@ -227,7 +279,7 @@ impl Layout<'_> {
     /// Deals what a multi-column container holds, laid out in one column, into its columns. The
     /// inline axis is on x and the block axis on y. Gives the pieces and the height of the
     /// columns, spanners included.
-    fn deal(&mut self, id: BoxId, container: Container) -> (Vec<Fragment>, f32) {
+    fn deal(&mut self, id: BoxId, container: Container) -> (Vec<Fragment>, f32, [Option<f32>; 2]) {
         let style = container.style.clone();
         let (n, width, gap) = container.columns;
         let heights = container.heights();
@@ -258,6 +310,11 @@ impl Layout<'_> {
             }
             slices = places.into_iter().zip(kept).collect();
         }
+        let baselines = if style.writing_mode == WritingMode::HorizontalTb {
+            column_baselines(&walk, &slices, &spanners)
+        } else {
+            [None; 2]
+        };
         let placed = container.arrange(&walk, slices, spanners, over, &mut self.budget);
         let placed = placed.into_iter().map(|(top, mut slice)| {
             shift(&mut slice, 0., top as f32);
@@ -272,7 +329,7 @@ impl Layout<'_> {
                 self.noted.containers.insert(node, Rc::new(container));
             }
         }
-        (placed, heights.definite.unwrap_or(used) as f32)
+        (placed, heights.definite.unwrap_or(used) as f32, baselines)
     }
 }
 
@@ -308,11 +365,7 @@ impl Container {
             ColumnWrap::Nowrap => false,
             ColumnWrap::Wrap => height.is_some() || definite.is_some(),
         };
-        let gap = if style.row_gap.is_auto() {
-            style.font_size
-        } else {
-            style.row_gap.resolve(self.definite).unwrap_or_default().max(0.)
-        };
+        let gap = used_gap(style.row_gap, self.definite, style.font_size);
         Heights {
             columns: self.columns.0,
             definite,

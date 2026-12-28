@@ -381,6 +381,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     pub(super) fn pointer_icon(&self, presented: Presented) -> CursorIcon {
+        if let Some(icon) = self.folder_cursor() {
+            return icon;
+        }
         if self.html_hover() {
             return CursorIcon::Pointer;
         }

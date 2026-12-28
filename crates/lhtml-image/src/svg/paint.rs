@@ -42,6 +42,24 @@ fn rgba(c: Rgba, a: f32) -> Color {
     Color::from_rgba8(c.r, c.g, c.b, (c.a as f32 * a).round() as u8)
 }
 
+// Resolve the same local URL syntax before choosing a pattern or a gradient.
+fn paint_server(scene: &Scene, value: &str) -> Result<Option<NodeId>> {
+    let Some(target) = value.strip_prefix("url(") else {
+        return Ok(None);
+    };
+    let name = target
+        .strip_suffix(')')
+        .map(str::trim)
+        .and_then(|s| match s.chars().next()? {
+            q @ ('\'' | '"') => s.strip_prefix(q)?.strip_suffix(q).filter(|id| !id.contains(q)),
+            _ => (!s.contains(['\'', '"'])).then_some(s),
+        })
+        .and_then(|s| s.strip_prefix('#'))
+        .ok_or_else(|| unsupported("external-paint"))?;
+    let id = *scene.ids.get(name).ok_or_else(|| unsupported("paint-server"))?;
+    Ok(Some(id))
+}
+
 // Dashes restart at each move. Bound curves by their control polygons in user
 // space and include closing edges, even when a path retraces the same area.
 fn dash_cycles(path: &Path, period: f32) -> f64 {
@@ -174,6 +192,7 @@ struct Paint<'p> {
     /// `Some` for a context paint with its box in local space (`None`: no box).
     context_box: Option<Option<(Rect, Transform)>>,
     value: &'p str,
+    server: Option<NodeId>,
     alpha: f32,
     current: Rgba,
 }
@@ -433,7 +452,11 @@ impl<'a> Context<'a> {
             (self.stroke, self.stroke_current) = self.paint(c)
         }
         if let Some(v) = property(e, "stroke-width") {
-            self.width = length(v, diagonal(self.size))?
+            let width = length(v, diagonal(self.size))?;
+            if !width.is_finite() || width < 0. {
+                return Err(unsupported("stroke-width"));
+            }
+            self.width = width;
         }
         if let Some(v) = property(e, "stroke-dasharray").filter(|v| *v != "inherit") {
             self.dasharray = Some(v);
@@ -500,7 +523,7 @@ impl<'a> Context<'a> {
             let lengths = LengthContext {
                 font_metrics: &Default::default,
                 font_size,
-                root_font_size: ctx.root_font_size,
+                root_font: Some(lhtml_css::values::RootFont::fallback(ctx.root_font_size)),
                 line_height: lhtml_css::values::LineUnit::Px(font_size * 1.2),
                 viewport_width: ctx.size[0],
                 viewport_height: ctx.size[1],
@@ -600,18 +623,14 @@ impl<'a> Context<'a> {
             if let (Some(s), Some(pattern)) = (&mut stroke, self.dasharray) {
                 s.dash = stroke_dash(pattern, diagonal(self.size), path, renderer, bounds)?;
             }
-            let pattern = value
-                .strip_prefix("url(#")
-                .and_then(|v| v.strip_suffix(')'))
-                .and_then(|id| renderer.scene.ids.get(id))
-                .copied()
-                .filter(|id| {
-                    renderer
-                        .scene
-                        .doc
-                        .element(*id)
-                        .is_some_and(|e| e.name.ns == Namespace::Svg && e.name.local == "pattern")
-                });
+            let server = paint_server(renderer.scene, value)?;
+            let pattern = server.filter(|id| {
+                renderer
+                    .scene
+                    .doc
+                    .element(*id)
+                    .is_some_and(|e| e.name.ns == Namespace::Svg && e.name.local == "pattern")
+            });
             let (shader, tile) = if let Some(id) = pattern {
                 renderer.charge(bounds, path.len(), 2)?;
                 (
@@ -626,6 +645,7 @@ impl<'a> Context<'a> {
                             path,
                             context_box,
                             value,
+                            server,
                             alpha,
                             current: taken.map_or(self.current, |t| t.current),
                         },
@@ -649,21 +669,22 @@ impl<'a> Context<'a> {
             path,
             context_box,
             value,
+            server,
             alpha,
             current,
         } = paint;
         let scene = renderer.scene;
-        let Some(target) = value.strip_prefix("url(") else {
+        let Some(id) = server else {
             renderer.charge(bounds, path.len(), 1)?;
             return Ok(Shader::SolidColor(rgba(color(value, current)?, alpha)));
         };
-        let name = target
-            .strip_suffix(')')
-            .map(|s| s.trim().trim_matches(['\'', '"']))
-            .and_then(|s| s.strip_prefix('#'))
-            .ok_or_else(|| unsupported("external-paint"))?;
-        let id = *scene.ids.get(name).ok_or_else(|| unsupported("paint-server"))?;
-        let e = scene.doc.element(id).unwrap();
+        let e = scene
+            .doc
+            .element(id)
+            .filter(|e| {
+                e.name.ns == Namespace::Svg && matches!(e.name.local.as_str(), "linearGradient" | "radialGradient")
+            })
+            .ok_or_else(|| unsupported("paint-server"))?;
         let count = scene
             .doc
             .children(id)
@@ -694,7 +715,7 @@ impl<'a> Context<'a> {
         let mut last_color = Color::TRANSPARENT;
         for child in scene.doc.children(id).filter_map(|id| scene.doc.element(id)) {
             renderer.attributes(child)?;
-            if child.name.local != "stop" {
+            if child.name.ns != Namespace::Svg || child.name.local != "stop" {
                 return Err(unsupported(&child.name.local));
             }
             validate(child)?;

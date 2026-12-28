@@ -22,14 +22,17 @@ const WITH_LENGTHS: [L; 9] = [
 ];
 
 /// Longhands with a form of their own whose specified value has nothing the computed one loses.
-const AS_COMPUTED: [L; 19] = [
+const AS_COMPUTED: [L; 22] = [
     L::Cursor,
     L::TextOverflow,
+    L::TextFit,
+    L::HyphenateLimitChars,
     L::MaxLines,
     L::BlockEllipsis,
     L::GridTemplateAreas,
     L::BackgroundOrigin,
     L::BackgroundClip,
+    L::BackgroundBlendMode,
     L::BackgroundAttachment,
     L::BackgroundRepeat,
     L::AnimationName,
@@ -315,6 +318,9 @@ fn position(values: Vec<ComponentValue>) -> Vec<ComponentValue> {
     }
     let vertical = |part: &[ComponentValue]| is_word(&part[0], "top") || is_word(&part[0], "bottom");
     let horizontal = |part: &[ComponentValue]| is_word(&part[0], "left") || is_word(&part[0], "right");
+    if parts.is_empty() {
+        return Vec::new();
+    }
     if parts.len() == 1 {
         parts.push(vec![word_token("center")]);
     }
@@ -406,6 +412,13 @@ fn as_computed(id: L, value: &[ComponentValue]) -> bool {
 /// A longhand's value from its declaration alone, as it is for an element without a context.
 /// Relative units and the names of colours are lost here.
 pub(crate) fn declared(declaration: &PropertyDeclaration) -> String {
+    if matches!(
+        declaration.typed(),
+        PropertyDeclaration::TextAlign(TextAlign::MatchParent)
+            | PropertyDeclaration::TextAlignLast(Some(TextAlign::MatchParent))
+    ) {
+        return "match-parent".into();
+    }
     let Some(id) = declaration.id() else {
         return String::new();
     };
@@ -416,12 +429,13 @@ pub(crate) fn declared(declaration: &PropertyDeclaration) -> String {
         lengths: LengthContext {
             font_metrics: &metrics,
             font_size: MEDIUM_FONT_SIZE,
-            root_font_size: MEDIUM_FONT_SIZE,
+            root_font: Some(crate::values::RootFont::fallback(MEDIUM_FONT_SIZE)),
             line_height: crate::values::LineUnit::Px(0.),
             viewport_width: 0.,
             viewport_height: 0.,
         },
         quirks_mode: QuirksMode::NoQuirks,
+        color_scheme: crate::media::ColorScheme::Light,
     };
     let mut style = ComputedValues::initial();
     style.apply(declaration, &cx);
@@ -507,12 +521,19 @@ pub(crate) fn specified(id: L, value: &[ComponentValue], declaration: Option<&Pr
             // The word goes last in the one, and first in the other.
             let last = id == L::TextIndent;
             let mut parts: Vec<_> = value.into_iter().filter(|v| !v.is_whitespace()).collect();
-            parts.sort_by_key(|v| matches!(v.token(), Some(Token::Ident(_))) == last);
+            parts.sort_by_key(|v| {
+                (
+                    matches!(v.token(), Some(Token::Ident(_))) == last,
+                    is_word(v, "each-line"),
+                )
+            });
             value = spaced(parts);
         }
         L::FontSizeAdjust => {
-            if is_word(&value[0], "ex-height") {
-                value = trimmed(&value[1..]).to_vec();
+            if let [metric, rest @ ..] = value.as_slice()
+                && is_word(metric, "ex-height")
+            {
+                value = trimmed(rest).to_vec();
             }
         }
         L::FontStyle => {
@@ -586,7 +607,7 @@ fn family_name(mut name: Vec<ComponentValue>) -> Vec<ComponentValue> {
             "default",
         ];
         let reserved = generic(text) || RESERVED.iter().any(|word| text.eq_ignore_ascii_case(word));
-        if plain && !reserved && bare == *text {
+        if !text.is_empty() && plain && !reserved && bare == *text {
             return words;
         }
     }

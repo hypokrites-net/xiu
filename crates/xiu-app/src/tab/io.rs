@@ -334,7 +334,8 @@ impl Tab {
 
     /// A key record during a keyboard scan is a reply, even when the key has no program bytes.
     pub(crate) fn program_key(&mut self, now: u64, key: &RawKey<'_>) {
-        if !self.accepts_input()
+        if self.stops_connecting(key)
+            || !self.accepts_input()
             || crate::keyboard::consume_closing_edge(
                 &mut self.io.closing_key,
                 key.code,
@@ -382,9 +383,17 @@ impl Tab {
         let admission = self.session.key(bytes);
         if admission == Admit::Queued {
             self.bottom_on_input();
+            self.echo(bytes);
         } else if admission == Admit::Dropped {
             self.io.dropped_keys += 1;
             self.ring_bell(now, true);
+        }
+    }
+
+    /// What was typed is shown here where the other side does not show it, which only telnet knows.
+    fn echo(&self, typed: &[u8]) {
+        if let Some(link) = &self.telnet {
+            link.echo(typed);
         }
     }
 
@@ -449,6 +458,9 @@ impl Tab {
     }
 
     pub(crate) fn interrupt(&mut self, now: u64) {
+        if self.stop_connecting() {
+            return;
+        }
         self.interrupt_key(now, &[xiu_pty::rules::INTERRUPT]);
     }
 
@@ -460,6 +472,7 @@ impl Tab {
         self.flush_resize();
         let held = self.discard_paste();
         let queued = self.session.interrupt_key(bytes);
+        self.echo(bytes);
         self.io.dropped_paste_bytes += queued as u64;
         let count = held + queued;
         self.io.stopped = (count != 0).then(|| {
@@ -562,6 +575,12 @@ impl Tab {
             self.ask_paste(text);
             return;
         }
+        // Over telnet a line break becomes the one that the server wants, so it has to be one.
+        let text = if self.telnet.is_some() {
+            text.replace("\r\n", "\r").replace('\n', "\r")
+        } else {
+            text
+        };
         let bytes = paste_body(&text, &modes);
         let waiting = WaitingPaste {
             text,
@@ -585,7 +604,10 @@ impl Tab {
     fn admit_paste(&mut self, now: u64, mut waiting: WaitingPaste) {
         self.flush_resize();
         match self.session.paste(&waiting.bytes, waiting.bracketed) {
-            Admit::Queued => self.bottom_on_input(),
+            Admit::Queued => {
+                self.bottom_on_input();
+                self.echo(&waiting.bytes);
+            }
             Admit::Wait => {
                 waiting.retry_at = now.saturating_add(50);
                 self.io.pending_paste = Some(waiting);

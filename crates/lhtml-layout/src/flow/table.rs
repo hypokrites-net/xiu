@@ -82,6 +82,7 @@ impl Track {
 }
 
 struct Grid {
+    auto_width: bool,
     captions: Vec<BoxId>,
     outer_rows: Option<(usize, usize)>,
     rows: Vec<Track>,
@@ -98,6 +99,9 @@ struct Cell {
     wrapped: bool,
     clipped_x: bool,
     clipped_y: bool,
+    /// Width of collapsed columns at the start of this span, used so the
+    /// remaining fragment keeps the part that still lies in a visible track.
+    clip_before: f32,
     id: BoxId,
     style: Arc<ComputedValues>,
     // Top, right, bottom, left. An adjoining pair gets the same winner.
@@ -149,8 +153,11 @@ impl Side {
         ]
     }
 
-    // §17.6.2.1. Hidden suppresses an edge. For otherwise equal sides
-    // prefer the earlier (upper or left) box.
+    // CSS 2.2 §17.6.2.1. Hidden wins over every other border. Wider
+    // borders win over narrower, then double..inset. If only colour
+    // remains, a cell wins over a row, row group, column, column group
+    // and table. Two sides of the same kind: the one further to the
+    // left (right in rtl) and to the top is `self` here and keeps the edge.
     fn winner(self, other: Self) -> Self {
         use BorderStyle::*;
         let order = |s: Self| {
@@ -480,6 +487,7 @@ impl Grid {
                         wrapped,
                         clipped_x: false,
                         clipped_y: false,
+                        clip_before: 0.,
                         id,
                         sides: Side::from_box(&style, 5),
                         style,
@@ -517,6 +525,7 @@ impl Grid {
             return None;
         }
         let mut grid = Self {
+            auto_width: table.style.width.is_auto(),
             captions,
             outer_rows: None,
             rows,
@@ -547,10 +556,20 @@ impl Grid {
             kept += usize::from(!collapsed(col));
         }
         offsets.push(kept);
+        let collapsed_w: Vec<f32> = self
+            .columns
+            .iter()
+            .zip(widths.iter())
+            .map(|(col, w)| if collapsed(col) { w.min } else { 0. })
+            .collect();
         for line in &mut self.cells {
             line.retain_mut(|c| {
-                if c.columns.clone().any(|i| collapsed(&self.columns[i])) {
+                let span = c.columns.clone();
+                if span.clone().any(|i| collapsed(&self.columns[i])) {
                     c.clipped_x = true;
+                    if let Some(first) = span.clone().find(|&i| !collapsed(&self.columns[i])) {
+                        c.clip_before = collapsed_w[span.start..first].iter().sum();
+                    }
                 }
                 c.columns = offsets[c.columns.start]..offsets[c.columns.end];
                 !c.columns.is_empty()
@@ -817,6 +836,25 @@ impl Grid {
                 w.measure(s, basis, edges, content, fixed);
                 if cell.columns.len() > 1 {
                     spanning.push((cell.columns.clone(), contribution));
+                }
+            }
+        }
+        // CSS Tables 3 §§3.8.1–3.8.3: a definite column, group or
+        // single-column cell constrains all cells in the column. Their
+        // max-content contribution then uses the specified widths and
+        // min-content floors already accumulated in min. Decide after
+        // every row so a later width constrains earlier cells too.
+        // Use the same contributions to distribute an auto table's
+        // intrinsic width. A specified table width still gives the
+        // columns their full growth opportunities during distribution.
+        if !fixed && (basis.is_none() || self.auto_width) {
+            for (col, w) in self.columns.iter().zip(&mut widths) {
+                if w.explicit
+                    || col
+                        .group
+                        .is_some_and(|g| resolve_size(tree.get(g.id).style.width, None).is_some())
+                {
+                    w.max = w.min;
                 }
             }
         }
@@ -1144,7 +1182,6 @@ fn shell(tree: &BoxTree, id: BoxId, content: Rect) -> BoxFragment {
         scrollable_overflow: None,
         scroll_offset: (0., 0.),
         scroll_origin: (0., 0.),
-        scroll_thumb: None,
         border_gap: None,
         flex_baselines: [None; 2],
     }
@@ -1227,19 +1264,19 @@ impl Layout<'_> {
         Some(width)
     }
 
-    pub(crate) fn table_min_width(&mut self, id: BoxId) -> Option<f32> {
+    pub(crate) fn table_min_width(&mut self, id: BoxId, outer_edges: f32) -> Option<f32> {
         // Under the fixed algorithm the contents of a cell reserve no space
         // (CSS 2.2 §17.5.2.1).
         let s = &self.tree.get(id).style;
         let fixed = s.table_layout == TableLayout::Fixed && !s.width.is_auto();
-        self.table_widths(id, fixed).map(|(min, _)| min)
+        self.table_widths(id, fixed, Some(outer_edges)).map(|(min, _)| min)
     }
 
     pub(super) fn table_intrinsic_widths(&mut self, id: BoxId) -> Option<(f32, f32)> {
-        self.table_widths(id, false)
+        self.table_widths(id, false, None)
     }
 
-    fn table_widths(&mut self, id: BoxId, fixed: bool) -> Option<(f32, f32)> {
+    fn table_widths(&mut self, id: BoxId, fixed: bool, outer_edges: Option<f32>) -> Option<(f32, f32)> {
         let grid = Grid::new(self.tree, id)?;
         let widths = grid.widths(self, None, fixed);
         let visible: Vec<Width> = grid
@@ -1256,11 +1293,23 @@ impl Layout<'_> {
         };
         let min = edges + visible.iter().map(|w| w.min).sum::<f32>();
         let max = edges + Width::intrinsic_max(&visible);
+        // CSS 2.2 §17.5.2.2. CAPMIN includes the caption's outer edges
+        // and sets a minimum on the table's border box. Convert that
+        // minimum to the content-box width returned here.
+        let outer_edges = outer_edges.unwrap_or_else(|| {
+            if grid.collapsed {
+                0.
+            } else {
+                let style = &self.tree.get(id).style;
+                padding(style, 0.).horizontal() + border(style).horizontal()
+            }
+        });
         let caption_min = grid
             .captions
             .iter()
             .map(|&id| self.outer_intrinsic_widths(id).0)
-            .fold(0., f32::max);
+            .fold(0., f32::max)
+            - outer_edges;
         Some((min.max(caption_min), max.max(caption_min)))
     }
 
@@ -1406,10 +1455,11 @@ impl Layout<'_> {
                 } else {
                     (x[b] - x[a] - dx).max(0.)
                 };
+                let layout_span = span_width + cell.clip_before;
                 let mut pad = padding(&s, padding_basis);
                 let edge = cell.border();
                 if fixed {
-                    let room = (span_width - fraction * edge.horizontal()).max(0.);
+                    let room = (layout_span - fraction * edge.horizontal()).max(0.);
                     if pad.horizontal() > room {
                         let scale = room / pad.horizontal();
                         pad.left *= scale;
@@ -1430,7 +1480,7 @@ impl Layout<'_> {
                 // A single row receives all definite table height left
                 // after outside spacing. Descendants use the content box.
                 let height = height.or_else(|| basis.filter(|_| grid.rows.len() == 1).map(|h| (h - vertical).max(0.)));
-                let width = (span_width - horizontal).max(0.);
+                let width = (layout_span - horizontal).max(0.);
                 let mut cb = ContainingBlock { width, height };
                 if !style.height.is_auto()
                     && let Some(pass) = cell.percentage_pass(tree)
@@ -1526,8 +1576,7 @@ impl Layout<'_> {
             let target = need - gaps(range.len(), dy);
             grow(&mut heights[range], target);
         }
-        // §17.5.3 leaves the distribution of extra table height open.
-        // Share it equally, first within a group, then across the table.
+        // Meet each row group's minimum before distributing the table's surplus.
         for (i, track) in grid.rows.iter().enumerate() {
             if let Some(g) = track.first_group(i) {
                 grow(
@@ -1536,7 +1585,32 @@ impl Layout<'_> {
                 );
             }
         }
-        grow(&mut heights, assignable);
+        // CSS Tables 3 §3.10.1. Give excess table height to unconstrained
+        // rows first. A non-auto height on the row, its group, or a cell
+        // spanning just that row constrains the row.
+        let is_auto = |id| tree.get(id).style.height.is_auto();
+        let unconstrained = |i: usize| {
+            let track = grid.rows[i];
+            track.id.is_none_or(is_auto)
+                && track.group.is_none_or(|group| is_auto(group.id))
+                && grid.cells[i]
+                    .iter()
+                    .all(|cell| cell.end_row != i + 1 || cell.style.height.is_auto())
+        };
+        let excess = (assignable - heights.iter().sum::<f32>()).max(0.);
+        if excess > 0. {
+            let auto_rows = (0..heights.len()).filter(|&i| unconstrained(i)).count();
+            if auto_rows == 0 {
+                grow(&mut heights, assignable);
+            } else {
+                let extra = excess / auto_rows as f32;
+                for (i, height) in heights.iter_mut().enumerate() {
+                    if unconstrained(i) {
+                        *height += extra;
+                    }
+                }
+            }
+        }
         let collapsed_rows: Vec<bool> = grid.rows.iter().map(|r| r.collapsed(tree)).collect();
         if collapsed_rows.iter().any(|&c| c) {
             let mut offsets = Vec::with_capacity(collapsed_rows.len() + 1);
@@ -1600,6 +1674,17 @@ impl Layout<'_> {
                     cell.padding.top += before;
                     cell.padding.bottom += extra - before;
                     if spec.clipped_x {
+                        if spec.clip_before > 0. {
+                            let visible = (cell.content.width - spec.clip_before).max(0.);
+                            for child in Arc::make_mut(&mut cell.children) {
+                                match child {
+                                    Fragment::Box(b) => b.content.x -= spec.clip_before,
+                                    Fragment::Line(l) => l.rect.x -= spec.clip_before,
+                                    Fragment::Text(t) => t.rect.x -= spec.clip_before,
+                                }
+                            }
+                            cell.content.width = visible;
+                        }
                         let s = Arc::make_mut(&mut cell.style);
                         if !s.overflow_x.clips() {
                             s.overflow_x = Overflow::Clip;

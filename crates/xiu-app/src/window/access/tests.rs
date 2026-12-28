@@ -102,9 +102,24 @@ pub(super) fn show_at(x: &mut Ui, scale: f64) -> Option<(Camera, Grid)> {
     let front = x.surfaces.front == Front::Tab;
     let status = x.surfaces.tabs.as_ref().filter(|_| front);
     let status = status.and_then(Tab::status);
+    let blocks = x.surfaces.row_blocks();
+    let items: Vec<Vec<_>> = blocks
+        .iter()
+        .map(|block| block.items.iter().map(|item| item.drawn()).collect())
+        .collect();
+    let right: Vec<_> = blocks
+        .iter()
+        .zip(&items)
+        .map(|(block, items)| xiu_render::RowBlock {
+            ground: block.ground,
+            items,
+        })
+        .collect();
+    let hint = x.surfaces.hint(&x.widget_pointer, x.pointer.focus);
     let bars = TabBars {
         tabs: &labels,
         active: x.surfaces.marked(shown),
+        news: x.surfaces.news,
         address: prompt.as_deref(),
         suggestions: &suggestions,
         chosen: address.and_then(|a| a.chosen()),
@@ -116,9 +131,9 @@ pub(super) fn show_at(x: &mut Ui, scale: f64) -> Option<(Camera, Grid)> {
             .or(status)
             .or(x.tip()),
         sign: x.surfaces.sign.as_ref().map(|(sign, _)| sign.as_str()),
-        hint: None,
+        hint: hint.as_ref().map(|(stop, text)| (*stop, text.as_str())),
         focus: x.pointer.focus.current(),
-        right: &[],
+        right: &right,
     };
     let bars = TabHits::new(size, cell, scale, at, bars);
     x.widget_pointer.bars = bars.clone();
@@ -140,7 +155,7 @@ pub(super) fn show_at(x: &mut Ui, scale: f64) -> Option<(Camera, Grid)> {
     frame.panel
 }
 
-pub(super) fn show(x: &mut Ui) {
+pub(in crate::window) fn show(x: &mut Ui) {
     show_at(x, 1.);
 }
 
@@ -176,7 +191,7 @@ fn two() -> (Ui, Vec<Harness>) {
     tabs(&mut [1, 2].map(|n| Some(Harness::numbered(n, Kind::Linux))))
 }
 
-pub(super) fn tree(x: &Ui) -> Arc<Tree> {
+pub(in crate::window) fn tree(x: &Ui) -> Arc<Tree> {
     x.surfaces.access.tree().unwrap().clone()
 }
 
@@ -511,6 +526,7 @@ fn the_menu_its_panels_and_help() {
     };
     let view = r#"  Menu "View" modal
     >MenuItem "Show/hide text" +press +focus
+    Switch "Frames a second" off +press +focus
 "#;
     let parent = below("View");
     same(
@@ -548,6 +564,16 @@ fn the_menu_its_panels_and_help() {
         &mut x,
         &[BEHIND, TABS_BEHIND, under, NEW_BEHIND, &parent, &help],
     );
+}
+
+/// Numbers that change twice a second would be read out without end. They are a picture for the eye only.
+#[test]
+fn the_frames_a_second_are_not_read_aloud() {
+    let (mut x, _h) = named();
+    let without = text(&mut x);
+    x.toggle_frames();
+    assert!(x.frame_begins().is_some(), "the figure is on");
+    assert_eq!(text(&mut x), without);
 }
 
 #[test]
@@ -636,6 +662,11 @@ fn preferences_are_names_and_values_and_the_editor_is_a_field() {
     Setting "Right click" = "Menu" unseen +press +focus
       Button "Right click, previous" unseen +press
       Button "Right click, next" unseen +press
+    Setting "New tabs" = "Session options" unseen +press +focus
+      Button "New tabs, previous" unseen +press
+      Button "New tabs, next" unseen +press
+    Switch "Last sessions" on unseen +press +focus
+    Switch "Ask before quitting while programs run" off unseen +press +focus
     Setting "Keyboard" = "Layout chart and key scanner" unseen +press +focus
     Button "New profile…" unseen +press +focus
     Button "Delete default…" unseen +press +focus

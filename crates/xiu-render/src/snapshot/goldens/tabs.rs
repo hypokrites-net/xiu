@@ -340,7 +340,9 @@ fn the_title_is_centred_moves_aside_is_cut_and_goes_before_the_symbols() {
         width: 10,
         height: 14,
     };
-    let place = |width, text: &'static str| crate::title_place(width, cell, 35, 1., text);
+    let place = |width, text: &'static str| {
+        crate::title_place(width, cell, 35, 1., text, Default::default())
+    };
     let left = menu_target(1.).2.ceil() as u32 + 10;
     // In the middle of the window, whatever stands at its left, and of a wide letter's two cells too.
     for (text, cells) in [("notes", 5), ("修 notes", 8)] {
@@ -366,6 +368,37 @@ fn the_title_is_centred_moves_aside_is_cut_and_goes_before_the_symbols() {
     assert_eq!(place(left + 30 + 10, "vim").unwrap().1, "vim");
     assert_eq!(place(left + 30 + 9, "vim"), None);
     assert_eq!(place(800, ""), None);
+}
+
+/// The figure covers nothing of a page or a terminal, and the title makes room for it: on top of each other neither could
+/// be read.
+#[test]
+fn the_frames_a_second_stand_in_the_title_strip_beside_the_title() {
+    use xiu_core::grid::CellSize;
+    let cell = CellSize {
+        width: 10,
+        height: 14,
+    };
+    let left = menu_target(1.).2.ceil() as u32 + 10;
+    let long = "a title of thirty cells, whole";
+    let end = crate::StripEnd {
+        frames: Some(" 60 fps  4.1 ms"),
+        version: None,
+    };
+    let shown = |width, title| crate::title_place(width, cell, 35, 1., title, end);
+    // With room it stays in the middle.
+    assert_eq!(shown(800, "notes").unwrap().0.x, 375);
+    for width in left..900 {
+        let Some((title, _)) = shown(width, long) else {
+            continue;
+        };
+        let end = title.x + title.width;
+        let free = width >= left + 160;
+        assert!(
+            end + if free { 170 } else { 10 } <= width,
+            "{width}: {title:?}"
+        );
+    }
 }
 
 /// What has the keys is told by a frame of its own, also on the tab in front and on its cross.

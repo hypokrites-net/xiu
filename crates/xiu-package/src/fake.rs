@@ -232,6 +232,9 @@ impl Files for Fake {
         })
     }
     fn list(&self, folder: &str) -> io::Result<Vec<String>> {
+        if !folder.is_empty() && self.tree.get(folder) != Some(&Node::Folder) {
+            return error(ErrorKind::NotFound);
+        }
         let start = join(folder, "");
         let start = if folder.is_empty() { "" } else { &start };
         let names = self.tree.keys().filter_map(|k| k.strip_prefix(start));
@@ -339,6 +342,8 @@ pub struct FakeRegistry {
     base: BTreeMap<String, BTreeMap<String, Value>>,
     pub clock: Option<Clock>,
     pub steps: usize,
+    /// How often other programs were told of a new environment.
+    pub told: usize,
 }
 
 impl FakeRegistry {
@@ -404,5 +409,8 @@ impl Registry for FakeRegistry {
         self.step()?;
         self.keys.remove(key);
         Ok(())
+    }
+    fn environment_changed(&mut self) {
+        self.told += 1;
     }
 }

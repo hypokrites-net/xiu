@@ -35,6 +35,7 @@ use crate::{Rect, font_query};
 mod shaping;
 pub(crate) use shaping::Joined;
 use shaping::context_of;
+mod text_fit;
 
 // CSS Text Decoration excludes punctuation except these symbol-like characters.
 fn takes_emphasis(c: char) -> bool {
@@ -173,6 +174,8 @@ struct Continuation {
     /// Its width where the first tab in it takes a whole stop interval.
     width: f32,
     hyphen_fit: f32,
+    /// Width across a discretionary hyphen when fitting an intact word.
+    unhyphenated: f32,
     /// That tab, and the width before it.
     tab: Option<(f32, Tab)>,
 }
@@ -408,10 +411,16 @@ enum Item {
     Break(BoxId),
 }
 
+// A preserved line separator forces layout to start a new line while
+// remaining inside the same bidi paragraph (UAX #9 P1).
+fn ends_paragraph(tree: &BoxTree, id: BoxId) -> bool {
+    matches!(tree.get(id).kind, BoxKind::LineBreak)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Boundary {
     None,
-    Emergency,
+    Emergency(OverflowWrap),
     Ordinary,
     Hyphen,
 }
@@ -553,6 +562,8 @@ struct LineSpec {
     /// The available band in the block, initially as tall as the strut.
     band: Rect,
     indent: f32,
+    /// How much of a first punctuation mark hangs before the line; `indent` is less by it.
+    hang: f32,
     /// The advance so far, including hanging trailing spaces.
     width: f32,
     trailing: f32,
@@ -567,6 +578,8 @@ struct LineSpec {
     /// Width withheld from wrapping (not from alignment) to balance lines.
     squeeze: f32,
     first_fonts: Option<Rc<FirstLineFonts>>,
+    /// `text-fit` has scaled it: `first_fonts` holds the scaled styles and segments.
+    fitted: bool,
     /// The `vertical-align` of `::first-line` on the first formatted line.
     first_align: Option<VerticalAlign>,
     /// Floats since the last place where the line could break, each with the offset that its
@@ -695,12 +708,14 @@ impl LineSpec {
                 return;
             }
             let mut fragment = cx.line_float(id, cb);
-            let content = self.has_content.then_some(self.width - self.trailing);
+            // CSS 2 §9.4.2, §9.5: an inline edge can occupy space beside
+            // a float even before there is any text on the line.
+            let content = (self.has_content || self.width != self.indent).then_some(self.width - self.trailing);
             let line = Rect::new(0., self.band.y, cb.width, self.band.height);
             if self.below.is_empty()
                 && let Some((x, y, width)) = cx.floats.place_beside(&mut fragment, line, content)
             {
-                if self.has_content {
+                if content.is_some() {
                     self.band = Rect::new(x, y, width, self.band.height);
                 }
                 fragment.content = fragment.content.translate(offset.x, offset.y);
@@ -849,6 +864,22 @@ fn unwrapped_rest(text: &str, segments: &[Segment], next: Continuation, ch: f32)
         .rfold(next, |next, s| next.after_piece(&s.whole, text, ch))
 }
 
+// CSS Text 4, word-break and overflow-wrap: auto-phrase suppresses
+// hyphenation until a word would overflow even on a fresh line. At
+// ordinary opportunities fit the entire word first. At discretionary
+// ones the normal hyphen fit applies. Only a word's first segment
+// looks ahead, so consecutive soft hyphens take linear work.
+fn unhyphenated_tail(segments: &[Segment], next: Continuation) -> f32 {
+    let mut width = 0.;
+    for pair in segments.windows(2) {
+        if pair[0].hyphen.is_none() {
+            return width;
+        }
+        width += pair[1].whole.fit();
+    }
+    width + next.width + next.unhyphenated
+}
+
 /// Each group begins at a regular opportunity and may contain emergency breaks.
 fn regular_groups(mut parts: &[TextPiece]) -> impl Iterator<Item = &[TextPiece]> {
     std::iter::from_fn(move || {
@@ -868,6 +899,12 @@ fn collect(tree: &BoxTree, id: BoxId, out: &mut Vec<Item>, ruby: &mut HashMap<Bo
         match &b.kind {
             // Text and line breaks may carry the positioned parent's style.
             BoxKind::Text(t) if t.is_empty() => {}
+            BoxKind::Text(t)
+                if t == "\u{2028}"
+                    && !matches!(b.style.white_space, WhiteSpace::Collapse | WhiteSpace::PreserveSpaces) =>
+            {
+                out.push(Item::Break(child))
+            }
             BoxKind::Text(_) => out.push(Item::Text(child, Boundary::None)),
             BoxKind::LineBreak => out.push(Item::Break(child)),
             _ if b.style.position.is_absolute() => out.push(Item::Placeholder(child)),
@@ -939,6 +976,14 @@ fn inline_items(tree: &BoxTree, id: BoxId) -> (Vec<Item>, HashMap<BoxId, Vec<Box
     let mut items = Vec::new();
     let mut ruby = HashMap::new();
     collect(tree, id, &mut items, &mut ruby);
+    // CSS 2 §§12.2, 16.6.1 and CSS Break §5.4 (slice). A preserved
+    // terminal newline ends the last line. Close its inlines there,
+    // without manufacturing a continuation just for their end edges.
+    if let Some(last) = items.iter().rposition(|i| !matches!(i, Item::End(_)))
+        && matches!(items[last], Item::Break(_))
+    {
+        items[last..].rotate_left(1);
+    }
     // A drop cap is placed before the first line.
     if let Some(cap) = tree.drop_caps.get(&id) {
         items.retain(|item| !matches!(item, Item::Float(b) if b == cap));
@@ -1164,18 +1209,30 @@ fn text_boundary(left: &str, right: &str, left_style: &ComputedValues, style: &C
             .is_ok()
     {
         Boundary::Ordinary
-    } else if effective_overflow_wrap(style) != OverflowWrap::Normal
-        && grapheme_boundaries(&joined).binary_search(&left.len()).is_ok()
-    {
-        Boundary::Emergency
     } else {
-        Boundary::None
+        // CSS Text 3 §§5.4–5.5 leaves the controlling side at an inline
+        // boundary to the UA. Allow either adjacent run to request an
+        // emergency break, but only anywhere contributes to min-content.
+        let left_wrap = effective_overflow_wrap(left_style);
+        let right_wrap = effective_overflow_wrap(style);
+        let mode = if left_wrap == OverflowWrap::Anywhere || right_wrap == OverflowWrap::Normal {
+            left_wrap
+        } else {
+            right_wrap
+        };
+        if mode != OverflowWrap::Normal && grapheme_boundaries(&joined).binary_search(&left.len()).is_ok() {
+            Boundary::Emergency(mode)
+        } else {
+            Boundary::None
+        }
     }
 }
 
 fn word_breaks(text: &str, style: &ComputedValues) -> Vec<(usize, BreakOpportunity)> {
     match style.word_break {
-        WordBreak::Normal | WordBreak::BreakWord => normal_opportunities(text),
+        // CSS Text 4: without phrase data for the language, use normal
+        // word boundaries. Hyphen suppression still applies.
+        WordBreak::Normal | WordBreak::BreakWord | WordBreak::AutoPhrase => normal_opportunities(text),
         WordBreak::KeepAll => keep_all_opportunities(text),
         WordBreak::KeepHangul => keep_hangul_opportunities(text),
         WordBreak::Manual => manual_opportunities(text),
@@ -1592,11 +1649,25 @@ fn retain_items(children: &mut Vec<Fragment>, depths: &mut Vec<usize>, mut keep:
     });
 }
 
+/// CSS Writing Modes 4 §6. The line builder measures along x even for
+/// columns. In sideways-lr that axis points up, before applying direction.
+fn inline_box_edges(style: &ComputedValues, width: f32) -> [crate::Edges; 3] {
+    let edges = [padding(style, width), border(style), margins_auto_zero(style, width)];
+    if style.writing_mode == WritingMode::HorizontalTb {
+        return edges;
+    }
+    edges.map(|edge| {
+        let mut edge = crate::flow::vertical::transpose_edges(edge);
+        if style.writing_mode == WritingMode::SidewaysLr {
+            std::mem::swap(&mut edge.left, &mut edge.right);
+        }
+        edge
+    })
+}
+
 /// Logical advances. A block split can suppress an edge before line breaking.
 pub(crate) fn inline_edges(b: &LayoutBox, cb_width: f32) -> (f32, f32) {
-    let padding = padding(&b.style, cb_width);
-    let border = border(&b.style);
-    let margin = margins_auto_zero(&b.style, cb_width);
+    let [padding, border, margin] = inline_box_edges(&b.style, cb_width);
     let left = margin.left + border.left + padding.left;
     let right = margin.right + border.right + padding.right;
     let (start, end) = match b.style.direction {
@@ -1620,9 +1691,7 @@ fn decorated_edge(piece: &Piece, tree: &BoxTree, width: f32) -> bool {
     if (start && !first) || (!start && !last) {
         return false;
     }
-    let padding = padding(&b.style, width);
-    let border = border(&b.style);
-    let margin = margins_auto_zero(&b.style, width);
+    let [padding, border, margin] = inline_box_edges(&b.style, width);
     if start == (b.style.direction == CssDirection::Ltr) {
         margin.left != 0. || border.left != 0. || padding.left != 0.
     } else {
@@ -2168,9 +2237,10 @@ impl Layout<'_> {
                 size,
                 ch: m.zero_advance.unwrap_or(0.5) * size,
                 x_height: m.x_height * size,
-                ascent: m.ascent * size,
-                descent: m.descent * size,
-                line_gap: m.line_gap * size,
+                // whole pixels, as browsers have them: a line's height counts on it
+                ascent: (m.ascent * size).round(),
+                descent: (m.descent * size).round(),
+                line_gap: crate::whole_line_gap(m.line_gap * size),
                 underline_offset: m.underline_offset * size,
                 underline_thickness: m.underline_thickness * size,
                 strikeout_offset: m.strikeout_offset * size,
@@ -2181,8 +2251,8 @@ impl Layout<'_> {
                 size,
                 ch: 0.5 * size,
                 x_height: 0.5 * size,
-                ascent: 0.8 * size,
-                descent: 0.2 * size,
+                ascent: (0.8 * size).round(),
+                descent: (0.2 * size).round(),
                 line_gap: 0.0,
                 underline_offset: 0.1 * size,
                 underline_thickness: 0.05 * size,
@@ -2195,7 +2265,8 @@ impl Layout<'_> {
     }
 
     /// An inline box's (or the strut's) extent above and below the baseline: its font's
-    /// ascent and descent with half the leading on each side (CSS 2.1 10.8.1).
+    /// ascent and descent with half the leading on each side (CSS 2.1 10.8.1). An odd or broken
+    /// half goes below, as in browsers, so the baseline stands on a whole pixel of its line.
     pub(crate) fn line_parts(&mut self, style: &Arc<ComputedValues>) -> (f32, f32) {
         let font = self.font_info(style);
         let line_height = match style.line_height {
@@ -2204,7 +2275,8 @@ impl Layout<'_> {
             ComputedLineHeight::Px(px) => px,
         };
         let half_leading = (line_height - (font.ascent + font.descent)) / 2.0;
-        (font.ascent + half_leading, font.descent + half_leading)
+        let above = font.ascent + half_leading.floor();
+        (above, line_height - above)
     }
 
     /// A text box's segments, shaped once per layout run.
@@ -2429,11 +2501,13 @@ impl Layout<'_> {
         items: &[Item],
         basis: Option<f32>,
         bidi: Option<&ParagraphLevels>,
-    ) -> (f32, f32) {
+    ) -> (f32, f32, f32) {
         use icu_properties::{CodePointMapData, props::GeneralCategory as G};
-        let (length, hanging) = style.text_indent;
-        let amount = length.resolve(basis);
-        let (mut first, rest) = if hanging { (0., amount) } else { (amount, 0.) };
+        // CSS Text 3 §8.1: each-line repeats the first indent after forced breaks only.
+        let indent = style.text_indent;
+        let mut first = indent.resolve(basis, true);
+        let rest = indent.resolve(basis, false);
+        let forced = if indent.each_line { first } else { rest };
         if style.hanging_punctuation.first {
             for item in items {
                 match *item {
@@ -2462,7 +2536,7 @@ impl Layout<'_> {
                 break;
             }
         }
-        (first, rest)
+        (first, forced, rest)
     }
 
     /// Shape the reading as one run, independently of the base's
@@ -2523,13 +2597,22 @@ impl Layout<'_> {
     /// actual height to find the available width beside floats on the next.
     pub(crate) fn inline_content(&mut self, id: BoxId, cb: ContainingBlock) -> Vec<LineFragment> {
         let style = &self.tree.get(id).style;
-        if !(style.text_wrap_balance && style.text_wrap_mode) {
-            return self.inline_lines(id, cb, &[], true);
+        let balanced = style.text_wrap_balance && style.text_wrap_mode;
+        let together = text_fit::all_together(style);
+        if !balanced && !together {
+            return self.fitted_lines(id, cb, &[]);
         }
         // Every attempt places the floats anew, but they are laid out once.
-        let floats = self.measure_line_floats(id, cb);
-        let lines = self.balanced_lines(id, cb);
-        for id in floats {
+        let mut kept = self.measure_line_floats(id, cb);
+        if together {
+            kept.extend(self.measure_atomics(id, cb));
+        }
+        let lines = if balanced {
+            self.balanced_lines(id, cb)
+        } else {
+            self.fitted_lines(id, cb, &[])
+        };
+        for id in kept {
             self.float_layouts.remove(&id);
         }
         lines
@@ -2542,7 +2625,7 @@ impl Layout<'_> {
         if clamp.is_some_and(|(n, ..)| n >= crate::flow::CLAMP_PROBE / 2) {
             // A `line-clamp: auto` container is choosing its clamp: balance once it has.
             self.balance_deferred = true;
-            return self.inline_lines(id, cb, &[], true);
+            return self.fitted_lines(id, cb, &[]);
         }
         // css-text-4 §6.1 `balance`, after the clamp (css-overflow-4 §4.3): the
         // narrowest wrap width that keeps the kept lines' content on as many lines,
@@ -2553,7 +2636,7 @@ impl Layout<'_> {
         if let Some((_, owner, _)) = clamp.filter(|&(_, owner, _)| owner != id) {
             Arc::make_mut(&mut marker_style).block_ellipsis = self.tree.get(owner).style.block_ellipsis.clone();
         }
-        let reference = self.inline_lines(id, cb, &[], false);
+        let reference = self.inline_lines(id, cb, &[], false, &text_fit::Pass::Off);
         let lines_wanted = reference.iter().filter(|l| !is_placeholder_line(l)).count();
         let kept = clamp.map_or(lines_wanted, |(n, ..)| lines_wanted.min(n as usize));
         let groups: Vec<_> = reference
@@ -2599,7 +2682,7 @@ impl Layout<'_> {
                 let mid = (fits + over) / 2.;
                 squeeze[group] = mid;
                 self.floats.truncate(placed);
-                let lines = self.inline_lines(id, cb, &squeeze, false);
+                let lines = self.inline_lines(id, cb, &squeeze, false, &text_fit::Pass::Off);
                 if content(self, lines, &squeeze) == target {
                     fits = mid;
                 } else {
@@ -2610,12 +2693,19 @@ impl Layout<'_> {
         }
         self.budget = budget;
         self.floats.truncate(placed);
-        self.inline_lines(id, cb, &squeeze, true)
+        self.fitted_lines(id, cb, &squeeze)
     }
 
     /// `squeeze` is what is withheld from the wrap width in each group of lines that a forced
-    /// break ends, to balance it.
-    fn inline_lines(&mut self, id: BoxId, cb: ContainingBlock, squeeze: &[f32], clamp: bool) -> Vec<LineFragment> {
+    /// break ends, to balance it. `fit` is what `text-fit` does to a line once it is broken.
+    fn inline_lines(
+        &mut self,
+        id: BoxId,
+        cb: ContainingBlock,
+        squeeze: &[f32],
+        clamp: bool,
+        fit: &text_fit::Pass<'_>,
+    ) -> Vec<LineFragment> {
         let tree = self.tree;
         let (items, ruby) = inline_items(tree, id);
         let block_style = &tree.get(id).style;
@@ -2661,12 +2751,15 @@ impl Layout<'_> {
             let (above, below) = self.line_parts(line.style(tree, id));
             line.band.height = above + below;
         }
-        let (first_indent, rest_indent) = self.indents(block_style, &items, Some(cb.width), Some(&bidi));
+        let (first_indent, forced_indent, rest_indent) = self.indents(block_style, &items, Some(cb.width), Some(&bidi));
         line.indent = first_indent;
         line.width = line.indent;
+        if block_style.hanging_punctuation.first {
+            line.hang = block_style.text_indent.resolve(Some(cb.width), true) - first_indent;
+        }
         // P2/P3 apply once per hard-break-delimited paragraph, including
         // when its first strong character is beyond the first soft wrap.
-        let mut paragraphs = items.split(|i| matches!(i, Item::Break(_)));
+        let mut paragraphs = items.split(|i| matches!(i, Item::Break(b) if ends_paragraph(tree, *b)));
         let mut paragraph_direction = block_style.direction;
         let mut next_direction = || {
             if block_style.unicode_bidi == UnicodeBidi::Plaintext {
@@ -2711,6 +2804,9 @@ impl Layout<'_> {
             if !spec.reserve(&mut cx.budget, tree, &open) {
                 return false;
             }
+            if !empty {
+                cx.fit_line(fit, (id, cb.width, &bidi), spec, &open, atomics);
+            }
             spec.first_align = first_line.map(|s| s.vertical_align);
             let line_style = spec.style(tree, id);
             let mut directed;
@@ -2727,7 +2823,7 @@ impl Layout<'_> {
                     clamp_direction = direction;
                 }
             }
-            if spec.forced.is_some() {
+            if spec.forced.is_some_and(|b| ends_paragraph(tree, b)) {
                 direction = next_direction();
             }
             let (mut fragment, offsets) = cx.build_line(
@@ -2776,12 +2872,15 @@ impl Layout<'_> {
                             scrollable_overflow: None,
                             scroll_offset: (0., 0.),
                             scroll_origin: (0., 0.),
-                            scroll_thumb: None,
                             border_gap: None,
                             flex_baselines: [None; 2],
                         }),
                     );
                 }
+            }
+            if !Arc::ptr_eq(line_style, spec.style(tree, id)) {
+                // The copy goes with this line, and another style can get its address.
+                cx.fonts.remove(&(Arc::as_ptr(line_style) as usize));
             }
             for (mut b, offset) in spec.below.drain(..) {
                 let line = Rect::new(0., fragment.rect.bottom(), cb.width, 0.);
@@ -2809,15 +2908,16 @@ impl Layout<'_> {
                     readings.insert(node, reading);
                 }
             }
-            group += usize::from(spec.forced.is_some());
+            let forced = spec.forced.is_some();
+            group += usize::from(forced);
             let first_fonts = empty.then(|| spec.first_fonts.take()).flatten();
             *spec = LineSpec {
                 first_fonts,
                 ..new_line(fragment.rect.bottom(), group)
             };
             (spec.pieces, spec.width) = openings;
-            spec.indent = rest_indent;
-            spec.width += rest_indent;
+            spec.indent = if forced { forced_indent } else { rest_indent };
+            spec.width += spec.indent;
             atomics.clear();
             line_offsets.push(offsets);
             lines.push(fragment);
@@ -2900,7 +3000,8 @@ impl Layout<'_> {
                     if !self.budget.take(1, 0) {
                         return lines;
                     }
-                    let fragment = self.atomic(b, cb);
+                    let measured = self.float_layouts.get(&b).cloned();
+                    let fragment = measured.unwrap_or_else(|| self.atomic(b, cb));
                     let margin = fragment.margin_box();
                     let gap = bidi.atomic_gap(b);
                     let advance = gap + margin.width;
@@ -3010,16 +3111,31 @@ impl Layout<'_> {
                         };
                         let next = continuation(&line, ch);
                         let tail = next.at(line.width + width);
-                        let fit_width = width + segment.hyphen_fit + next.hyphen_fit;
+                        let after_hyphen = if i == 0 {
+                            before == Boundary::Hyphen
+                        } else {
+                            segments_for(&line)[i - 1].hyphen.is_some()
+                        };
+                        let fit_width = if may_break
+                            && !after_hyphen
+                            && segment.hyphen.is_some()
+                            && line.style(tree, b).word_break == WordBreak::AutoPhrase
+                        {
+                            width + unhyphenated_tail(&segments_for(&line)[i..], continuations_for(&line)[item_index])
+                        } else {
+                            width + segment.hyphen_fit + next.hyphen_fit + tail
+                        };
                         let has_regular_break = segment.parts.iter().skip(1).any(|part| part.regular);
                         // Only hanging spaces add nothing: they stay at the end of
                         // a line that already overflows instead of wrapping alone.
                         let ordinary_overflow =
-                            may_break && !has_regular_break && fit_width + tail > 0. && !line.fits(fit_width + tail);
-                        let emergency_overflow =
-                            before == Boundary::Emergency && segment.parts.is_empty() && !line.fits(width);
+                            may_break && !has_regular_break && fit_width > 0. && !line.fits(fit_width);
+                        let emergency_overflow = i == 0
+                            && matches!(before, Boundary::Emergency(_))
+                            && segment.parts.is_empty()
+                            && !line.fits(width);
                         if line.has_content && (ordinary_overflow || emergency_overflow) {
-                            if ordinary_overflow && (i != 0 || before == Boundary::Hyphen) {
+                            if ordinary_overflow && after_hyphen {
                                 line.end_with_hyphen(self);
                             }
                             if !finish(self, &mut line, &mut atomics) {
@@ -3097,7 +3213,7 @@ impl Layout<'_> {
                                 let part = &segments_for(&line)[i].parts[index];
                                 if line.has_content
                                     && !line.fits(part.fit())
-                                    && (index != 0 || before == Boundary::Emergency)
+                                    && (index != 0 || i == 0 && matches!(before, Boundary::Emergency(_)))
                                 {
                                     if !finish(self, &mut line, &mut atomics) {
                                         return lines;
@@ -3123,8 +3239,10 @@ impl Layout<'_> {
         line_floats.extend(line.beside.drain(..).map(|b| (lines.len(), b)));
         // UAX #9: the levels are the paragraph's (P2 to L1), the reordering is each line's (L2).
         if bidi.levels.iter().any(|&level| level != 0) {
+            let mut continuation = false;
             for (line, offsets) in lines.iter_mut().zip(&line_offsets) {
-                place_line(&mut line.children, offsets, &bidi);
+                place_line(&mut line.children, offsets, &bidi, continuation);
+                continuation = !line.forced_break;
             }
         }
         if clamp {
@@ -4000,6 +4118,7 @@ impl Layout<'_> {
                         segments.last().and_then(|s| s.hyphen.as_ref()).zip(after_hyphen.take())
                     {
                         continuation.hyphen_fit = hyphen.run.width.min(width);
+                        continuation.unhyphenated = width;
                     }
                     // A hanging closing mark still paints at its full advance. Discount
                     // it only when fitting the final word, including across inline edges.
@@ -4031,6 +4150,8 @@ impl Layout<'_> {
                     } else if !wraps(&tree.get(b).style) {
                         // CSS Text §3: without wrapping the text is one unbreakable piece.
                         unwrapped_rest(text, segments, *continuation, ch).after_piece(&first.whole, text, ch)
+                    } else if style.word_break == WordBreak::AutoPhrase && first.hyphen.is_some() {
+                        Continuation::default().after(first.whole.fit() + unhyphenated_tail(segments, *continuation))
                     } else if segments.len() == 1 {
                         let piece = &first.whole;
                         let next = Continuation {
@@ -4133,6 +4254,10 @@ impl Layout<'_> {
             below: f32,
             bottom: bool,
         }
+        // Writing Modes 4 §7.5: bottom is line-under. In vertical-lr
+        // it faces the start of our unturned line box (physical left).
+        let under_at_start = self.vertical_line && block.writing_mode == WritingMode::VerticalLr;
+        let bottom = |align| (align == VerticalAlign::Bottom) ^ under_at_start;
         let tree = self.tree;
         let (above, below) = self.line_parts(block);
         let mut groups = vec![Extent {
@@ -4146,7 +4271,7 @@ impl Layout<'_> {
             groups.push(Extent {
                 above,
                 below,
-                bottom: align == VerticalAlign::Bottom,
+                bottom: bottom(align),
             });
         }
         let content = groups.len() - 1;
@@ -4199,8 +4324,8 @@ impl Layout<'_> {
                             {
                                 // Shaping and metrics both include the face scale.
                                 let size = g.size / scale;
-                                a = a.max(metrics.ascent * size);
-                                b = b.max(metrics.descent * size);
+                                a = a.max((metrics.ascent * size).round());
+                                b = b.max((metrics.descent * size).round());
                             }
                         }
                     }
@@ -4241,7 +4366,7 @@ impl Layout<'_> {
                     groups.push(Extent {
                         above,
                         below,
-                        bottom: style.vertical_align == VerticalAlign::Bottom,
+                        bottom: bottom(style.vertical_align),
                     });
                     (groups.len() - 1, 0.0)
                 }
@@ -4429,6 +4554,12 @@ impl Layout<'_> {
             .pieces
             .iter()
             .position(|p| matches!(p, Piece::Text { .. } | Piece::Atomic(..)));
+        // CSS 2 §§9.2.1.1, 9.4.2, 10.6.4: a hypothetical in-flow
+        // block splits its inline ancestors. The preceding fragment
+        // generates a line even if its decorated edges sum to zero.
+        let first_in_flow = spec.pieces.iter().position(|piece| {
+            matches!(piece, Piece::Text { .. } | Piece::Atomic(..)) || decorated_edge(piece, tree, cb_width)
+        });
         let last = spec
             .pieces
             .iter()
@@ -4453,18 +4584,12 @@ impl Layout<'_> {
         };
         let free = spec.band.width - (spec.width - hanging);
         let align = if spec.final_line || spec.forced.is_some() {
-            block_style.text_align_last.unwrap_or(match block_style.text_align {
-                TextAlign::Justify => TextAlign::Start,
-                other => other,
-            })
+            block_style.last_line_alignment()
         } else {
             block_style.text_align
         };
         let characters = block_style.text_justify == "inter-character";
-        let spaces = if matches!(align, TextAlign::Justify | TextAlign::JustifyAll)
-            && block_style.text_justify != "none"
-            && free > 0.
-        {
+        let spaces = if align == TextAlign::Justify && block_style.text_justify != "none" && free > 0. {
             self.justification_spaces(spec, characters)
         } else {
             0..0
@@ -4490,7 +4615,7 @@ impl Layout<'_> {
         let mut x = match align {
             TextAlign::Right => free.max(0.),
             TextAlign::End if !rtl => free.max(0.),
-            TextAlign::Start | TextAlign::Justify | TextAlign::JustifyAll if rtl && spaces.is_empty() => free,
+            TextAlign::Start | TextAlign::Justify if rtl && spaces.is_empty() => free,
             TextAlign::Center => free.max(0.) / 2.,
             _ => 0.,
         };
@@ -4498,6 +4623,7 @@ impl Layout<'_> {
             x += spec.indent;
         }
         let line_start = x;
+        let content_width = spec.width - collapsed - spec.indent + if expansion > 0. { free } else { 0. };
         // Position pieces in physical order. For an RTL inline the left
         // edge belongs to its *last* line. Resolve that before placing its
         // contents, without repeatedly scanning nested spans for their ends.
@@ -4670,15 +4796,15 @@ impl Layout<'_> {
                             }
                             for d in &mut layers {
                                 d.phase = x - line_start;
-                                d.line_width =
-                                    spec.width - collapsed - spec.indent + if expansion > 0. { free } else { 0. };
+                                d.line_width = content_width;
                             }
                             layers.extend(
                                 stack
                                     .iter()
-                                    .map(|&(id, _, start, _, y)| (&tree.get(id).style, start, y))
-                                    .filter_map(|(owner, start, y)| {
-                                        let mut d = self.decoration(owner, owner, y - baseline)?;
+                                    .map(|&(id, _, start, _, y)| (id, &tree.get(id).style, start, y))
+                                    .filter_map(|(id, owner, start, y)| {
+                                        let metrics = if spec.fitted { spec.style(tree, id) } else { owner };
+                                        let mut d = self.decoration(owner, metrics, y - baseline)?;
                                         d.phase = x - start;
                                         if d.inset.is_some() {
                                             let p = padding(owner, cb_width);
@@ -4753,8 +4879,12 @@ impl Layout<'_> {
                     // A hypothetical block starts at the containing block's edge,
                     // even when its placeholder follows text on this line.
                     let (static_x, static_y) = if tree.get(id).style.inline_before_blockification {
-                        (x, 0.)
-                    } else if first.is_some_and(|i| i < index) {
+                        // CSS Position 3 §3.5.2: the hypothetical inline
+                        // follows its predecessors from the line's start.
+                        // The placement cursor above always grows to the right.
+                        let offset = x - line_start;
+                        (if rtl { line_start + content_width - offset } else { x }, 0.)
+                    } else if first_in_flow.is_some_and(|i| i < index) {
                         // A normal-flow block would end the current line, even
                         // when negative margins cancel the cursor's advance.
                         (0., height)
@@ -4848,9 +4978,7 @@ impl Layout<'_> {
     ) -> BoxFragment {
         let b = self.tree.get(id);
         let style = style.clone();
-        let mut padding = padding(&style, cb_width);
-        let mut border = border(&style);
-        let mut margin = margins_auto_zero(&style, cb_width);
+        let [mut padding, mut border, mut margin] = inline_box_edges(&style, cb_width);
         let (first, last) = b.inline_ends();
         let (left, right) = match style.direction {
             CssDirection::Ltr => (first && ends.0, last && ends.1),
@@ -4878,7 +5006,6 @@ impl Layout<'_> {
             scrollable_overflow: None,
             scroll_offset: (0., 0.),
             scroll_origin: (0., 0.),
-            scroll_thumb: None,
             border_gap: None,
             flex_baselines: [None; 2],
         }
@@ -4907,7 +5034,7 @@ impl Layout<'_> {
         let bidi = (Tracking::needed(tree, id, &items) || ParagraphLevels::turn_glyphs(tree, id, &items))
             .then(|| ParagraphLevels::new(tree, id, &items));
         self.join_texts(id, &items, &ruby, bidi.as_ref());
-        let (first_indent, rest_indent) = self.indents(&tree.get(id).style, &items, None, bidi.as_ref());
+        let (first_indent, forced_indent, rest_indent) = self.indents(&tree.get(id).style, &items, None, bidi.as_ref());
         let (mut line, mut unbreakable, mut hang) = (floats + cap_max + first_indent, first_indent, 0.0f32);
         // Max-content has no soft wraps. Preserved spaces count even
         // when they would hang at a min-content soft break.
@@ -4915,7 +5042,9 @@ impl Layout<'_> {
         // Charge an opening edge to its first unbreakable segment, after
         // any break opportunity between it and the preceding content.
         let mut opening = 0.;
-        let mut hyphen_width = 0.;
+        // CSS Text 4, overflow-wrap: a hyphen restored solely to avoid
+        // overflow is unavailable for min-content, including across spans.
+        let mut hyphen_width = Some(0.);
         let mut autospace = Autospace::default();
         // CSS 2.2 §16.1: the indent stands before the first box of the line, whatever that box
         // is. No line can break between the two.
@@ -4936,12 +5065,12 @@ impl Layout<'_> {
                     unbreakable += std::mem::take(&mut opening) + edge;
                 }
                 Item::Break(_) => {
-                    indented = false;
-                    hyphen_width = 0.;
+                    indented = forced_indent != 0.;
+                    hyphen_width = Some(0.);
                     max = max.max(line - collapsed);
                     collapsed = 0.;
                     min = min.max(unbreakable + std::mem::take(&mut opening) - hang);
-                    (line, unbreakable, hang) = (rest_indent, rest_indent, 0.0);
+                    (line, unbreakable, hang) = (forced_indent, forced_indent, 0.0);
                 }
                 Item::Placeholder(_) => {}
                 // CSS 2.2 §10.3.5. Without soft wraps the float stands beside its line.
@@ -4951,7 +5080,7 @@ impl Layout<'_> {
                     line += float_max;
                 }
                 Item::Atomic { id: b, wrap_before } => {
-                    hyphen_width = 0.;
+                    hyphen_width = Some(0.);
                     let (atomic_min, atomic_max) = self.outer_intrinsic_widths(b);
                     let first = std::mem::take(&mut indented);
                     if wrap_before && !first {
@@ -4978,8 +5107,10 @@ impl Layout<'_> {
                         let base = segments.iter().map(|s| s.whole.width + s.whole.before).sum::<f32>() - before_gap;
                         let width = base.max(self.measure_ruby(ids).width);
                         let gap = before_gap + autospace.before(text_of(tree, b), style);
-                        if before != Boundary::None {
-                            let marker = if before == Boundary::Hyphen { hyphen_width } else { 0. };
+                        if before != Boundary::None
+                            && let Some(marker) = hyphen_width
+                        {
+                            let marker = if before == Boundary::Hyphen { marker } else { 0. };
                             min = min.max(unbreakable - hang + marker);
                             unbreakable = rest_indent;
                         } else {
@@ -4988,20 +5119,21 @@ impl Layout<'_> {
                         unbreakable += std::mem::take(&mut opening) + width;
                         line += gap + width;
                         hang = 0.;
-                        hyphen_width = 0.;
+                        hyphen_width = Some(0.);
                         collapsed = 0.;
                         continue;
                     }
                     let ch = self.font_info(style).ch;
                     for (i, segment) in self.segments(b, &tree.get(id).style, bidi.as_ref()).iter().enumerate() {
-                        let may_break = if i == 0 {
-                            before.ordinary() || before == Boundary::Emergency && emergency_min
-                        } else {
-                            wrap && segment.whole.regular
-                        };
+                        let may_break = hyphen_width.is_some()
+                            && if i == 0 {
+                                before.ordinary() || before == Boundary::Emergency(OverflowWrap::Anywhere)
+                            } else {
+                                wrap && segment.whole.regular
+                            };
                         if may_break {
                             let marker = if i != 0 || before == Boundary::Hyphen {
-                                hyphen_width
+                                hyphen_width.unwrap_or_default()
                             } else {
                                 0.
                             };
@@ -5040,7 +5172,11 @@ impl Layout<'_> {
                             0.
                         };
                         hang = whole.hanging_width(hang + if may_break { 0. } else { gap });
-                        hyphen_width = segment.hyphen.as_ref().map_or(0., |h| h.run.width);
+                        hyphen_width = match &segment.hyphen {
+                            Some(_) if style.word_break == WordBreak::AutoPhrase => None,
+                            Some(h) => Some(h.run.width),
+                            None => Some(0.),
+                        };
                     }
                 }
             }
@@ -5298,7 +5434,7 @@ impl ParagraphLevels {
             CssDirection::Rtl => Some(Direction::Rtl),
             CssDirection::Ltr => Some(Direction::Ltr),
         };
-        for paragraph in items.split(|i| matches!(i, Item::Break(_))) {
+        for paragraph in items.split(|i| matches!(i, Item::Break(b) if ends_paragraph(tree, *b))) {
             let mut text = String::new();
             let rtl = style.direction == CssDirection::Rtl;
             if matches!(style.unicode_bidi, UnicodeBidi::Override | UnicodeBidi::IsolateOverride) {
@@ -5328,6 +5464,7 @@ impl ParagraphLevels {
                         starts.insert(id, levels.len() + text.len());
                         text.push_str(text_of(tree, id));
                     }
+                    Item::Break(_) => text.push('\u{2028}'),
                     Item::Atomic { id, .. } => {
                         starts.insert(id, levels.len() + text.len());
                         text.push('\u{fffc}');
@@ -5397,7 +5534,7 @@ struct LineText {
     hanging: f32,
 }
 
-fn place_line(children: &mut [Fragment], line: &LineText, bidi: &ParagraphLevels) {
+fn place_line(children: &mut [Fragment], line: &LineText, bidi: &ParagraphLevels, continuation: bool) {
     let levels = &bidi.levels;
     let base = line.starts.first().map_or(0, |&start| bidi.base_level(start));
     // Neutral text goes from left to right and hangs on the right, also in a line of the other
@@ -5508,6 +5645,23 @@ fn place_line(children: &mut [Fragment], line: &LineText, bidi: &ParagraphLevels
             }
             _ => unreachable!(),
         }
+    }
+    // CSS Text 3 §4.1.1–2: collapse before wrapping, then trim the line
+    // edges. A soft wrap can split a reversed run. Keep its separator
+    // against the following outer run, otherwise L2 moves the only
+    // surviving advance to the leading edge where it would be trimmed.
+    if continuation
+        && let Some(end) = clusters.iter().position(|c| c.0 == base)
+        && let Some((level, i, glyphs)) = clusters[..end].iter_mut().rev().find(|(_, i, group)| {
+            !matches!(leaves.get(*i), Some((Fragment::Text(t), _)) if group.iter().all(|&g| t.glyphs[g].advance == 0.))
+        })
+        && *level % 2 != base
+        && let Some((Fragment::Text(t), _)) = leaves.get(*i)
+        && gone(t)
+        && let Some(&first) = glyphs.first()
+        && t.text.as_bytes().get(t.glyphs[first].cluster as usize) == Some(&b' ')
+    {
+        *level = base;
     }
     let runs: Vec<_> = clusters.iter().map(|c| c.0).collect();
     if runs.iter().all(|&l| l == 0) {
@@ -5644,7 +5798,7 @@ pub(crate) fn natural_flex_baseline(b: &BoxFragment, last: bool) -> Option<f32> 
 
 /// The baseline of the column that gives a vertical box its own, in its content box: the last
 /// one of a block, the first one of a grid or a flex container.
-fn column_baseline(b: &BoxFragment, first: bool, alphabetic: bool) -> Option<f32> {
+pub(crate) fn column_baseline(b: &BoxFragment, first: bool, alphabetic: bool) -> Option<f32> {
     if b.style.writing_mode == WritingMode::HorizontalTb {
         return None;
     }
@@ -5673,10 +5827,13 @@ fn column_baseline(b: &BoxFragment, first: bool, alphabetic: bool) -> Option<f32
 /// baseline of its first row.
 fn atomic_baseline(fragment: &BoxFragment) -> f32 {
     use lhtml_css::properties::Display;
+    // CSS Align 3 §9.1: a column cannot export a horizontal line
+    // baseline. An atomic inline synthesizes at its under margin edge.
+    if fragment.style.writing_mode != WritingMode::HorizontalTb {
+        return fragment.margin_box().height;
+    }
     match fragment.style.display {
-        Display::InlineFlex | Display::InlineGrid
-            if fragment.style.writing_mode == lhtml_css::properties::WritingMode::HorizontalTb =>
-        {
+        Display::InlineFlex | Display::InlineGrid => {
             return natural_flex_baseline(fragment, false).unwrap_or_else(|| fragment.margin_box().height);
         }
         Display::InlineTable if fragment.children.iter().any(|f| matches!(f, Fragment::Line(_))) => {

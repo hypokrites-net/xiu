@@ -1302,6 +1302,7 @@ fn closing_names_an_execd_program_at_the_shell_pid() {
     *h.running.lock().unwrap() = Some(vec![Proc {
         pid: 71,
         name: "vim".into(),
+        idle_helper: false,
     }]);
     assert_eq!(h.tab.request_close(5, CloseTarget::Tab), CloseAction::Wait);
     let menu = h
@@ -1322,6 +1323,7 @@ fn idle_closes_at_once_and_busy_unknown_or_opaque_wait_for_an_answer() {
     let shell = Proc {
         pid: 71,
         name: "sh".into(),
+        idle_helper: false,
     };
     for (processes, profile, expected) in [
         (
@@ -1330,6 +1332,7 @@ fn idle_closes_at_once_and_busy_unknown_or_opaque_wait_for_an_answer() {
                 Proc {
                     pid: 72,
                     name: "vim".into(),
+                    idle_helper: false,
                 },
             ]),
             "sh",
@@ -1415,7 +1418,59 @@ fn busy(h: &Harness) {
     *h.running.lock().unwrap() = Some(vec![Proc {
         pid: 72,
         name: "editor".into(),
+        idle_helper: false,
     }]);
+}
+
+/// A shell that waits with its helpers has nothing to lose, so its tab goes without a question. As soon as a helper
+/// has started a program, closing asks, and names that program alone.
+#[test]
+fn a_tab_with_idle_helpers_closes_at_once_and_asks_for_what_one_of_them_started() {
+    let process = |pid, name: &str, idle_helper| Proc {
+        pid,
+        name: name.into(),
+        idle_helper,
+    };
+    for works in [false, true] {
+        let mut h = Harness::new(Kind::Conpty);
+        h.tab.program = "zeta.exe".into();
+        let mut list = vec![process(71, "zeta.exe", false)];
+        list.extend((72..78).map(|pid| process(pid, "zeta.exe", true)));
+        if works {
+            list.push(process(78, "cargo.exe", false));
+        }
+        *h.running.lock().unwrap() = Some(list);
+        h.tab.request_close(5, CloseTarget::Tab);
+        let asked = h.tab.widget.as_ref().map(|menu| &menu.title_lines[0]);
+        if works {
+            assert_eq!(asked.unwrap(), "this tab runs cargo.exe");
+            assert!(h.closed.try_recv().is_err());
+        } else {
+            assert_eq!(asked, None);
+            recv(&h.closed);
+        }
+    }
+}
+
+/// The shell went and left programs behind: they too are said once with their number, and its helpers not at all.
+#[test]
+fn what_a_shell_left_behind_is_named_once_and_without_its_helpers() {
+    let mut h = Harness::new(Kind::Conpty);
+    let left = [("job.exe", false), ("zeta.exe", true), ("job.exe", false)];
+    let list = left
+        .iter()
+        .zip(72..)
+        .map(|((name, idle_helper), pid)| Proc {
+            pid,
+            name: name.to_string(),
+            idle_helper: *idle_helper,
+        });
+    *h.running.lock().unwrap() = Some(list.collect());
+    h.exit.send(xiu_pty::Ended::Exit(0)).unwrap();
+    recv(&h.wakes);
+    h.tab.take_wake(1);
+    let words = &h.tab.widget.as_ref().unwrap().title_lines[0];
+    assert_eq!(words, "The shell exited. Still running: job.exe (2)");
 }
 
 #[test]

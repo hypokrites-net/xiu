@@ -84,12 +84,12 @@ impl Sys for Fake {
         }
         Ok(self.fd())
     }
-    fn launch(&self, pid: &u32, stdio: [Fd; 3]) -> io::Result<u32> {
+    fn launch(&self, pid: &u32, stdio: [Fd; 3]) -> io::Result<(u32, Option<Data>)> {
         self.log(format!(
             "launch {pid} {:?}",
             stdio.each_ref().map(|fd| fd.0)
         ));
-        Ok(*pid)
+        Ok((*pid, None))
     }
     fn poll(&self, fd: &Fd, writing: bool, wake: &Fd) -> io::Result<(bool, bool)> {
         self.log(format!("poll {} {writing} {}", fd.0, wake.0));
@@ -126,6 +126,7 @@ impl Sys for Fake {
                 .map(|pid| Proc {
                     pid,
                     name: String::new(),
+                    idle_helper: false,
                 })
                 .into(),
         )
@@ -150,6 +151,7 @@ fn follower_goes_to_stdio_and_each_leader_owner_closes_its_own_fd() {
         mut reader,
         mut writer,
         pty,
+        ..
     } = f.start(42);
     assert_eq!(
         f.take(),

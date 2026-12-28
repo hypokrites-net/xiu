@@ -434,7 +434,9 @@ impl DocumentSession {
     /// The rectangles of `getClientRects`: a node's border boxes in viewport coordinates. A table with captions has one
     /// for its grid and one for each caption.
     pub fn client_rects(&self, node: NodeId) -> Vec<Rect> {
-        let pieces = self.pieces(node);
+        let ([whole], true) = (self.pieces(node), self.is_table(node)) else {
+            return self.seen_pieces(node);
+        };
         let captions: Vec<_> = self
             .document
             .children(node)
@@ -444,9 +446,9 @@ impl DocumentSession {
                 Some((self.pieces(child).first().filter(|_| caption)?, style.caption_bottom))
             })
             .collect();
-        let ([whole], true, false) = (pieces, self.is_table(node), captions.is_empty()) else {
+        if captions.is_empty() {
             return self.seen_pieces(node);
-        };
+        }
         // The table's box holds its captions above and below the grid.
         let laid = whole.shown.border;
         let (mut top, mut bottom) = (laid.y, laid.bottom());
@@ -487,7 +489,7 @@ impl DocumentSession {
 
     /// The factor `zoom` gives an element's box: its own times those around it.
     pub fn effective_zoom(&self, node: NodeId) -> f32 {
-        std::iter::successors(Some(node), |&id| self.around(id))
+        std::iter::successors(self.document.node_id(node.index()), |&id| self.around(id))
             .map(|id| self.own_zoom(id))
             .product()
     }
@@ -744,7 +746,16 @@ impl<T: TextSystem + Send> Engine<T> {
             return false;
         };
         let zoom = session.effective_zoom(node);
-        let offset = (x * zoom + frame.origin.0, y * zoom + frame.origin.1);
+        // CSS zero is the scroll origin, which can be at the far edge. Keep a finite
+        // request that overflows during zoom distinct from a non-finite input.
+        let to_offset = |v: f32, origin: f32| {
+            if v.is_finite() {
+                (v * zoom + origin).clamp(f32::MIN, f32::MAX)
+            } else {
+                origin
+            }
+        };
+        let offset = (to_offset(x, frame.origin.0), to_offset(y, frame.origin.1));
         self.scroll_all(session, None, &[(node, offset)])
     }
 

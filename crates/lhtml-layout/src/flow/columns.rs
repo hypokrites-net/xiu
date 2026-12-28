@@ -392,8 +392,10 @@ impl Row {
     }
 
     pub fn columns_in(&self, line: usize, columns: usize) -> usize {
+        let last = self.lines(columns) - 1;
         match self.wrap {
-            Some(wrap) if line + 1 < self.lines(columns) => wrap.columns,
+            _ if line > last => 0,
+            Some(wrap) if line < last => wrap.columns,
             Some(wrap) => columns.saturating_sub(line * wrap.columns),
             None => columns,
         }
@@ -417,7 +419,7 @@ impl Row {
             }
             Some(wrap) if full && wrap.end.is_some() => Wrap { last: wrap.end, ..wrap }.height(line),
             Some(wrap) => {
-                let last = line + 1 >= self.lines(self.columns);
+                let last = line >= self.lines(self.columns) - 1;
                 self.shown.filter(|_| last).unwrap_or(wrap.height(line))
             }
             None => self.shown.unwrap_or(self.height),
@@ -1081,7 +1083,9 @@ impl Walk {
     }
 
     /// Finds the heights of the rows and places everything.
-    pub fn solve(&mut self, heights: Heights) {
+    pub fn solve(&mut self, mut heights: Heights) {
+        // Keep wrapping and balancing within the same bounds as used_columns.
+        heights.columns = heights.columns.clamp(1, MAX_COLUMNS as usize);
         let from = heights.around.map_or(0., |around| around.1);
         self.rows.clear();
         self.known = None;
@@ -2371,7 +2375,7 @@ fn control(b: &BoxFragment) -> bool {
 /// is.
 fn lines_of_their_own(style: &ComputedValues) -> bool {
     let flex = matches!(style.display, Display::Flex | Display::InlineFlex);
-    flex && (stacked(style) || style.flex_wrap != FlexWrap::Nowrap)
+    flex && (stacked(style) || style.used_flex_wrap() != FlexWrap::Nowrap)
 }
 
 /// Whether the lines of a flex container stand beside each other in the block direction.

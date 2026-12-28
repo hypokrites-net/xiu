@@ -45,6 +45,14 @@ pub enum Field {
     Tabs,
     /// Whose a right click is over a program that takes the mouse.
     RightClick,
+    /// What a new tab is.
+    NewTabs,
+    /// Whether the last sessions are kept.
+    Recent,
+    /// Whether closing the window asks about the programs in its tabs.
+    AskQuit,
+    /// The websites that Xiu shows itself.
+    Sites,
     Keyboard,
     New,
     Delete,
@@ -83,6 +91,11 @@ pub struct Stage {
 struct Window {
     row_at: RowAt,
     right_click: crate::controls::RightClick,
+    new_tabs: crate::controls::NewTabs,
+    recent: bool,
+    asks_to_quit: bool,
+    /// None in a Xiu without pages, which has no such setting.
+    sites: Option<Vec<String>>,
     schemes: usize,
     opacity: xiu_command::Opacity,
     solid: Option<String>,
@@ -95,6 +108,10 @@ impl Window {
         Self {
             row_at: shell.row_at(),
             right_click: shell.right_click(),
+            new_tabs: shell.new_tabs(),
+            recent: shell.recents().on(),
+            asks_to_quit: shell.asks_to_quit(),
+            sites: shell.sites().map(|sites| sites.hosts().to_vec()),
             schemes: widest(
                 PALETTES
                     .into_iter()
@@ -388,8 +405,14 @@ fn main(
     let layouts = widest(xiu_term::layout::Layout::ALL.iter().map(|l| l.label()));
     // A profile may name a scheme that this Xiu does not have.
     let schemes = widest(profiles.all().iter().map(|p| p.scheme.as_str())).max(window.schemes);
+    // A long list would make the panel as wide as the window. All of it is in the editor.
+    let sites = window.sites.as_ref().map(|hosts| match hosts.as_slice() {
+        [] => "None".into(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+    });
     for_all(lines, profiles, selected, focus, |p| {
-        vec![
+        let mut rows = vec![
             picker("profile.pick", profiles, &p.name, Details),
             plain("profile.name", "Name", p.name.as_str(), Name),
             plain("profile.url", "Session URL", p.url.as_str(), Url),
@@ -470,6 +493,32 @@ fn main(
                 "",
                 RightClick,
             ),
+            cycle(
+                "window.new-tabs",
+                "New tabs",
+                window.new_tabs.label(),
+                widest(crate::controls::NewTabs::ALL.map(|to| to.label())),
+                "",
+                NewTabs,
+            ),
+            plain(
+                "window.recent",
+                "Last sessions",
+                if window.recent { "Kept" } else { "Not kept" },
+                Recent,
+            )
+            .switches("Last sessions", window.recent),
+            // Its name is longer than the column of names, and says all of it.
+            plain(
+                "window.ask-quit",
+                "Ask before quitting while programs run   ",
+                if window.asks_to_quit { "On" } else { "Off" },
+                AskQuit,
+            )
+            .switches(
+                "Ask before quitting while programs run",
+                window.asks_to_quit,
+            ),
             plain(
                 "profile.keyboard",
                 "Keyboard",
@@ -479,7 +528,13 @@ fn main(
             row("profile.new", "New profile…", New),
             row("profile.delete", format!("Delete {}…", p.name), Delete),
             row("profile.done", "Done", Done),
-        ]
+        ];
+        if let Some(sites) = &sites {
+            let at = rows.iter().position(|row| row.id == "profile.keyboard");
+            let item = plain("window.sites", "Sites in Xiu", sites.as_str(), Sites);
+            rows.insert(at.unwrap_or(rows.len()), item);
+        }
+        rows
     })
 }
 
@@ -634,6 +689,16 @@ impl Preferences {
         self.reset(shell);
     }
 
+    /// Shows the settings of the profile `name`, if there is one.
+    pub fn choose_profile(&mut self, shell: &Shell, name: &str) {
+        self.refresh(shell);
+        if self.edit.is_none() && self.snapshot.get(name).is_some() {
+            self.selected = name.into();
+            self.focus = 0;
+            self.reset(shell);
+        }
+    }
+
     pub fn editing(&self) -> bool {
         matches!(self.edit, Some((field, _)) if field != Field::Delete)
     }
@@ -702,6 +767,7 @@ impl Preferences {
             Field::LetterSpacing => "Enter 0 to 16 px.",
             Field::Padding => "Enter 0 to 64 px.",
             Field::Startup => "Names in order, separated by commas. Empty uses default.",
+            Field::Sites => "Hosts, separated by commas. All other sites open in the browser.",
             Field::Args => "Separate words with spaces. Quote words with spaces. Empty clears.",
             Field::Program => "Choose below, or enter a full path or a name found in PATH.",
             Field::Folder => "Leave empty to start in the home folder.",
@@ -748,6 +814,7 @@ impl Preferences {
             Padding => "Padding",
             Scrollback => "Scrollback",
             Startup => "Startup tabs",
+            Sites => "Sites that Xiu shows in a tab",
             _ => unreachable!(),
         };
         self.menu = panel(vec![label.into(), String::new()], rows, 0);
@@ -876,6 +943,21 @@ impl Preferences {
                 self.reset(shell);
                 return Flow::Stay;
             }
+            NewTabs => {
+                shell.choose_new_tabs(self.window.new_tabs.other());
+                self.reset(shell);
+                return Flow::Stay;
+            }
+            Recent => {
+                shell.keep_recents(!self.window.recent);
+                self.reset(shell);
+                return Flow::Stay;
+            }
+            AskQuit => {
+                shell.choose_asks_to_quit(!self.window.asks_to_quit);
+                self.reset(shell);
+                return Flow::Stay;
+            }
             Bell => set("bell", if p.bell { "off" } else { "on" }),
             Default => set("default", "on"),
             Offer(i) => {
@@ -945,6 +1027,13 @@ impl Preferences {
                     return Flow::Stay;
                 };
                 let value = edit.text();
+                if *key == Sites {
+                    self.error = shell.choose_sites(value).err();
+                    if self.error.is_none() {
+                        self.reset(shell);
+                    }
+                    return Flow::Stay;
+                }
                 let optional = if value.is_empty() { "-" } else { value };
                 match key {
                     New => vec!["new".into(), value.into()],
@@ -964,7 +1053,7 @@ impl Preferences {
                 }
             }
             New | Name | Url | Program | Folder | Font | Size | LineHeight | LetterSpacing
-            | Padding | Scrollback | Startup => {
+            | Padding | Scrollback | Startup | Sites => {
                 let value = match field {
                     Name => name.clone(),
                     Url => p.url.clone(),
@@ -977,6 +1066,7 @@ impl Preferences {
                     Padding => p.style.padding.to_string(),
                     Scrollback => p.scrollback.to_string(),
                     Startup => self.snapshot.startup().join(","),
+                    Sites => self.window.sites.as_deref().unwrap_or_default().join(", "),
                     _ => String::new(),
                 };
                 if field == Program {

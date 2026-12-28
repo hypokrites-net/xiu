@@ -100,7 +100,7 @@ pub struct Part {
     pub licence: &'static str,
 }
 
-pub const PARTS: [Part; 3] = [
+pub const PARTS: [Part; 4] = [
     Part {
         name: "lhtml-css",
         what: "the default style sheets, from the WHATWG's HTML Standard",
@@ -115,6 +115,11 @@ pub const PARTS: [Part; 3] = [
         name: "lhtml-parse",
         what: "the names of characters and the list of old document types, from the WHATWG's HTML Standard",
         licence: "BSD-3-Clause",
+    },
+    Part {
+        name: "xiu-app",
+        what: "icons of the folders, from Microsoft's Fluent UI System Icons",
+        licence: "MIT",
     },
 ];
 

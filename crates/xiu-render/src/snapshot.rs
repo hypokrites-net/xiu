@@ -572,3 +572,5 @@ pub(crate) mod goldens;
 mod mask_alpha;
 #[cfg(all(test, feature = "page"))]
 mod page;
+#[cfg(test)]
+mod window_sizes;

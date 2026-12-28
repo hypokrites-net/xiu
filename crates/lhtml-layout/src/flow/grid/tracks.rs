@@ -136,9 +136,20 @@ fn share(space: f32, room: &[f32], weights: Option<&[f32]>, grown: &mut [f32]) -
     if order.iter().any(|&i| room[i].is_finite()) {
         order.sort_by(|&a, &b| (room[a] / weight(a)).total_cmp(&(room[b] / weight(b))));
     }
+    let mut remaining_weights = Vec::new();
+    if weights.is_some() {
+        remaining_weights.extend(order.iter().rev().scan(0., |sum, &i| {
+            *sum += weight(i);
+            Some(*sum)
+        }));
+    }
     let mut left = space;
     for (at, &i) in order.iter().enumerate() {
-        let rest: f32 = order[at..].iter().map(|&i| weight(i)).sum();
+        let remaining = order.len() - at;
+        let rest = remaining_weights
+            .get(remaining - 1)
+            .copied()
+            .unwrap_or(remaining as f32);
         let part = (left * weight(i) / rest).min(room[i]);
         grown[i] += part;
         left -= part;
@@ -401,10 +412,13 @@ impl Axis {
             slot.range().enumerate().map(room).collect()
         };
         let mut left = share(space, &rooms(&grown, &|at| affected[at], false), weights, &mut grown);
-        // Tracks that the step is not about help out up to their limits. The step for flexible
-        // tracks takes all others as fixed.
+        // CSS Grid 2 §12.5.1: other tracks can help up to an established
+        // growth limit. An unresolved intrinsic growth limit is still
+        // provisional, even if the track has a fit-content() cap.
         if left > 0. && !growth && !flexible {
-            left = share(left, &rooms(&grown, &|at| !affected[at], false), None, &mut grown);
+            let first = slot.range().start;
+            let other = |at: usize| !affected[at] && limits[first + at].is_finite();
+            left = share(left, &rooms(&grown, &other, false), None, &mut grown);
         }
         if left > 0. {
             // Beyond the limits, if possible in tracks that have an intrinsic maximum.

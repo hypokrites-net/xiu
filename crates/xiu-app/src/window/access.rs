@@ -28,7 +28,7 @@ mod html;
 mod passage;
 #[cfg(test)]
 #[path = "access/tests.rs"]
-mod surface_tests;
+pub(super) mod surface_tests;
 pub(crate) mod tree;
 #[cfg(windows)]
 mod uia;

@@ -143,6 +143,8 @@ pub enum TabRequest {
     Next,
     Prev,
     Open(String),
+    /// A new tab without an address.
+    New,
     Close(Option<usize>),
     Rename(usize, String),
     /// The window's own terminal, which has no tab.
@@ -298,6 +300,19 @@ pub trait Context {
     fn right_click(&self) -> &str;
     /// Give it to the `menu` or to the `program`. Reject every other word.
     fn set_right_click(&mut self, to: &str) -> bool;
+    /// What a new tab is: `page`, on which one picks a session, or `default`, the default profile.
+    fn new_tabs(&self) -> &str;
+    /// Make it the `page` or the `default` profile. Reject every other word.
+    fn set_new_tabs(&mut self, to: &str) -> bool;
+    /// How many of the last sessions are kept. None while that is switched off. Which ones is not told: a
+    /// program in a tab may ask.
+    fn recent(&self) -> Option<usize>;
+    /// Keep them, or forget them and keep no more.
+    fn set_recent(&mut self, on: bool);
+    fn clear_recent(&mut self);
+    /// Whether the window shows its frames a second.
+    fn frames(&self) -> bool;
+    fn set_frames(&mut self, on: bool);
     fn mystify(&self) -> bool;
     fn set_mystify(&mut self, on: bool);
     fn overlay(&self) -> bool;

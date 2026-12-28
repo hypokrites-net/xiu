@@ -6,6 +6,9 @@ pub(super) struct FrameVisuals {
     pub high_contrast: bool,
 }
 
+/// How long the console's switch waits at most for the first text of its shell, in milliseconds.
+pub(super) const FIRST_TEXT_MS: u64 = 1000;
+
 impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// The moment the text is drawn at in the frame at `now` (milliseconds) while the overlay is
     /// switched on or off as a tube television does it, none at rest
@@ -21,17 +24,63 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// holds its picture back: the last frame could draw nothing of it, so it is gone at once.
     pub(super) fn tube_level(&mut self, now: u64) -> Option<xiu_core::overlay::Moment> {
         let shown = self.shown();
-        let motion = self.animation
-            && self.tube_effect
-            && !self.visuals.visual_preferences().reduced_motion
-            && !self.keyboard.page.active();
+        let motion = self.plays_tube() && !self.keyboard.page.active();
         let tube = self.tube.get_or_insert(xiu_core::overlay::Tube::new(shown));
         if tube.going_off() && !self.surfaces.fading {
             tube.rest(shown);
         }
+        tube.wait(now);
         let moment = tube.follow(shown, now, motion);
         self.surfaces.fading = tube.going_off();
         moment
+    }
+
+    /// Whether the window switches its text as a tube television does, or from one frame to the next.
+    pub(super) fn plays_tube(&self) -> bool {
+        let less = self.visuals.visual_preferences().reduced_motion;
+        self.animation && self.tube_effect && !less
+    }
+
+    /// A frame is on the screen at `now`, and a switch that began with it goes on from here, however long the frame
+    /// took. A shell that has just started has nothing to show yet: the switch waits for its first text.
+    pub(super) fn tube_shown(&mut self, now: u64) {
+        if !self.awaits_text(now)
+            && let Some(tube) = &mut self.tube
+        {
+            tube.frame_shown(now);
+        }
+    }
+
+    fn awaits_text(&mut self, now: u64) -> bool {
+        let Some(due) = self.surfaces.text_due.filter(|_| self.shown()) else {
+            return false;
+        };
+        let blank = |tab: &crate::tab::Tab| {
+            let blank = |term: &xiu_term::Term| (0..term.rows()).all(|i| term.row(i).is_blank());
+            !tab.ended() && tab.state.with(|s| blank(&s.term))
+        };
+        let waits = now < due
+            && self.surfaces.front == super::Front::Tab
+            && self.surfaces.tabs.as_ref().is_some_and(blank);
+        if !waits {
+            self.surfaces.text_due = None;
+        }
+        waits
+    }
+
+    /// Before a frame: once a switch over a page is over, or was cut short, everything is that of what is in front.
+    pub(super) fn settle_switch(&mut self) {
+        if self.surfaces.fading || self.tube.is_some_and(|tube| tube.moving()) {
+            return;
+        }
+        if self.surfaces.leaving.take().is_some() {
+            // Letters of another size end what the pointer does, but a press on the row may be half done.
+            let press = self.bar_press.take();
+            self.sync_console();
+            self.bar_press = press;
+            self.set_ground();
+        }
+        self.drop_page_under();
     }
 
     /// A switch of the text that nobody sees (the window hidden or minimised, a page over the
@@ -123,27 +172,86 @@ mod tests {
         x
     }
 
+    impl Xiu<()> {
+        /// What the window's loop does with the switch for a frame that is on the screen `took` milliseconds after
+        /// `now`, when it was begun.
+        pub(in crate::window) fn frame_taking(
+            &mut self,
+            now: u64,
+            took: u64,
+        ) -> Option<xiu_core::overlay::Moment> {
+            let moment = self.tube_level(now);
+            self.settle_switch();
+            self.tube_shown(now + took);
+            moment
+        }
+
+        /// The same for one that takes no time.
+        pub(in crate::window) fn frame_at(
+            &mut self,
+            now: u64,
+        ) -> Option<xiu_core::overlay::Moment> {
+            self.frame_taking(now, 0)
+        }
+
+        /// The levels of the frames that move from `now` on, the first one on the screen after `first` milliseconds
+        /// and each other one after 16. The clock stands behind the frame that rests again.
+        pub(in crate::window) fn moving_frames(&mut self, now: &mut u64, first: u64) -> Vec<f64> {
+            let mut levels = Vec::new();
+            loop {
+                let took = if levels.is_empty() { first } else { 16 };
+                let moment = self.frame_taking(*now, took);
+                *now += took;
+                let Some(moment) = moment else { return levels };
+                assert!(self.tube.unwrap().moving(), "the next frame is asked for");
+                levels.push(moment.level);
+                assert!(levels.len() < 1000, "it never rests");
+            }
+        }
+    }
+
+    /// The driver makes ready what the effect needs in its first frame, and that may take longer than the effect.
+    #[test]
+    fn the_first_switch_after_the_start_is_seen_as_the_third_however_long_its_first_frame_takes() {
+        let mut x = shown_ui();
+        x.shell.as_mut().unwrap().set_overlay(false);
+        let mut now = 0;
+        assert!(x.moving_frames(&mut now, 16).is_empty());
+        let mut runs = Vec::new();
+        for first in [600, 16, 16, 600] {
+            x.shell.as_mut().unwrap().toggle_overlay();
+            runs.push(x.moving_frames(&mut now, first));
+            now += 5000;
+        }
+        assert_eq!(runs[0].len(), 1 + TUBE_ON_MS.div_ceil(16) as usize);
+        assert_eq!(runs[0], runs[2], "on");
+        assert_eq!(runs[1], runs[3], "off");
+        // The frames that miss the screen take nothing of it either.
+        x.shell.as_mut().unwrap().toggle_overlay();
+        for missed in [0, 300, 900] {
+            assert_eq!(x.tube_level(now + missed).unwrap().level, 0.0);
+        }
+        now += 900;
+        assert_eq!(x.moving_frames(&mut now, 16), runs[0]);
+    }
+
     /// The level the frame at `now` is drawn at while the text is switched, none at rest.
     fn level(x: &mut Xiu<()>, now: u64) -> Option<f64> {
-        x.tube_level(now).map(|moment| moment.level)
+        x.frame_at(now).map(|moment| moment.level)
     }
 
     #[test]
     fn the_beam_shakes_in_each_switch_in_its_own_way_and_not_at_all_without_motion() {
         use xiu_core::overlay::Beam;
         let mut x = shown_ui();
-        assert_eq!(x.tube_level(0), None);
+        assert_eq!(x.frame_at(0), None);
         // The moments of a switch, every millisecond: what the renderer is given.
         let switch = |x: &mut Xiu<()>, from: u64| {
             x.shell.as_mut().unwrap().toggle_overlay();
             let moments: Vec<_> = (0..TUBE_ON_MS.max(TUBE_OFF_MS))
-                .map(|ms| x.tube_level(from + ms).expect("it moves"))
+                .map(|ms| x.frame_at(from + ms).expect("it moves"))
                 .collect();
-            assert_eq!(
-                x.tube_level(from + 450),
-                None,
-                "at rest: nothing is reckoned"
-            );
+            assert_eq!(x.frame_at(from + 450), None, "at rest: nothing is reckoned");
             moments
         };
         // off, on, off, on: in each the beam is where the circuits have it for that switch's
@@ -162,20 +270,20 @@ mod tests {
         // turned round half-way: the beam goes on from where it is
         x.shell.as_mut().unwrap().toggle_overlay();
         assert_eq!(level(&mut x, 6000), Some(1.0));
-        let before = x.tube_level(6200).unwrap();
+        let before = x.frame_at(6200).unwrap();
         assert!(before.beam != Beam::STILL);
         x.shell.as_mut().unwrap().toggle_overlay();
-        assert_eq!(x.tube_level(6200), Some(before), "no jump");
+        assert_eq!(x.frame_at(6200), Some(before), "no jump");
         assert_eq!(x.tube.unwrap().switch(), 6);
-        assert_eq!(x.tube_level(6200 + 450), None);
+        assert_eq!(x.frame_at(6200 + 450), None);
         // A window nobody sees ends the switch, and what is switched meanwhile is not played;
         // the switches stay counted all the same, so the next one seen is a new one.
         x.shell.as_mut().unwrap().toggle_overlay();
-        assert!(x.tube_level(7000).is_some());
+        assert!(x.frame_at(7000).is_some());
         x.end_tube();
         assert!(!x.tube.unwrap().moving(), "no frame is asked for");
         x.shell.as_mut().unwrap().toggle_overlay();
-        assert_eq!(x.tube_level(7100), None);
+        assert_eq!(x.frame_at(7100), None);
         assert_eq!(x.tube.unwrap().switch(), 7);
         let after = switch(&mut x, 8000);
         assert_eq!(x.tube.unwrap().switch(), 8);
@@ -202,7 +310,7 @@ mod tests {
                 if now % 300 == 0 {
                     x.shell.as_mut().unwrap().toggle_overlay();
                 }
-                assert_eq!(x.tube_level(now), None, "{case} {now}");
+                assert_eq!(x.frame_at(now), None, "{case} {now}");
                 assert_eq!(x.tube.unwrap().beam(now), Beam::STILL, "{case} {now}");
                 assert!(!x.tube.unwrap().moving(), "{case} {now}");
             }
@@ -401,10 +509,21 @@ mod tests {
         let window = flat(include_str!("../window.rs"));
         for part in [
             // each frame: the level, given to the renderer before the frame is made
-            "lettube=self.tube_level(now);",
+            "lettube=self.tube_level(now);self.set_ground();self.settle_switch();",
             "renderer.set_tube(tube);",
-            // a window nobody sees ends it
+            // its time counts from the frame that is on the screen, by the clock after that
+            "ifoutcome==FrameOutcome::Presented{\
+             self.tube_shown(self.started.elapsed().as_millis()asu64);",
+            // what it needs is made ready once the window is there, if it plays at all
+            "letplays=self.plays_tube();\
+             ifletSome(renderer)=self.renderer.as_mut().filter(|_|plays){\
+             renderer.make_tube_ready();}",
+            // a window nobody sees ends it, also one of which only the surface says so
             "renderer.pause_scheme();self.end_tube();log::trace!(\"notdrawn:",
+            "renderer.pause_scheme();}self.end_tube();log::debug!(\"thewindowcannotbeseen",
+            "ifoccluded{self.end_tube();",
+            // the key of the console, over a page as well
+            "TabKey::Console=>{self.switch_to(CONSOLE);",
             // the circle and its shortcut
             "ifletSome(effect)=self.switch_overlay(){self.after(event_loop,effect);}",
             // the root's frame: no switch of text that is not drawn, the text as it stood

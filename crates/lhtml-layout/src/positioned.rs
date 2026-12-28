@@ -219,7 +219,6 @@ impl BoxFragment {
             scrollable_overflow: None,
             scroll_offset: (0., 0.),
             scroll_origin: (0., 0.),
-            scroll_thumb: None,
             border_gap: None,
             flex_baselines: [None; 2],
         }
@@ -565,6 +564,7 @@ impl Layout<'_> {
         }
         let mut band = None;
         let mut cursor = 0.;
+        let mut after_block = false;
         let items = matches!(
             b.style.display,
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
@@ -596,6 +596,7 @@ impl Layout<'_> {
                         self.position_inline_floats(child, &b.style, b.content.width, cursor, before, exclusions);
                     } else if in_flow {
                         cursor = child.margin_box().bottom();
+                        after_block = true;
                     } else if !child.style.position.is_absolute() {
                         exclusions.record(child);
                     }
@@ -609,7 +610,7 @@ impl Layout<'_> {
                         && child.style.right.is_auto()
                     {
                         let key = (child.content.y, exclusions.len());
-                        let shift = match band {
+                        let mut shift = match band {
                             Some((cached, shift)) if cached == key => shift,
                             _ => {
                                 let shift = exclusions.inline_start_shift(child.content.y, cx.flow.width, cx.flow_rtl);
@@ -617,6 +618,13 @@ impl Layout<'_> {
                                 shift
                             }
                         };
+                        // CSS Position 3 §3.5.2 and CSS Text 3 §8.1. An
+                        // inline alone in its block has no line fragment
+                        // to supply the hypothetical line's indentation.
+                        if cx.flow_writing_mode == WritingMode::HorizontalTb {
+                            let indent = b.style.text_indent;
+                            shift += indent.resolve(Some(cx.flow.width), !after_block || indent.each_line);
+                        }
                         if cx.flow_rtl {
                             child.content.x -= shift;
                         } else {
@@ -727,6 +735,14 @@ impl Layout<'_> {
             std::mem::swap(&mut vertical.start, &mut vertical.end);
             std::mem::swap(&mut vertical.before, &mut vertical.after);
         }
+        let (align_x, align_y) = if ends.columns {
+            (s.align_self, s.justify_self)
+        } else {
+            (s.justify_self, s.align_self)
+        };
+        let own = Ends::new(s.writing_mode, s.direction);
+        horizontal.set_baseline_fallback(align_x, own.right != ends.right);
+        vertical.set_baseline_fallback(align_y, own.bottom != ends.bottom);
         // A vertical block measures its inline contents against the available height.
         if crate::flow::vertical::flow_box(self.tree, b) && !matches!(s.display, Display::Table | Display::InlineTable)
         {
@@ -738,8 +754,8 @@ impl Layout<'_> {
                 },
                 crate::flow::vertical::InlineSize::Positioned {
                     available: vertical.available(),
-                    stretch_inline: vertical.both(),
-                    stretch_block: horizontal.both().then(|| horizontal.available()),
+                    stretch_inline: vertical.stretches(),
+                    stretch_block: horizontal.stretches().then(|| horizontal.available()),
                     edges: (padding, border),
                 },
             );
@@ -802,24 +818,28 @@ impl Layout<'_> {
                 .map(width_limit)
                 .or(ratio_w)
                 .unwrap_or_else(|| {
-                    if !table && horizontal.both() && s.width.is_auto() {
+                    if !table && horizontal.stretches() && s.width.is_auto() {
                         horizontal.available()
                     } else {
                         // Negative insets cannot enlarge an auto table's containing block.
+                        let outer = dx + horizontal.before.unwrap_or_default() + horizontal.after.unwrap_or_default();
                         let available = static_width
-                            .map(|w| {
-                                w - dx - horizontal.before.unwrap_or_default() - horizontal.after.unwrap_or_default()
-                            })
+                            .map(|w| w - outer)
                             .unwrap_or_else(|| horizontal.available())
                             .max(0.);
-                        self.shrink_to_fit(id, if table { available.min(area.width) } else { available })
+                        self.preferred_width(
+                            id,
+                            area.width,
+                            if table { available.min(area.width) } else { available },
+                            outer,
+                        )
                     }
                 });
             let used_w = w
                 .min(width_limit(resolve_max(s.max_width, width)))
                 .max(resolve_size(s.min_width, width).map_or(0., width_limit));
             let used_w = if table {
-                self.table_min_width(id).map_or(used_w, |m| used_w.max(m))
+                self.table_min_width(id, dx).map_or(used_w, |m| used_w.max(m))
             } else {
                 used_w
             };
@@ -835,7 +855,7 @@ impl Layout<'_> {
             let content_height = matches!(s.height, ComputedLengthOrAuto::Intrinsic(_));
             let h = specified_height
                 .or(ratio_h)
-                .or_else(|| (!table && !content_height && vertical.both()).then(|| vertical.available()));
+                .or_else(|| (!table && !content_height && vertical.stretches()).then(|| vertical.available()));
             let (used_h, children) =
                 if let Some(grid) = self.table_contents(id, (padding, border), used_w, h, min_h, max_h) {
                     crate::flow::clear_table_wrapper_overflow(&mut fragment_style);
@@ -888,7 +908,6 @@ impl Layout<'_> {
             scrollable_overflow: None,
             scroll_offset: (0., 0.),
             scroll_origin: (0., 0.),
-            scroll_thumb: None,
             border_gap: None,
             flex_baselines: [None; 2],
         };
@@ -929,6 +948,7 @@ struct Axis {
     end: Option<f32>,
     before: Option<f32>,
     after: Option<f32>,
+    baseline_end: Option<bool>,
 }
 
 impl Axis {
@@ -952,11 +972,29 @@ impl Axis {
             end,
             before,
             after,
+            baseline_end: None,
         }
     }
 
     fn both(&self) -> bool {
         self.start.is_some() && self.end.is_some()
+    }
+
+    // CSS Align 3 §4.2: with no sharing context use safe self-start for first
+    // baseline, safe self-end for last. With two non-auto insets, CSS Position 3
+    // §§4.1 and 4.3 use a fit-content size and align it within those insets.
+    fn set_baseline_fallback(&mut self, align: Alignment, opposite_start: bool) {
+        if self.both() {
+            self.baseline_end = match align {
+                Alignment::Baseline => Some(opposite_start),
+                Alignment::LastBaseline => Some(!opposite_start),
+                _ => None,
+            };
+        }
+    }
+
+    fn stretches(&self) -> bool {
+        self.both() && self.baseline_end.is_none()
     }
 
     // Preserve negative stretch until min-size clamping so the margin
@@ -986,7 +1024,9 @@ impl Axis {
         let mut a = self.before.unwrap_or_default();
         let mut b = self.after.unwrap_or_default();
         let space = self.room - size - self.end.unwrap_or_default();
-        if definite && let (Some(start), Some(_)) = (self.start, self.end) {
+        if (definite || self.baseline_end.is_some())
+            && let (Some(start), Some(_)) = (self.start, self.end)
+        {
             let remainder = space - start;
             match (self.before, self.after) {
                 (None, None) if inline && remainder < 0. => b = remainder,
@@ -996,6 +1036,9 @@ impl Axis {
                 }
                 (None, _) => a = remainder - b,
                 (_, None) => b = remainder - a,
+                (Some(_), Some(_)) if self.baseline_end == Some(true) => {
+                    return (start + a + (remainder - a - b).max(0.), a, b);
+                }
                 _ => {} // LTR overconstraint drops right or bottom.
             }
         }

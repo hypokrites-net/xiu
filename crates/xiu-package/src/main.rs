@@ -9,7 +9,7 @@ use xiu_package::install::{Done, Place, base};
 use xiu_package::manifest::{Build, Mode, System, TREE, make};
 use xiu_package::notices::{Source, texts, third_party};
 use xiu_package::version::Version;
-use xiu_package::{Refused, Result, evidence, icon, linux, pins, verify, windows};
+use xiu_package::{Refused, Result, evidence, icon, linux, pins, setup, verify, windows};
 
 const HELP: &str = "\
 xiu-package: what a release of Liminal Xiu consists of, and its installation.
@@ -33,6 +33,10 @@ xiu-package: what a release of Liminal Xiu consists of, and its installation.
       make the Linux tree below OUT/PREFIX; OUT is an empty folder
   xiu-package stage-windows FOLDER OUT
       make the Windows package in OUT, an empty folder: the same files and the icon
+  xiu-package setup PACKAGE OUT [--program FILE]
+      write liminal-xiu-VERSION-setup.exe into the folder OUT: one file that installs the Windows
+      package PACKAGE with a double click, and print its SHA-256
+      FILE: xiu-setup.exe, if it is not beside this program
   xiu-package icon OUT
       write the icon into the folder OUT: liminal-xiu.ico for Windows, and for a Linux desktop
       the folder share, with the icon in each size and the desktop entry
@@ -46,7 +50,8 @@ xiu-package: what a release of Liminal Xiu consists of, and its installation.
   xiu-package user upgrade PACKAGE     the list of installed apps and liminal-xiu in the Run box
   xiu-package user rollback
   xiu-package user uninstall
-      options: --programs FOLDER, --menu FOLDER instead of your own; --wait for Enter at the end
+      options: --programs FOLDER, --menu FOLDER, --desktop FOLDER instead of your own;
+      --wait for Enter at the end
 
 Run one installation at a time. docs/RELEASE.md describes the steps.
 ";
@@ -82,6 +87,7 @@ fn main() -> ExitCode {
         ["verify", folder] => check(folder),
         ["stage-linux", folder, out, "--prefix", prefix] => stage(folder, out, prefix),
         ["stage-windows", folder, out] => stage_windows(folder, out),
+        ["setup", package, out, options @ ..] => write_setup(package, out, options),
         ["icon", out] => write_icon(out),
         ["user", rest @ ..] => user(rest),
         ["install", package, root] => put(package, root, false),
@@ -292,9 +298,9 @@ fn place(root: &str, run: impl FnOnce(&mut Place) -> Result<Done>) -> Result<Str
     Ok(told(&done, system, root))
 }
 
-/// The options of `user`: the two folders and whether to wait.
-fn user_options<'a>(options: &[&'a str]) -> Result<([Option<&'a str>; 2], bool)> {
-    let mut folders = [None; 2];
+/// The options of `user`: the three folders and whether to wait.
+fn user_options<'a>(options: &[&'a str]) -> Result<([Option<&'a str>; 3], bool)> {
+    let mut folders = [None; 3];
     let mut wait = false;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
@@ -305,6 +311,7 @@ fn user_options<'a>(options: &[&'a str]) -> Result<([Option<&'a str>; 2], bool)>
             }
             "--programs" => 0,
             "--menu" => 1,
+            "--desktop" => 2,
             other => return Err(Refused::one(format!("{other}: not an option of user"))),
         };
         let value = rest
@@ -327,7 +334,8 @@ fn user(options: &[&str]) -> Result<String> {
 
 #[cfg(windows)]
 fn user(words: &[&str]) -> Result<String> {
-    use xiu_package::windows::{Folders, User, known_folders, registry};
+    use xiu_package::files::Files;
+    use xiu_package::windows::{Alone, Folders, User, known_folders, registry};
     let (package, options) = match words {
         ["install" | "upgrade", package, options @ ..] => (Some(open(package)?), options),
         ["rollback" | "uninstall", options @ ..] => (None, options),
@@ -337,7 +345,7 @@ fn user(words: &[&str]) -> Result<String> {
             ));
         }
     };
-    let ([programs, menu], wait) = user_options(options)?;
+    let ([programs, menu, desktop], wait) = user_options(options)?;
     let run = || {
         let known = known_folders().map_err(|e| Refused::one(format!("your folders: {e}")))?;
         if programs.is_none() && words[0] == "install" && !Path::new(&known.programs).exists() {
@@ -347,6 +355,7 @@ fn user(words: &[&str]) -> Result<String> {
         let mut programs =
             open(programs.unwrap_or(&known.programs))?.with_aside(std::env::temp_dir());
         let mut menu = open(menu.unwrap_or(&known.menu))?;
+        let mut desktop = open(desktop.unwrap_or(&known.desktop)).ok();
         let shown = |d: &Disk| {
             d.shown()
                 .map_err(|e| Refused::one(format!("a folder's name: {e}")))
@@ -358,12 +367,16 @@ fn user(words: &[&str]) -> Result<String> {
             folders: Folders {
                 programs: shown(&programs)?,
                 menu: shown(&menu)?,
+                desktop: desktop.as_ref().map(shown).transpose()?.unwrap_or_default(),
             },
             programs: &mut programs,
             menu: &mut menu,
+            desktop: desktop.as_mut().map(|d| d as &mut dyn Files),
             registry: &mut registry::User,
             own,
         };
+        let _alone = Alone::new(&user.folders)
+            .ok_or_else(|| Refused::one("a setup is at work on this installation: let it end"))?;
         let done = match (words[0], &package) {
             ("install", Some(package)) => user.install(package),
             ("upgrade", Some(package)) => user.upgrade(package),
@@ -387,11 +400,11 @@ fn user(words: &[&str]) -> Result<String> {
 
 #[cfg(any(windows, test))]
 fn told_user(done: &Done, programs: &str) -> String {
-    let mut out = what(done);
+    let mut out = done.told();
     if done.version.is_some() {
         out += &format!(
             "Start it from the Start menu, or type liminal-xiu in the Run box (Windows+R).\n\
-             Your PATH is as before: for the xiu command add {programs}\\{}\\current to it yourself.\n\
+             Your PATH is as before: for the xiu command add {programs}\\{}\\current to it, if it is not there.\n\
              Close open windows of Xiu to start the version in use now.\n",
             base(System::Windows)
         );
@@ -408,27 +421,31 @@ fn stage_windows(folder: &str, out: &str) -> Result<String> {
     ))
 }
 
-fn what(done: &Done) -> String {
-    let mut out = match (&done.before, &done.version) {
-        (None, Some(new)) => format!("{new} is installed.\n"),
-        (Some(old), Some(new)) if old == new => format!("{new} is already installed.\n"),
-        (Some(old), Some(new)) => format!("{new} is in use now, {old} stays for a change back.\n"),
-        (_, None) => "Xiu is uninstalled. Your profiles, state and logs are still there.\n".into(),
+/// Makes the setup file of a Windows package.
+fn write_setup(package: &str, out: &str, options: &[&str]) -> Result<String> {
+    let program = match options {
+        [] => {
+            let own = std::env::current_exe()
+                .map_err(|e| Refused::one(format!("this program's folder: {e}")))?;
+            own.with_file_name("xiu-setup.exe")
+        }
+        ["--program", file] => Path::new(file).into(),
+        _ => return Err(Refused::one("setup: use PACKAGE OUT [--program FILE]")),
     };
-    for kept in &done.kept {
-        out += &format!("left alone: {kept}\n");
-    }
-    if let Some(aside) = &done.aside {
-        out += &format!(
-            "One file is left, this program's own: {aside}. Remove it when this has ended.\n"
-        );
-    }
-    out
+    let program = std::fs::read(&program).map_err(|e| {
+        Refused::one(format!(
+            "{}: {e}; it is built with xiu-package, --program names another one",
+            program.display()
+        ))
+    })?;
+    let mut out = open(out)?;
+    let (name, sum) = setup::write(&program, &open(package)?, &mut out)?;
+    Ok(format!("{name}\nSHA-256 {sum}\n"))
 }
 
 /// What was done and what the user has to do.
 fn told(done: &Done, system: System, root: &str) -> String {
-    let mut out = what(done);
+    let mut out = done.told();
     if done.version.is_some() {
         let programs = match system {
             System::Linux => format!("{root}/{}", TREE.programs),
@@ -455,15 +472,15 @@ mod tests {
             kept: vec!["bin/xiu".into()],
             aside: None,
         };
-        let text = told(&done(None, Some("1.0.0.1")), System::Linux, "HOME/.local");
+        let text = told(&done(None, Some("1.2.0.1")), System::Linux, "HOME/.local");
         assert!(
             text.starts_with(
-                "1.0.0.1 is installed.\nleft alone: bin/xiu\nPATH, your login shell and"
+                "1.2.0.1 is installed.\nleft alone: bin/xiu\nPATH, your login shell and"
             )
         );
         assert!(text.contains("have HOME/.local/bin in the PATH"));
         let text = told(
-            &done(Some("1.0.0.1"), Some("1.0.0.2")),
+            &done(Some("1.2.0.1"), Some("1.2.0.2")),
             System::Windows,
             "PROGRAMS",
         );
@@ -471,7 +488,7 @@ mod tests {
             text.contains("PROGRAMS/liminal-xiu/current in the PATH"),
             "{text}"
         );
-        let text = told(&done(Some("1.0.0.1"), None), System::Linux, "x");
+        let text = told(&done(Some("1.2.0.1"), None), System::Linux, "x");
         assert!(
             text.contains("profiles, state and logs are still there") && !text.contains("PATH")
         );
@@ -482,7 +499,7 @@ mod tests {
         let why = |options: &[&str]| manifest("none", options).unwrap_err().to_string();
         assert_eq!(why(&[]), "--version is missing");
         assert_eq!(
-            why(&["--version", "1.0.0.1", "--version", "1.0.0.1"]),
+            why(&["--version", "1.2.0.1", "--version", "1.2.0.1"]),
             "--version: given twice"
         );
         assert_eq!(why(&["--version"]), "--version: not an option with a value");
@@ -491,8 +508,8 @@ mod tests {
             let files = ["--cargo-toml", "a", "--cargo-lock", "b", "--metadata", "c"];
             why(&[&["--version", version, "--system", system], &files[..]].concat())
         };
-        assert!(all("1.0.3.1", "linux-x86_64").contains("odd SUB"));
-        assert!(all("1.0.0.1", "mac").contains("system \"mac\""));
+        assert!(all("1.2.3.1", "linux-x86_64").contains("odd SUB"));
+        assert!(all("1.2.0.1", "mac").contains("system \"mac\""));
     }
 
     #[test]
@@ -520,7 +537,7 @@ mod tests {
     #[test]
     fn a_users_installation_says_how_to_start_it_and_what_is_left() {
         let done = Done {
-            version: Some("1.0.0.1".into()),
+            version: Some("1.2.0.1".into()),
             ..Done::default()
         };
         let text = told_user(&done, "C:\\P");
@@ -529,7 +546,7 @@ mod tests {
                 && text.contains("add C:\\P\\liminal-xiu\\current")
         );
         let done = Done {
-            before: Some("1.0.0.1".into()),
+            before: Some("1.2.0.1".into()),
             aside: Some("T\\x.exe".into()),
             ..Done::default()
         };
@@ -543,9 +560,12 @@ mod tests {
 
     #[test]
     fn the_options_of_user_are_read_once() {
-        assert_eq!(user_options(&[]).unwrap(), ([None, None], false));
-        let all = ["--menu", "M", "--wait", "--programs", "P"];
-        assert_eq!(user_options(&all).unwrap(), ([Some("P"), Some("M")], true));
+        assert_eq!(user_options(&[]).unwrap(), ([None; 3], false));
+        let all = ["--menu", "M", "--wait", "--programs", "P", "--desktop", "D"];
+        assert_eq!(
+            user_options(&all).unwrap(),
+            ([Some("P"), Some("M"), Some("D")], true)
+        );
         for bad in [&["--menu"][..], &["--menu", "a", "--menu", "b"], &["--all"]] {
             assert!(user_options(bad).is_err());
         }

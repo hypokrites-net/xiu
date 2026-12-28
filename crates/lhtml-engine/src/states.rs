@@ -3,7 +3,8 @@
 //! [`ElementStates`].
 
 use lhtml_css::properties::{Display, Visibility};
-use lhtml_css::{ElementStates, StateUse, StyleMap};
+use lhtml_css::selectors::{DomElement, MatchingContext};
+use lhtml_css::{ElementStates, StateSubjects, StateUse, StyleMap};
 use lhtml_dom::{Document, NodeId};
 use lhtml_layout::{BoxFragment, Fragment, FragmentTree};
 
@@ -227,13 +228,32 @@ fn chain_difference(doc: &Document, a: Option<NodeId>, b: Option<NodeId>, out: &
 /// The elements whose state pseudo-classes match differently between two states, for
 /// the pseudo-classes the rules use, each with no ancestor also in the list (restyling a
 /// branch covers its descendants).
-pub(crate) fn dirty(doc: &Document, used: StateUse, before: &ElementStates, after: &ElementStates) -> Vec<NodeId> {
+pub(crate) fn dirty(
+    doc: &Document,
+    used: StateUse,
+    subjects: &StateSubjects,
+    before: &ElementStates,
+    after: &ElementStates,
+) -> Vec<NodeId> {
     let mut out = Vec::new();
+    let cx = MatchingContext {
+        quirks_mode: doc.quirks_mode(),
+        ..Default::default()
+    };
+    let element = |node| DomElement {
+        doc,
+        node,
+        states: None,
+    };
     if used.hover && before.hover != after.hover {
         chain_difference(doc, before.hover, after.hover, &mut out);
+        out.retain(|&n| subjects.hover(element(n), &cx));
     }
     if used.active && before.active != after.active {
-        chain_difference(doc, before.active, after.active, &mut out);
+        let mut pressed = Vec::new();
+        chain_difference(doc, before.active, after.active, &mut pressed);
+        pressed.retain(|&n| subjects.active(element(n), &cx));
+        out.extend(pressed);
     }
     if used.focus && before.focus != after.focus {
         out.extend(before.focus.iter().chain(after.focus.iter()));

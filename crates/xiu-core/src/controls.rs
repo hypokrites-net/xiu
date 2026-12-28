@@ -424,6 +424,45 @@ impl RightClick {
     }
 }
 
+/// What a new tab is: the page on which one picks a session, or at once the default profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NewTabs {
+    #[default]
+    Page,
+    Default,
+}
+
+impl NewTabs {
+    pub const ALL: [Self; 2] = [Self::Page, Self::Default];
+
+    /// As a person writes it and as it is kept.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Default => "default",
+        }
+    }
+
+    /// As the settings show it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Page => "Session options",
+            Self::Default => "Default profile",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|to| to.name() == name)
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Page => Self::Default,
+            Self::Default => Self::Page,
+        }
+    }
+}
+
 /// A place in the window that the keys can stand on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -432,6 +471,8 @@ pub enum Stop {
     Tab(u64),
     CloseTab(u64),
     NewTab,
+    /// A block at the right of the row, by its place among them. The pointer rests there; the keys never stand on it.
+    Plugin(usize),
 }
 
 /// The window keeps its previous input owner underneath the row. While

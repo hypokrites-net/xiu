@@ -173,6 +173,29 @@ fn at_rest_no_pass_of_the_switch_is_drawn_and_none_is_made() {
     assert!(clear == still);
 }
 
+/// What was made ready beside the frames is what the first switch is drawn with, and changes no pixel of it.
+#[test]
+fn a_switch_takes_what_was_made_ready_for_it_and_looks_the_same() {
+    let Some(gpu) = headless_device() else { return };
+    let text = shell_text();
+    let switch = |ready: bool| {
+        let mut scene = TestConsole::new(&gpu, &text, 1., 5 * 512 * 512);
+        if ready {
+            scene.painter.make_tube_ready(&gpu.device);
+        }
+        frame(&mut scene, &gpu, &text, None);
+        assert!(!scene.painter.tube_made());
+        assert_eq!(scene.painter.tube_waits(), ready, "at rest nothing asks");
+        let moments = [0.3, 0.8].map(|level| frame(&mut scene, &gpu, &text, Some(level)));
+        assert!(scene.painter.tube_made() && !scene.painter.tube_waits());
+        // Once there is a pass, nothing more is made ready.
+        scene.painter.make_tube_ready(&gpu.device);
+        assert!(!scene.painter.tube_waits());
+        moments
+    };
+    assert!(switch(true) == switch(false));
+}
+
 #[test]
 fn over_a_page_the_text_is_drawn_after_it_and_covers_it_only_where_it_is_lit() {
     let Some(gpu) = headless_device() else { return };
@@ -243,6 +266,50 @@ fn over_a_page_the_text_is_drawn_after_it_and_covers_it_only_where_it_is_lit() {
         .painter
         .tube_after_page(&gpu.device, &gpu.queue, &target);
     assert_eq!(scene.painter.recorded.passes, ["background", "panel"]);
+}
+
+/// The first moment of going off is the clear picture, with the overlay hidden already: the page would flash there if
+/// it were drawn. Then it is seen around the text, where it was, whatever size the letters of the text have.
+#[cfg(feature = "page")]
+#[test]
+fn a_page_neither_flashes_nor_moves_while_the_text_goes_off_and_comes_on() {
+    let Some(gpu) = headless_device() else { return };
+    let text = shell_text();
+    let mut scene = TestConsole::new(&gpu, &text, 1., 5 * 512 * 512);
+    let painter = &mut scene.painter;
+    painter.set_tab_bars(true);
+    // The page alone, then the console in front of it with another look, which leaves another room.
+    painter.place_page(false);
+    let room = painter.page_room();
+    let large = xiu_core::grid::Console {
+        style: xiu_core::grid::ConsoleStyle {
+            padding: 60,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(painter.set_console(&large));
+    painter.place_page(true);
+    assert!(painter.text_covers(true) && painter.page_room() != room);
+    for (level, covers) in [(1.0, true), (0.9, false), (0.0, false)] {
+        painter.set_tube(Some(Moment::from(level)));
+        painter.place_page(false);
+        assert_eq!(painter.text_covers(false), covers, "off, {level}");
+        assert_eq!(painter.page_room(), room, "off, {level}");
+    }
+    painter.set_console(&Default::default());
+    painter.set_tube(None);
+    painter.place_page(false);
+    assert!(!painter.text_covers(false) && painter.page_room() == room);
+    painter.set_console(&large);
+    for level in [0.0, 0.9] {
+        painter.set_tube(Some(Moment::from(level)));
+        painter.place_page(true);
+        assert!(!painter.text_covers(true) && painter.page_room() == room);
+    }
+    // A row that goes elsewhere takes the page with it.
+    painter.set_row_at(xiu_core::controls::RowAt::Top);
+    assert_ne!(painter.page_room(), room);
 }
 
 /// The relative luminance of an sRGB pixel, 0 to 1.

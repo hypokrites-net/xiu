@@ -35,6 +35,7 @@ impl Drawer {
         let root = crate::geometry::Affine::root(scale, [0.; 2], [0; 2]);
         let mut frame = self.prepare(
             list,
+            None,
             scale,
             cache,
             rasterizer,
@@ -92,7 +93,7 @@ impl Drawer {
     }
 
     #[cfg(test)]
-    fn read_pixels(
+    pub(super) fn read_pixels(
         &self,
         encoder: wgpu::CommandEncoder,
         tex: &wgpu::Texture,
@@ -854,6 +855,60 @@ mod tests {
             .zip([191, 127, 223, 255])
         {
             assert!(pixel[0].abs_diff(grey) <= 1, "{pixel:?}, expected {grey}");
+        }
+    }
+
+    /// A field clips its text at its sides alone, at any scale.
+    #[test]
+    fn a_clip_of_one_axis_leaves_every_row_of_the_other() {
+        let Some(gpu) = crate::headless_device() else {
+            return;
+        };
+        let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+        let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+        for across in [false, true] {
+            let turned = |x: f32, y: f32, w: f32, h: f32| {
+                if across {
+                    Rect::new(y, x, h, w)
+                } else {
+                    Rect::new(x, y, w, h)
+                }
+            };
+            let mut list = DisplayList::new(Size {
+                width: 40.,
+                height: 40.,
+            });
+            list.items.extend([
+                DisplayItem::PushClip {
+                    rect: turned(5., -1e7, 20., 2e7),
+                    radii: None,
+                },
+                DisplayItem::Rect {
+                    rect: Rect::new(0., 0., 40., 40.),
+                    color: Color::BLACK,
+                    radii: None,
+                },
+                DisplayItem::PopClip,
+            ]);
+            let (image, _) = drawer
+                .render_offscreen(&list, 1.5, &mut cache, &mut (), &mut ())
+                .unwrap();
+            assert_eq!((image.width, image.height), (60, 60));
+            for at in 0..3600 {
+                let (x, y) = if across {
+                    (at / 60, at % 60)
+                } else {
+                    (at % 60, at / 60)
+                };
+                // From 7.5 to 37.5.
+                let grey: u8 = match x {
+                    8..37 => 0,
+                    7 | 37 => 127,
+                    _ => 255,
+                };
+                let is = image.pixels[at * 4];
+                assert!(is.abs_diff(grey) <= 1, "{is} at {x}, {y}, across: {across}");
+            }
         }
     }
 

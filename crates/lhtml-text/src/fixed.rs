@@ -13,6 +13,13 @@ use crate::{
     GlyphContent, GlyphImage, GlyphRasterizer, ShapeRequest, ShapedGlyph, ShapedRun, TextSystem, WebFont, fingerprint,
 };
 
+#[derive(Clone, Copy, PartialEq)]
+enum ClusterPick {
+    Web((FontId, usize)),
+    Fixed(usize),
+    SystemKana,
+}
+
 const METRICS: FontMetrics = FontMetrics {
     ascent: 0.8,
     descent: 0.2,
@@ -313,7 +320,7 @@ impl FixedTextSystem {
                 } else {
                     self.substitutes.get(&name.to_ascii_lowercase()).unwrap_or(name)
                 };
-                if skip_ahem && name.eq_ignore_ascii_case("Ahem") {
+                if skip_ahem && target.eq_ignore_ascii_case("Ahem") {
                     continue;
                 }
                 if target.eq_ignore_ascii_case(Self::FAMILY) || target.eq_ignore_ascii_case("Ahem") {
@@ -464,8 +471,8 @@ fn fixed_glyph(c: char) -> u32 {
     match c {
         '\t' | '\n' | '\r' => c as u32,
         // Use a blank glyph known to fixed-face drawers even when they
-        // don't recognize ALM or the deprecated directional controls.
-        '\u{061c}' | '\u{206a}'..='\u{206f}' => 0x200b,
+        // don't recognize ALM, MVS or the deprecated directional controls.
+        '\u{061c}' | '\u{180e}' | '\u{206a}'..='\u{206f}' => 0x200b,
         '\0'..='\x1f' => 0x2400 + c as u32,
         '\x7f' => 0x2421,
         '\u{80}'..='\u{9f}' => 0xe000 + (c as u32 - 0x80),
@@ -596,6 +603,7 @@ impl TextSystem for FixedTextSystem {
         if is_web(font) {
             return self.web.ink_extent(font, glyph_id);
         }
+        self.face(font)?;
         let c = char::from_u32(glyph_id)?;
         let scale = self.glyph_size(font, 1.);
         (!is_blank(c) && !crate::unicode::zero_width_control(c))
@@ -645,6 +653,9 @@ impl TextSystem for FixedTextSystem {
     }
 
     fn shape(&mut self, request: &ShapeRequest<'_>) -> ShapedRun {
+        if let Some(run) = crate::shape_separators(self, request) {
+            return run;
+        }
         let turns = request.direction == Direction::Rtl || !request.text.is_ascii();
         if turns && request.text.contains(|c| mirrored(c) != c) {
             self.shape_mirrored(request)
@@ -716,48 +727,64 @@ impl FixedTextSystem {
         self.shape_fixed_variants(request, font)
     }
 
+    /// The family that takes `c`: a web face whose `unicode-range` and cmap both include it,
+    /// else the next listed family, else a system face for kana.
+    fn cluster_pick(&mut self, request: &ShapeRequest<'_>, c: char, selector: Option<char>) -> ClusterPick {
+        let families = &request.font.families;
+        let mut fallback = None;
+        let mut pick = ClusterPick::Fixed(families.len());
+        for (i, family) in families.iter().enumerate() {
+            match family {
+                Family::Named(name) if self.web.has_family(name) => {
+                    if let Some(font) = self.web.char_font(name, request.font, c) {
+                        if let Some(selector) = selector
+                            && !self.web.supports_presentation(font.1, c, selector)
+                        {
+                            fallback.get_or_insert(ClusterPick::Web(font));
+                            continue;
+                        }
+                        fallback = None;
+                        pick = ClusterPick::Web(font);
+                        break;
+                    }
+                }
+                Family::Named(name) if !self.has_named(name) => {}
+                _ => {
+                    pick = ClusterPick::Fixed(i);
+                    break;
+                }
+            }
+        }
+        // CSS Fonts 4 §5.2: after all listed families miss, choose a
+        // system fallback for the script, independently for each cluster.
+        if pick == ClusterPick::Fixed(families.len()) && crate::Script::of(c).is_kana() {
+            pick = ClusterPick::SystemKana;
+        }
+        fallback.unwrap_or(pick)
+    }
+
     /// Shapes a run naming a web family: each cluster goes to the first family that has a
     /// glyph for it (a web face whose `unicode-range` and character map take it in), and each
     /// stretch of clusters on one choice is shaped on its own, then laid end to end in visual
     /// order.
     fn shape_mixed(&mut self, request: &ShapeRequest<'_>) -> ShapedRun {
-        #[derive(Clone, Copy, PartialEq)]
-        enum Pick {
-            Web((FontId, usize)),
-            Fixed(usize),
-        }
         let families = &request.font.families;
-        let mut segments: Vec<(Pick, usize, usize)> = Vec::new();
+        let mut segments: Vec<(ClusterPick, usize, usize)> = Vec::new();
+        // CSS Fonts 4 §5.2: the first available font is the one used for U+0020.
+        let first_available = self.cluster_pick(request, ' ', None);
         for (offset, cluster) in request.text.grapheme_indices(true) {
             let Some(c) = cluster.chars().next() else {
                 continue;
             };
             let selector = cluster.chars().nth(1).filter(|c| matches!(c, '\u{fe0e}' | '\u{fe0f}'));
-            let mut fallback = None;
-            let mut pick = Pick::Fixed(families.len());
-            for (i, family) in families.iter().enumerate() {
-                match family {
-                    Family::Named(name) if self.web.has_family(name) => {
-                        if let Some(font) = self.web.char_font(name, request.font, c) {
-                            if let Some(selector) = selector
-                                && !self.web.supports_presentation(font.1, c, selector)
-                            {
-                                fallback.get_or_insert(Pick::Web(font));
-                                continue;
-                            }
-                            fallback = None;
-                            pick = Pick::Web(font);
-                            break;
-                        }
-                    }
-                    Family::Named(name) if !self.has_named(name) => {}
-                    _ => {
-                        pick = Pick::Fixed(i);
-                        break;
-                    }
-                }
-            }
-            let pick = fallback.unwrap_or(pick);
+            // CSS Fonts 4 §5.3: a private use character takes any family that the list names (icon fonts stand
+            // behind the text's font), but no generic one. Without one the first font shows that it is missing.
+            let pick = match self.cluster_pick(request, c, selector) {
+                ClusterPick::Web(font) => ClusterPick::Web(font),
+                ClusterPick::Fixed(i) if matches!(families.get(i), Some(Family::Named(_))) => ClusterPick::Fixed(i),
+                _ if crate::unicode::private_use(c) => first_available,
+                pick => pick,
+            };
             match segments.last_mut() {
                 Some((last, _, end)) if *last == pick => *end = offset + cluster.len(),
                 _ => segments.push((pick, offset, offset + cluster.len())),
@@ -774,18 +801,23 @@ impl FixedTextSystem {
         for (pick, start, end) in segments {
             let piece = request.part(start..end);
             let mut part = match pick {
-                Pick::Web((font, index)) => {
+                ClusterPick::Web((font, index)) => {
                     let size = segment_size(self, font);
                     self.web.shape(font, index, &ShapeRequest { size, ..piece })
                 }
-                Pick::Fixed(i) => {
-                    // later web families are not the fixed squares' to draw
-                    let query = FontQuery {
-                        families: families[i.min(families.len())..]
+                ClusterPick::Fixed(_) | ClusterPick::SystemKana => {
+                    // Later web families are not the fixed squares' to draw.
+                    let families = if let ClusterPick::Fixed(i) = pick {
+                        families[i..]
                             .iter()
                             .filter(|f| !matches!(f, Family::Named(n) if self.web.has_family(n)))
                             .cloned()
-                            .collect(),
+                            .collect()
+                    } else {
+                        vec![Family::SansSerif]
+                    };
+                    let query = FontQuery {
+                        families,
                         ..request.font.clone()
                     };
                     let font = self.select(&query);

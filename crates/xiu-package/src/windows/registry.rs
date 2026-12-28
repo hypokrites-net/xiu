@@ -6,6 +6,8 @@ use std::io;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Text(String),
+    /// A text in which Windows replaces `%NAME%`, as PATH usually is.
+    Expand(String),
     Number(u32),
     /// A kind that is never written here.
     Other,
@@ -33,6 +35,9 @@ pub trait Registry {
     fn remove_value(&mut self, key: &str, name: &str) -> io::Result<()>;
     /// Removes a key that is empty.
     fn remove_key(&mut self, key: &str) -> io::Result<()>;
+    /// Tells the running programs that the user's environment has changed, so that Explorer starts the next ones
+    /// with it.
+    fn environment_changed(&mut self);
 }
 
 #[cfg(windows)]
@@ -48,9 +53,12 @@ mod real {
         ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, WIN32_ERROR,
     };
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-        REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumValueW,
-        RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ,
+        REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW,
+        RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
     };
 
     pub struct User;
@@ -147,11 +155,10 @@ mod real {
         }
 
         fn set(&mut self, key: &str, name: &str, value: &Value) -> io::Result<()> {
+            let bytes = |text: &str| wide(text).iter().flat_map(|u| u.to_le_bytes()).collect();
             let (kind, data): (_, Vec<u8>) = match value {
-                Value::Text(text) => (
-                    REG_SZ,
-                    wide(text).iter().flat_map(|u| u.to_le_bytes()).collect(),
-                ),
+                Value::Text(text) => (REG_SZ, bytes(text)),
+                Value::Expand(text) => (REG_EXPAND_SZ, bytes(text)),
                 Value::Number(number) => (REG_DWORD, number.to_le_bytes().into()),
                 Value::Other => return Err(io::ErrorKind::InvalidInput.into()),
             };
@@ -198,14 +205,45 @@ mod real {
             // SAFETY: the name ends with a zero.
             check(unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide(key).as_ptr()) })
         }
+
+        fn environment_changed(&mut self) {
+            let what = wide("Environment");
+            // SAFETY: the text ends with a zero and lives through the call; a window that hangs is left after a
+            // second.
+            unsafe {
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    what.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    null_mut(),
+                )
+            };
+        }
     }
 
     fn read(kind: u32, data: &[u8]) -> Value {
         match (kind, data) {
-            (REG_SZ, data) => {
-                let units = data.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b));
-                let units: Vec<u16> = units.take_while(|u| *u != 0).collect();
-                String::from_utf16(&units).map_or(Value::Other, Value::Text)
+            (REG_SZ | REG_EXPAND_SZ, data) => {
+                let units: Vec<u16> = data
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b))
+                    .collect();
+                let end = units.iter().rposition(|u| *u != 0).map_or(0, |i| i + 1);
+                // PATH is written back: nothing of it may be lost behind a zero
+                if units[..end].contains(&0) {
+                    return Value::Other;
+                }
+                let kind = if kind == REG_SZ {
+                    Value::Text
+                } else {
+                    Value::Expand
+                };
+                String::from_utf16(&units[..end]).map_or(Value::Other, kind)
             }
             (REG_DWORD, &[a, b, c, d]) => Value::Number(u32::from_le_bytes([a, b, c, d])),
             _ => Value::Other,
@@ -215,11 +253,18 @@ mod real {
     #[test]
     fn values_are_read_by_their_kind() {
         assert_eq!(
-            read(REG_SZ, &[0x41, 0, 0, 0, 9, 9]),
+            read(REG_SZ, &[0x41, 0, 0, 0, 0, 0]),
             Value::Text("A".into())
         );
+        assert_eq!(read(REG_SZ, &[0x41, 0, 0, 0, 0x42, 0]), Value::Other);
         assert_eq!(read(REG_SZ, &[0x41, 0]), Value::Text("A".into()));
         assert_eq!(read(REG_SZ, &[0, 0xd8, 0, 0]), Value::Other);
+        assert_eq!(
+            read(REG_EXPAND_SZ, &[0x41, 0, 0x3b, 0, 0, 0, 0, 0]),
+            Value::Expand("A;".into())
+        );
+        assert_eq!(read(REG_EXPAND_SZ, &[]), Value::Expand("".into()));
+        assert_eq!(read(REG_EXPAND_SZ, &[0x41, 0, 0, 0, 0x42, 0]), Value::Other);
         assert_eq!(read(REG_DWORD, &[1, 2, 0, 0]), Value::Number(513));
         assert_eq!(read(REG_DWORD, &[1]), Value::Other);
         assert_eq!(read(3, &[1]), Value::Other);

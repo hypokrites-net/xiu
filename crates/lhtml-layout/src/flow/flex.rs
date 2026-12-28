@@ -11,10 +11,30 @@ pub(super) struct Constraints {
     id: BoxId,
     basis: u32,
     block_basis: Option<u32>,
+    edge_basis: u32,
     indefinite: bool,
     stretch_basis: Option<u32>,
     width: Option<u32>,
     height: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct FlexSpace {
+    cb: ContainingBlock,
+    edge_basis: f32,
+}
+
+impl FlexSpace {
+    fn new(cb: ContainingBlock, container: &ComputedValues) -> Self {
+        // Flexbox §4.2. Percentage edges use the container's inline size.
+        // An indefinite inline size is cyclic during intrinsic measurement.
+        let edge_basis = if container.writing_mode == WritingMode::HorizontalTb {
+            cb.width
+        } else {
+            cb.height.unwrap_or_default()
+        };
+        Self { cb, edge_basis }
+    }
 }
 
 struct Item {
@@ -64,7 +84,7 @@ fn balanced_breaks(
     gap: f32,
 ) -> Option<Vec<bool>> {
     let n = sizes.len();
-    if !matches!(style.flex_wrap, W::Balance | W::BalanceReverse) || n < 2 {
+    if !matches!(style.used_flex_wrap(), W::Balance | W::BalanceReverse) || n < 2 {
         return None;
     }
     let sizes: Vec<_> = sizes.map(|s| s.max(0.)).collect();
@@ -154,7 +174,7 @@ fn balanced_breaks(
 }
 
 pub(super) fn balances_unconstrained(s: &ComputedValues) -> bool {
-    s.flex_line_count > 1 && matches!(s.flex_wrap, W::Balance | W::BalanceReverse)
+    s.flex_line_count > 1 && matches!(s.used_flex_wrap(), W::Balance | W::BalanceReverse)
 }
 
 // Flexbox 2 §§9.3, 9.10.1.1. With a minimum line count, even unlimited
@@ -191,12 +211,34 @@ pub(super) fn axis_gaps(s: &ComputedValues, main: Option<f32>, cross: Option<f32
     )
 }
 
+fn fit_orthogonal_inline(s: &ComputedValues) -> bool {
+    s.writing_mode != WritingMode::HorizontalTb
+        && s.flex_direction.row()
+        && s.height.is_auto()
+        && matches!(s.width, ComputedLengthOrAuto::Intrinsic(IntrinsicWidth::FitContent))
+        && size_needs_block_basis(s.column_gap)
+}
+
 fn visible(items: &[Item]) -> usize {
     items.iter().filter(|i| i.strut.is_none()).count()
 }
 fn gaps(gap: f32, n: usize) -> f32 {
     gap * n.saturating_sub(1) as f32
 }
+
+// Flexbox §9.9.3. The preferred main size and the content both contribute.
+// An unavailable flex direction bounds the contribution at the flex base.
+fn main_contribution(content: f32, preferred: Option<f32>, base: f32, limits: (f32, f32), t: &ComputedValues) -> f32 {
+    let mut size = content.max(preferred.unwrap_or(content));
+    if t.flex_grow == 0. {
+        size = size.min(base);
+    }
+    if t.flex_shrink == 0. {
+        size = size.max(base);
+    }
+    clamp(size, limits.0, limits.1)
+}
+
 fn remaining(items: &[Item], size: f32) -> f32 {
     size - items
         .iter()
@@ -586,6 +628,21 @@ impl Layout<'_> {
         Some((usize::from(last), offset))
     }
 
+    // Flexbox §§4.1, 6. Absolutely positioned children contribute no
+    // flex items. Reserve the empty editor's caret line in the block
+    // axis (Writing Modes §7.2), independent of the flex direction.
+    pub(super) fn empty_flex_line(&mut self, b: &crate::LayoutBox) -> Option<f32> {
+        if !b.style.editable
+            || b.children
+                .iter()
+                .any(|&c| !self.tree.get(c).style.position.is_absolute())
+        {
+            return None;
+        }
+        let (above, below) = self.line_parts(&b.style);
+        Some(above + below)
+    }
+
     pub(super) fn intrinsic_flex_height(&self, id: BoxId) -> Option<f32> {
         if let Some(&Some(h)) = self.intrinsic_row_heights.get(&id) {
             return Some(h);
@@ -603,8 +660,35 @@ impl Layout<'_> {
         };
         // §9.8: only a single line with definite cross size can supply
         // a stretch height before the main sizes have been resolved.
-        let stretch = horizontal_main(s) && s.flex_wrap == W::Nowrap && matches!(align, A::Stretch | A::Normal);
-        self.item_intrinsic_widths(id, height, stretch)
+        let stretch = horizontal_main(s) && s.used_flex_wrap() == W::Nowrap && matches!(align, A::Stretch | A::Normal);
+        let (min, max) = self.item_intrinsic_widths(id, height, stretch);
+        if !horizontal_main(s) {
+            return (min, max);
+        }
+        let (p, e) = self.table_edges(id, 0.);
+        let edge = p.horizontal() + e.horizontal();
+        let outer = edge + margins_auto_zero(t, 0.).horizontal();
+        let preferred = resolve_size(t.width, None).map(|w| content_size(w, t, edge) + outer);
+        let (small, large) = if preferred.is_some() && !matches!(self.tree.get(id).kind, BoxKind::Replaced(_)) {
+            let (small, large) = self.intrinsic_widths(id);
+            (small + outer, large + outer)
+        } else {
+            (min, max)
+        };
+        let basis = if t.flex_basis.is_auto() { t.width } else { t.flex_basis };
+        let base = resolve_flex_basis(basis, None, t, edge, outer - edge).map(|w| w + outer);
+        let upper = content_size(resolve_max(t.max_width, None), t, edge) + outer;
+        let floor = resolve_size(t.min_width, None).map_or(outer, |w| content_size(w, t, edge) + outer);
+        let lower = if t.min_width.is_auto() && !t.is_scroll_container() {
+            small.min(preferred.unwrap_or(f32::INFINITY)).min(upper).max(floor)
+        } else {
+            floor
+        };
+        // §9.2: a content-dependent flex base is measured under the same
+        // intrinsic constraint as its container.
+        let min = main_contribution(small, preferred, base.unwrap_or(small), (lower, upper), t);
+        let max = main_contribution(large, preferred, base.unwrap_or(large), (lower, upper), t);
+        (min, max)
     }
 
     // Flexbox 1 §§5.1, 9.9.2. A vertical row has the same physical axes
@@ -615,7 +699,7 @@ impl Layout<'_> {
         let tree = self.tree;
         let b = tree.get(id);
         let s = &b.style;
-        if s.flex_direction.row() && s.flex_wrap == W::Nowrap {
+        if s.flex_direction.row() && s.used_flex_wrap() == W::Nowrap {
             return single;
         }
         let (p, e) = self.table_edges(id, 0.);
@@ -639,11 +723,12 @@ impl Layout<'_> {
                 single.1 = single.1.max(w);
             }
         }
-        if s.flex_wrap == W::Nowrap || b.children.len() < 2 {
+        if s.used_flex_wrap() == W::Nowrap || b.children.len() < 2 {
             return single;
         }
+        let fit_inline = basis.is_none() && fit_orthogonal_inline(s);
         let limit = basis.unwrap_or(upper.max(lower));
-        if !limit.is_finite() && !balances_unconstrained(s) {
+        if !limit.is_finite() && !balances_unconstrained(s) && !fit_inline {
             return single;
         }
         let mut items = Vec::new();
@@ -669,7 +754,7 @@ impl Layout<'_> {
                 // breaks before summing the widths of the individual columns.
                 let inner = (width - p.horizontal() - e.horizontal() - margin.horizontal()).max(0.);
                 let cb = ContainingBlock { width, height: basis };
-                self.flex_item(child, cb, Some(inner), None, true, None)
+                self.flex_item(child, FlexSpace::new(cb, s), Some(inner), None, true, None)
                     .0
                     .content
                     .height
@@ -684,6 +769,15 @@ impl Layout<'_> {
         }
         items.sort_by_key(|item| item.0);
         let (gap, gutter) = axis_gaps(s, basis, None);
+        let (limit, gap) = if fit_inline {
+            let sizes = items.iter().map(|item| item.1);
+            let max_content = sizes.clone().sum::<f32>() + gaps(gap, items.len());
+            let min_content = sizes.fold(0., f32::max);
+            let limit = clamp(clamp(self.viewport_height, min_content, max_content), lower, upper);
+            (limit, axis_gaps(s, Some(limit), None).0)
+        } else {
+            (limit, gap)
+        };
         let breaks = balanced_breaks(s, items.iter().map(|item| item.1), limit, gap);
         let mut total = (0., 0.);
         let mut widest = (0_f32, 0_f32);
@@ -735,20 +829,26 @@ impl Layout<'_> {
     fn flex_item(
         &mut self,
         id: BoxId,
-        cb: ContainingBlock,
+        space: FlexSpace,
         width: Option<f32>,
         height: Option<f32>,
         column: bool,
         stretch_basis: Option<f32>,
     ) -> (BoxFragment, Rc<ItemCost>) {
+        let FlexSpace { cb, edge_basis } = space;
         let t = &self.tree.get(id).style;
-        let indefinite = column && cb.height.is_none() && indefinite_column_item(t);
+        // Flexbox §9.7 gives the grid its used target size. Grid §12.1 uses
+        // that size for the final track layout, including free space for
+        // alignment, even when the flex basis was measured as indefinite.
+        let grid_with_target = height.is_some() && self.tree.get(id).uses_grid_layout();
+        let indefinite = column && cb.height.is_none() && indefinite_column_item(t) && !grid_with_target;
         let key = Constraints {
             indefinite,
             stretch_basis: stretch_basis.map(f32::to_bits),
             id,
             basis: cb.width.to_bits(),
             block_basis: cb.height.map(f32::to_bits),
+            edge_basis: edge_basis.to_bits(),
             width: width.map(f32::to_bits),
             height: height.map(f32::to_bits),
         };
@@ -770,7 +870,7 @@ impl Layout<'_> {
                 if matches!(item.kind, BoxKind::Replaced(_)) || item.style.aspect_ratio.is_none() {
                     return None;
                 }
-                let (padding, border) = layout.table_edges(id, cb.width);
+                let (padding, border) = layout.table_edges(id, edge_basis);
                 if let Some(height) = height {
                     if !item.style.width.is_auto() {
                         return None;
@@ -790,7 +890,7 @@ impl Layout<'_> {
                 }
                 layout.ratio_width_with_minimum(id, &item.style, cb, padding, border)
             });
-            layout.sized_atomic(id, cb, width, height, basis)
+            layout.sized_atomic_with_margin_basis(id, cb, width, height, basis, edge_basis)
         });
         let f = (fragment, Rc::new(self.budget.end_measurement(saved)));
         self.flex_items.insert(key, f.clone());
@@ -800,7 +900,7 @@ impl Layout<'_> {
     // Table layout adds captions outside the specified grid height. Use
     // the actual caption margin boxes at the item's resolved width, so
     // wrapping inside a caption also participates in flex sizing.
-    fn flex_captions(&mut self, id: BoxId, cb: ContainingBlock, width: f32, column: bool) -> f32 {
+    fn flex_captions(&mut self, id: BoxId, space: FlexSpace, width: f32, column: bool) -> f32 {
         let table = self.tree.get(id);
         if !matches!(table.style.display, Display::Table | Display::InlineTable)
             || !table
@@ -810,7 +910,7 @@ impl Layout<'_> {
         {
             return 0.;
         }
-        let (f, _) = self.flex_item(id, cb, Some(width), None, column, None);
+        let (f, _) = self.flex_item(id, space, Some(width), None, column, None);
         f.children
             .iter()
             .filter_map(|child| match child {
@@ -830,6 +930,8 @@ impl Layout<'_> {
         stretch_basis: bool,
     ) -> Flow {
         let s = &b.style;
+        let space = FlexSpace::new(cb, s);
+        let edge_basis = space.edge_basis;
         // In the sizing and placement code "row" means a physical horizontal line.
         let row = horizontal_main(s);
         let inline_main = s.flex_direction.row();
@@ -838,10 +940,11 @@ impl Layout<'_> {
             a => a,
         };
         let reverse = matches!(s.flex_direction, D::RowReverse | D::ColumnReverse);
-        let wrap = s.flex_wrap != W::Nowrap;
+        let used_wrap = s.used_flex_wrap();
+        let wrap = used_wrap != W::Nowrap;
         let natural_height = ratio_minimum || stretch_basis;
         let measure_wrapped_min = ratio_minimum && !row && wrap;
-        let wrap_rev = matches!(s.flex_wrap, W::WrapReverse | W::BalanceReverse);
+        let wrap_rev = matches!(used_wrap, W::WrapReverse | W::BalanceReverse);
         let inline_flip = inline_reversed(s);
         let block_flip = block_reversed(s);
         let flip = reverse ^ if inline_main { inline_flip } else { block_flip };
@@ -850,7 +953,25 @@ impl Layout<'_> {
         let central = matches!(s.writing_mode, WritingMode::VerticalLr | WritingMode::VerticalRl)
             && s.text_orientation != TextOrientation::Sideways;
         let basis = if row { Some(cb.width) } else { cb.height };
-        let (gap, cgap) = axis_gaps(s, basis, if row { cb.height } else { Some(cb.width) });
+        // Align §8.3. An intrinsic logical block size in an orthogonal
+        // flex box includes the fixed parts of gaps only. Its inline size
+        // is fit-content (Writing Modes §7.3) and can resolve inline gaps.
+        let block_basis = (!matches!(s.width, ComputedLengthOrAuto::Intrinsic(_))
+            || s.writing_mode == WritingMode::HorizontalTb)
+            .then_some(cb.width);
+        let gap_main = if row { block_basis } else { basis };
+        let gap_cross = if row { cb.height } else { block_basis };
+        let (gap, cgap) = axis_gaps(s, gap_main, gap_cross);
+        let fit_inline = !row && wrap && basis.is_none() && fit_orthogonal_inline(s);
+        let intrinsic_main = match s.height {
+            ComputedLengthOrAuto::Intrinsic(kind @ (IntrinsicWidth::MinContent | IntrinsicWidth::MaxContent))
+                if !row && basis.is_none() =>
+            {
+                Some(kind)
+            }
+            _ => None,
+        };
+        let mut intrinsic_sum = 0_f32;
         // Section 9.2. Collect bases before distributing any free space.
         let mut items = Vec::new();
         let mut wrapped_min = 0_f32;
@@ -889,8 +1010,8 @@ impl Layout<'_> {
                 continue;
             }
             collapse |= t.visibility == Visibility::Collapse;
-            let m = margins_auto_zero(t, cb.width);
-            let (p, e) = self.table_edges(id, cb.width);
+            let m = margins_auto_zero(t, edge_basis);
+            let (p, e) = self.table_edges(id, edge_basis);
             let dx = p.horizontal() + e.horizontal();
             let dy = p.vertical() + e.vertical();
             let (pref, min, max, edge, margin) = if row {
@@ -959,6 +1080,7 @@ impl Layout<'_> {
             let (small, large) = if definite.is_some()
                 && !grid_minimum
                 && (!measure_wrapped_min || specified.is_some())
+                && intrinsic_main.is_none()
                 && (!automatic || redundant)
                 && !matches!(min, ComputedLengthOrAuto::Intrinsic(_))
                 && !matches!(max, ComputedLengthOrNone::Intrinsic(_))
@@ -1011,8 +1133,10 @@ impl Layout<'_> {
             } else if column_flow {
                 self.vertical_inline_sizes(id)
             } else {
-                let width = cross
-                    .unwrap_or_else(|| self.shrink_to_fit(id, line_space.unwrap_or(cb.width) - dx - m.horizontal()));
+                let outer = dx + m.horizontal();
+                let width = cross.unwrap_or_else(|| {
+                    self.preferred_width(id, cb.width, line_space.unwrap_or(cb.width) - outer, outer)
+                });
                 let width = clamp(
                     width,
                     resolve_size(t.min_width, Some(cb.width)).map_or(0., |x| content_size(x, t, dx)),
@@ -1056,7 +1180,10 @@ impl Layout<'_> {
                         break;
                     }
                     let h = if atomic {
-                        self.flex_item(id, cb, Some(width), None, true, None).0.content.height
+                        self.flex_item(id, space, Some(width), None, true, None)
+                            .0
+                            .content
+                            .height
                     } else {
                         let saved = self.budget.begin_measurement();
                         // Measure the grid without the table height constraints.
@@ -1077,7 +1204,7 @@ impl Layout<'_> {
                     h
                 };
                 // Captions occupy space but do not grow or shrink with the grid.
-                captions = self.flex_captions(id, cb, width, true);
+                captions = self.flex_captions(id, space, width, true);
                 let grid = (h - captions).max(0.);
                 (grid, grid)
             };
@@ -1086,12 +1213,15 @@ impl Layout<'_> {
                 IntrinsicWidth::MaxContent => large,
                 IntrinsicWidth::FitContent => clamp(basis.unwrap_or(large) - edge - margin, small, large),
             };
-            let base = definite.or(transfer).unwrap_or(match basis_value {
-                ComputedLengthOrAuto::Intrinsic(kind) => intrinsic(kind),
+            let base = match basis_value {
+                // Flexbox §9.2 and Sizing 4 §3.2. The fit-content argument
+                // replaces available space. The ratio shortcut is for a
+                // content basis, so it cannot replace this preferred size.
                 ComputedLengthOrAuto::FitContent(room) => resolve_size(ComputedLengthOrAuto::Length(room), basis)
                     .map_or(large, |room| clamp(room - edge - margin, small, large)),
-                _ => large,
-            });
+                ComputedLengthOrAuto::Intrinsic(kind) => definite.or(transfer).unwrap_or_else(|| intrinsic(kind)),
+                _ => definite.or(transfer).unwrap_or(large),
+            };
             let max = match max {
                 ComputedLengthOrNone::Intrinsic(v) => intrinsic(v),
                 _ => content_size(resolve_max(max, basis), t, edge),
@@ -1109,6 +1239,21 @@ impl Layout<'_> {
                 floor
             };
             let min = if grid_minimum { min.max(small) } else { min };
+            if let Some(kind) = intrinsic_main
+                && t.visibility != Visibility::Collapse
+            {
+                // Flexbox §9.9.1. An intrinsic main size comes from the
+                // contributions, not the hypothetical sizes used for auto.
+                let content = intrinsic(kind);
+                let constraint_base = if basis_value.is_auto() { content } else { base };
+                let outer =
+                    main_contribution(content, specified, constraint_base, (min, max), t) + edge + margin + captions;
+                if wrap && kind == IntrinsicWidth::MinContent {
+                    intrinsic_sum = intrinsic_sum.max(outer);
+                } else {
+                    intrinsic_sum += outer;
+                }
+            }
             if measure_wrapped_min {
                 // Flexbox §9.9.1.3. Each item can occupy its own line.
                 if t.visibility != Visibility::Collapse {
@@ -1176,10 +1321,23 @@ impl Layout<'_> {
             } else {
                 let natural = if measure_wrapped_min {
                     wrapped_min
+                } else if let Some(kind) = intrinsic_main {
+                    if wrap && kind == IntrinsicWidth::MinContent {
+                        intrinsic_sum
+                    } else {
+                        intrinsic_sum + gaps(gap, visible(&items))
+                    }
                 } else {
                     items.iter().map(|i| i.hypothetical() + i.extra).sum::<f32>() + gaps(gap, visible(&items))
                 };
                 clamp(natural, basis.unwrap_or(lower), upper)
+            };
+            let gap = if fit_inline {
+                let min_content = items.iter().map(|i| i.hypothetical() + i.extra).fold(0., f32::max);
+                main = clamp(clamp(self.viewport_height, min_content, main), lower, upper);
+                axis_gaps(s, Some(main), None).0
+            } else {
+                gap
             };
             // Section 9.3. Wrap using hypothetical outer sizes, before flexing.
             let breaks = if pass == 0 {
@@ -1218,7 +1376,7 @@ impl Layout<'_> {
             lines.push(line);
             // max-height limits line collection. An auto-height column
             // packs against the tallest collected line, including gaps.
-            if !row && wrap && basis.is_none() && lines.len() > 1 {
+            if !row && wrap && basis.is_none() && !fit_inline && lines.len() > 1 {
                 main = clamp(longest.max(used), lower, upper);
             }
             for l in &mut lines {
@@ -1234,17 +1392,17 @@ impl Layout<'_> {
                 for i in slice.iter_mut() {
                     if i.strut.is_none() {
                         let t = &tree.get(i.id).style;
-                        let margin = margins_auto_zero(t, cb.width);
-                        let (p, e) = self.table_edges(i.id, cb.width);
+                        let margin = margins_auto_zero(t, edge_basis);
                         let stretch = !wrap && matches!(i.align, A::Stretch | A::Normal) && !i.auto[2] && !i.auto[3];
                         // A definite single line can stretch on the first layout. This
                         // also avoids a second subtree traversal at each nesting level.
+                        let (p, e) = self.table_edges(i.id, edge_basis);
                         let dx = p.horizontal() + e.horizontal();
                         let dy = p.vertical() + e.vertical();
                         let (width, height) = if row {
                             let h = if !natural_height && t.height.is_auto() {
                                 cb.height.filter(|_| stretch).map(|h| {
-                                    let captions = self.flex_captions(i.id, cb, i.target, false);
+                                    let captions = self.flex_captions(i.id, space, i.target, false);
                                     (h - margin.vertical() - dy - captions).max(0.)
                                 })
                             } else {
@@ -1278,9 +1436,17 @@ impl Layout<'_> {
                         // stretch size while still measuring natural content.
                         let stretch_basis = (natural_height && row && stretch && t.height.is_auto())
                             .then(|| (cb.height.unwrap() - margin.vertical() - dy).max(0.));
-                        let (f, cost) = self.flex_item(i.id, cb, width, height, !row, stretch_basis);
+                        let (f, cost) = self.flex_item(i.id, space, width, height, !row, stretch_basis);
                         if !i.auto[2] && !i.auto[3] {
-                            i.baseline = self.item_baseline(&f, row, i.align, central);
+                            i.baseline = self.item_baseline(&f, row, i.align, central).map(|(group, offset)| {
+                                // CSS Align 3 §9.2: vertical lines share the
+                                // edge their block flow and preference face,
+                                // independent of the order along the main axis.
+                                let opposite = !row
+                                    && t.writing_mode != WritingMode::HorizontalTb
+                                    && block_reversed(t) != cross_reversed;
+                                (group ^ usize::from(opposite), offset)
+                            });
                         }
                         i.fragment = Some((f, cost));
                     }
@@ -1302,22 +1468,37 @@ impl Layout<'_> {
             let free = cross - natural;
             let stretch = matches!(s.align_content, A::Stretch | A::Normal) && free > 0.;
             let count = lines.len();
-            let (mut offset, between) = if wrap {
+            let (offset, between) = if wrap {
                 distribute(s.align_content, free, count, wrap_rev, cross_flip)
             } else {
                 (0., 0.)
             };
+            // Give each remaining line its share of leftover stretch, in f64,
+            // so reverse placement still meets the far cross edge.
+            let mut leftover = if stretch { f64::from(free) } else { 0. };
+            let mut remaining_lines = count;
+            let mut packed = 0_f64;
             'lines: for (line_index, l) in lines.into_iter().enumerate() {
-                // Keep distributed space out of the running sums. Fractional
-                // gaps otherwise accumulate rounding error along both axes.
-                let line_offset = offset + line_index as f32 * between;
-                let extent = if !wrap {
-                    cross
-                } else if stretch {
-                    l.cross + free / count as f32
+                let extra = if stretch && remaining_lines > 0 {
+                    let share = leftover / remaining_lines as f64;
+                    leftover -= share;
+                    remaining_lines -= 1;
+                    share
                 } else {
-                    l.cross
+                    0.
                 };
+                let line_offset = f64::from(offset) + line_index as f64 * f64::from(between) + packed;
+                let extent = if !wrap {
+                    f64::from(cross)
+                } else if stretch && line_index + 1 == count {
+                    // Close on the remaining edge so reverse placement has no leftover.
+                    (f64::from(cross) - line_offset).max(f64::from(l.cross))
+                } else {
+                    f64::from(l.cross) + extra
+                };
+                packed += extent + f64::from(cgap);
+                let line_offset = line_offset as f32;
+                let extent = extent as f32;
                 let slice = &mut items[l.start..l.end];
                 if collapse && pass == 0 {
                     if !slice
@@ -1348,8 +1529,11 @@ impl Layout<'_> {
                     .map(|i| usize::from(i.auto[0]) + usize::from(i.auto[1]))
                     .sum::<usize>();
                 let share = free.max(0.) / autos.max(1) as f32;
-                let (mut cursor, space) =
+                let (cursor, between_items) =
                     distribute(justify, free - share * autos as f32, visible(slice), reverse, flip);
+                let mut cursor = f64::from(cursor);
+                let between_items = f64::from(between_items);
+                let share = f64::from(share);
                 let first_child = children.len();
                 for (index, i) in slice.iter_mut().filter(|i| i.strut.is_none()).enumerate() {
                     let (mut f, mut cost) = i.fragment.take().unwrap();
@@ -1370,7 +1554,7 @@ impl Layout<'_> {
                     {
                         let width = self.shrink_to_fit(i.id, extent - outer + f.content.width);
                         if width > f.content.width && self.budget.take(1, 0) {
-                            (f, cost) = self.flex_item(i.id, cb, Some(width), Some(i.target), true, None);
+                            (f, cost) = self.flex_item(i.id, space, Some(width), Some(i.target), true, None);
                             outer = f.margin_box().width;
                         }
                     }
@@ -1413,12 +1597,12 @@ impl Layout<'_> {
                             && self.budget.take(1, 0)
                         {
                             let (w, h) = if row {
-                                let captions = self.flex_captions(i.id, cb, i.target, false);
+                                let captions = self.flex_captions(i.id, space, i.target, false);
                                 (i.target, (target - captions).max(0.))
                             } else {
                                 (target, i.target)
                             };
-                            (f, cost) = self.flex_item(i.id, cb, Some(w), Some(h), !row, None);
+                            (f, cost) = self.flex_item(i.id, space, Some(w), Some(h), !row, None);
                             outer = if row {
                                 f.margin_box().height
                             } else {
@@ -1429,7 +1613,13 @@ impl Layout<'_> {
                     } else if let Some((k, position)) = i.baseline {
                         let (above, below) = l.baselines[k].unwrap();
                         let from_end = if row && !inline_main { inline_flip } else { cross_flip };
-                        let baseline = if (k == 1) ^ from_end { extent - below } else { above };
+                        let end = if !row && above + below > extent {
+                            // Baseline fallback is safe for the group (§4.2).
+                            cross_reversed
+                        } else {
+                            (k == 1) ^ from_end
+                        };
+                        let baseline = if end { extent - below } else { above };
                         reflect(baseline - position, extent, outer, cross_flip)
                     } else {
                         distribute(i.align, extent - outer, 1, wrap_rev, cross_flip).0
@@ -1445,11 +1635,16 @@ impl Layout<'_> {
                     if i.auto[0] {
                         cursor += share
                     }
-                    let x = reflect(cursor + index as f32 * space, main, i.target + i.extra, flip);
+                    let x = reflect(
+                        (cursor + index as f64 * between_items) as f32,
+                        main,
+                        i.target + i.extra,
+                        flip,
+                    );
                     let y = reflect(line_offset + shift, cross, outer, cross_flip);
                     f.content.x += if row { x } else { y };
                     f.content.y += if row { y } else { x };
-                    cursor += i.target + i.extra + gap;
+                    cursor += f64::from(i.target + i.extra + gap);
                     if i.auto[1] {
                         cursor += share
                     }
@@ -1466,8 +1661,13 @@ impl Layout<'_> {
                         }
                     }
                 }
-                offset += extent + cgap;
             }
+        }
+        if s.writing_mode == WritingMode::HorizontalTb
+            && cb.height.is_none()
+            && let Some(line) = self.empty_flex_line(b)
+        {
+            height = clamp(line, lower, upper);
         }
         for (id, align) in absolute {
             use crate::fragment::FlexStaticAxis;

@@ -1,7 +1,11 @@
 //! Display-list coordinates are CSS pixels. Prepared geometry and clip bounds are in
 //! device pixels relative to the visible window. Cropped layer origins use that same space.
 use lhtml_display_list::{Color, DisplayList, FormatVersion, ImageIndex, ValidationError};
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::HashMap,
+    fmt,
+    time::{Duration, Instant},
+};
 use xiu_glyphs::{CacheError, GlyphCache, Kind, SharedDevice};
 
 use crate::{
@@ -11,9 +15,14 @@ use crate::{
 };
 mod encode;
 mod frame;
+mod index;
 pub use frame::page_strikes;
 pub use frame::{Stuck, stuck};
+pub use index::Index;
 mod offscreen;
+mod pictures;
+#[cfg(test)]
+mod tests;
 
 /// RGBA8 rows from the upper left, tightly packed, straight alpha in sRGB space.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +34,16 @@ pub struct Rgba8Image {
 
 /// The caller decodes images. Each referenced index is requested at most once per draw.
 pub trait ImageSource {
+    /// An image already uploaded by this drawer. It still counts against the frame budget.
+    fn uploaded(&self, _index: ImageIndex) -> Option<&wgpu::TextureView> {
+        None
+    }
+
+    /// A name for the pixels of an image, which no other pixels ever get. With one, a drawer uploads them once.
+    fn name(&self, _index: ImageIndex) -> Option<u64> {
+        None
+    }
+
     fn image(&mut self, index: ImageIndex) -> Option<Rgba8Image>;
 }
 
@@ -78,10 +97,28 @@ pub struct Skipped {
     pub image_limit: usize,
 }
 
+/// Where the processor's time for a draw went.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Spent {
+    /// Looking for faults in the list.
+    pub check: Duration,
+    /// Finding the glyphs in the atlas, before anything is drawn.
+    pub pin: Duration,
+    /// Walking the list: shapes, clips, layers and new glyphs, without the pictures.
+    pub prepare: Duration,
+    /// Getting the pictures and uploading them.
+    pub pictures: Duration,
+    /// Recording the passes, with their uploads.
+    pub encode: Duration,
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct DrawReport {
+    pub spent: Spent,
     /// GPU draw calls, including mask generation and layer composites.
     pub draws: usize,
+    /// Render passes, those for the masks and layers among them.
+    pub passes: usize,
     /// Atlas binding runs emitted by the page text pipeline.
     pub batches: usize,
     /// Nonempty groups composited, for their opacity or the polygon that cuts them.
@@ -153,6 +190,12 @@ pub struct Drawer {
     geometry: HashMap<wgpu::TextureFormat, Geometry>,
     text: HashMap<wgpu::TextureFormat, Text>,
     atlas: Option<wgpu::TextureView>,
+    pictures: pictures::Pictures,
+    /// The masks and layers of the last frame alone, for one that needs the same sizes.
+    surfaces: Vec<wgpu::TextureView>,
+    /// Each clip has a mask of the whole window, and its own scissor, for a comparison.
+    #[cfg(test)]
+    plain: bool,
 }
 
 impl Drawer {
@@ -163,7 +206,18 @@ impl Drawer {
             geometry: HashMap::new(),
             text: HashMap::new(),
             atlas: None,
+            pictures: pictures::Pictures::default(),
+            surfaces: Vec::new(),
+            #[cfg(test)]
+            plain: false,
         }
+    }
+
+    fn plain(&self) -> bool {
+        #[cfg(test)]
+        return self.plain;
+        #[cfg(not(test))]
+        false
     }
 
     /// Validate, pin existing glyphs, prepare missing resources, then record in list order.
@@ -177,7 +231,28 @@ impl Drawer {
         images: &mut dyn ImageSource,
         target: Target<'_>,
     ) -> Result<DrawReport, DrawError> {
-        check_list(list)?;
+        self.draw_near(list, None, scale, cache, rasterizer, images, target)
+    }
+
+    /// The same picture as from `draw`. With an index made from this very list at this scale, only what is near the
+    /// window costs time. Counts in the report are then of that alone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_near(
+        &mut self,
+        list: &DisplayList,
+        index: Option<&Index>,
+        scale: f32,
+        cache: &mut GlyphCache,
+        rasterizer: &mut dyn PageRasterizer,
+        images: &mut dyn ImageSource,
+        target: Target<'_>,
+    ) -> Result<DrawReport, DrawError> {
+        let start = Instant::now();
+        let index = index.filter(|index| index.fits(list, scale));
+        if index.is_none() {
+            check_list(list)?;
+        }
+        let check = start.elapsed();
         Self::check_size(scale, target.size)?;
         if target.size.iter().any(|&side| side > self.side_limit()) {
             return Err(DrawError::TargetTooLarge);
@@ -194,6 +269,7 @@ impl Drawer {
         let root = crate::geometry::Affine::root(scale, target.origin, [viewport.x, viewport.y]);
         let mut frame = self.prepare(
             list,
+            index,
             scale,
             cache,
             rasterizer,
@@ -203,9 +279,27 @@ impl Drawer {
             root,
             target.origin,
         )?;
+        frame.report.spent.check = check;
+        let start = Instant::now();
         frame.budget(viewport)?;
         self.encode(&mut frame, cache, target, viewport);
+        frame.report.spent.encode = start.elapsed();
         Ok(frame.report)
+    }
+
+    /// A short list over what was just drawn, such as a scroll bar. It has no letters and no pictures.
+    pub fn draw_over(
+        &mut self,
+        list: &DisplayList,
+        scale: f32,
+        cache: &mut GlyphCache,
+        target: Target<'_>,
+    ) -> Result<DrawReport, DrawError> {
+        // The next frame of the page needs them again.
+        let surfaces = std::mem::take(&mut self.surfaces);
+        let report = self.draw(list, scale, cache, &mut (), &mut (), target);
+        self.surfaces = surfaces;
+        report
     }
 
     // One document preparation, even when readback needs several attachments.
@@ -213,6 +307,7 @@ impl Drawer {
     fn prepare(
         &mut self,
         list: &DisplayList,
+        index: Option<&Index>,
         scale: f32,
         cache: &mut GlyphCache,
         rasterizer: &mut dyn PageRasterizer,
@@ -227,10 +322,25 @@ impl Drawer {
             self.atlas = Some(atlas.clone());
             self.text.clear();
         }
-        let pinned = frame::pin(&self.device, cache, list, rasterizer, root, origin, scale)?;
-        frame::Frame::prepare(
-            self, list, cache, rasterizer, images, viewport, underlay, root, origin, pinned,
-        )
+        let start = Instant::now();
+        let walk = || index::Walk::new(list, index, root, origin, viewport);
+        let pinned = frame::pin(&self.device, cache, list, walk(), rasterizer, scale)?;
+        let pin = start.elapsed();
+        let mut frame = frame::Frame::prepare(
+            self,
+            list,
+            walk(),
+            cache,
+            rasterizer,
+            images,
+            viewport,
+            underlay,
+            pinned,
+        )?;
+        let spent = &mut frame.report.spent;
+        spent.pin = pin;
+        spent.prepare = start.elapsed() - pin - spent.pictures;
+        Ok(frame)
     }
 
     fn side_limit(&self) -> u32 {
@@ -255,6 +365,11 @@ impl Drawer {
             .entry(format)
             .or_insert_with(|| Geometry::new(&self.device, format))
     }
+}
+
+/// Of a picture with four bytes for a pixel.
+fn texture_bytes(texture: &wgpu::Texture) -> u64 {
+    u64::from(texture.width()) * u64::from(texture.height()) * 4
 }
 
 fn texture(

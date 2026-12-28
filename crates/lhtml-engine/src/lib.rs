@@ -173,6 +173,9 @@ pub struct Viewport {
     /// Lay out at the size the document's `<meta name="viewport">` asks for (a mobile
     /// host), not at this size; off by default, as desktop browsers ignore the tag.
     pub honor_viewport_meta: bool,
+    /// Boxes that scroll show no scroll bar, for a picture of the page that is compared with
+    /// another (browsers have `--hide-scrollbars` for it); off by default.
+    pub hide_scroll_bars: bool,
 }
 
 impl Viewport {
@@ -186,6 +189,7 @@ impl Viewport {
             input: InputDevices::default(),
             reduced_motion: false,
             honor_viewport_meta: false,
+            hide_scroll_bars: false,
         }
     }
 
@@ -206,7 +210,8 @@ impl Viewport {
 /// than the image, border colours and radii, object fit, opacity and visibility.
 fn paints_only(old: &lhtml_css::ComputedValues, new: &lhtml_css::ComputedValues) -> bool {
     use lhtml_css::LonghandId as L;
-    const PAINT: [L; 17] = [
+    const PAINT: [L; 18] = [
+        L::ScrollbarColor,
         L::Color,
         L::BackgroundColor,
         L::BackgroundPosition,
@@ -374,6 +379,8 @@ pub struct DocumentSession {
     states: lhtml_css::ElementStates,
     /// Which of them the rules in effect use, as of the last styling.
     state_use: lhtml_css::StateUse,
+    /// The elements for which the pointer matters to a rule.
+    state_subjects: lhtml_css::StateSubjects,
     /// The branches whose boxes are still those of the page before the last change, empty for
     /// all of it; `None` when the page is laid out ([`Engine::update_styles`]).
     unlaid: Option<Vec<NodeId>>,
@@ -463,6 +470,7 @@ impl DocumentSession {
                 truncated: false,
                 root: None,
                 viewport: lhtml_layout::Size::default(),
+                scroll_bars_hidden: false,
                 scrollable: lhtml_layout::Size::default(),
                 page_scroll: (0., 0.),
                 canvas_background: lhtml_css::Rgba::TRANSPARENT,
@@ -477,6 +485,7 @@ impl DocumentSession {
             },
             states: Default::default(),
             state_use: Default::default(),
+            state_subjects: Default::default(),
             restyled: 0,
             laid_out: false,
             unlaid: None,
@@ -498,6 +507,13 @@ impl DocumentSession {
     /// Hover, active and focus as the session's input last set them.
     pub fn states(&self) -> lhtml_css::ElementStates {
         self.states.clone()
+    }
+
+    /// What was typed into this password field. Only for a program that asks for a password on a page that it wrote
+    /// itself: [`Session::reading_order`] never has it.
+    pub fn password(&self, field: NodeId) -> Option<&str> {
+        let control = self.elements.forms.controls.get(&field)?;
+        matches!(control.kind, elements::forms::Kind::Text { password: true, .. }).then_some(control.value.as_str())
     }
 
     /// How many elements the last update restyled (0 when an input changed nothing a
@@ -867,7 +883,13 @@ impl<T: TextSystem + Send> Engine<T> {
                 session.animation_ms,
             );
         }
-        let changed = states::dirty(&session.document, session.state_use, &before, &session.states);
+        let changed = states::dirty(
+            &session.document,
+            session.state_use,
+            &session.state_subjects,
+            &before,
+            &session.states,
+        );
         if changed.is_empty() {
             if session.fade.is_some() && session.states.target != before.target {
                 on_engine_stack(|| self.paint_session(session));
@@ -1245,7 +1267,13 @@ impl<T: TextSystem + Send> Engine<T> {
         if event.finite() {
             states::track(session, event, focus);
         }
-        let mut changed = states::dirty(&session.document, session.state_use, &before, &session.states);
+        let mut changed = states::dirty(
+            &session.document,
+            session.state_use,
+            &session.state_subjects,
+            &before,
+            &session.states,
+        );
         // Only ellipsized editors need new line fragments when focus changes.
         let mut editing_changed = false;
         if before.focus != session.states.focus {
@@ -1421,7 +1449,12 @@ impl<T: TextSystem + Send> Engine<T> {
                     // the canvas takes the root's or body's background; a first letter
                     // is its own box
                     (Some(a), Some(b))
-                        if !canvas.contains(&Some(*n)) && !s.has_first_letter(*n) && paints_only(a, b) =>
+                        if !canvas.contains(&Some(*n))
+                            && !s.has_first_letter(*n)
+                            && paints_only(a, b)
+                            // an inline SVG is a picture that has its `currentColor` in it
+                            && (a.color == b.color
+                                || doc.element(*n).is_none_or(|e| e.name.ns != lhtml_dom::Namespace::Svg)) =>
                     {
                         swaps.insert(Arc::as_ptr(a), b.clone());
                     }
@@ -1429,8 +1462,8 @@ impl<T: TextSystem + Send> Engine<T> {
                 }
             }
         }
-        // a zoomed tree holds scaled copies of the styles: none swaps by identity
-        if !paint_only || session.boxes.zoomed() {
+        // a zoomed tree and fitted text hold scaled copies of the styles: none swaps by identity
+        if !paint_only || session.boxes.zoomed() || session.boxes.fits_text() {
             // the same elements again, with their boxes
             session.restyled = 0;
             return self.update_layout(session, changed);
@@ -1514,7 +1547,7 @@ impl<T: TextSystem + Send> Engine<T> {
     /// them. The answer is what was styled.
     fn style(&mut self, session: &mut DocumentSession, changed: &[NodeId]) -> Vec<NodeId> {
         let stylist = self.stylist(session);
-        session.state_use = stylist.state_use();
+        (session.state_use, session.state_subjects) = stylist.state_use();
         session.absent = None;
         // An ancestor or sibling may match differently even when the host
         // changed just one control. Rebuild layout too, so no stale fragments
@@ -1612,6 +1645,7 @@ impl<T: TextSystem + Send> Engine<T> {
         session.page_scroll.0 = session.page_scroll.0.min(range.width);
         session.page_scroll.1 = session.page_scroll.1.min(range.height);
         session.fragments.page_scroll = session.page_scroll;
+        session.fragments.scroll_bars_hidden = session.host_viewport.hide_scroll_bars;
         session.geometry = Default::default();
         session.reading = Default::default();
         let mut animated = Self::animate(session);

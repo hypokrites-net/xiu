@@ -2,7 +2,7 @@
 //! binaries: it builds nothing, downloads nothing and starts nothing. `docs/RELEASE.md` describes the
 //! folders and the steps.
 //!
-//! - `version`: the public build MAJOR.MINOR.SUB.REVISION and the Cargo version it belongs to.
+//! - `version`: which builds are packaged, and the Cargo version a build belongs to.
 //! - `pins`, `licence`, `notices`, `texts`: the pinned revisions, the licence rule and the notices, with the
 //!   `texts` that no package brings along.
 //! - `manifest`, `verify`: the list of the shipped files, and a folder held against it.
@@ -11,6 +11,8 @@
 //! - `linux`: the tree below a prefix, with its desktop entry and icon.
 //! - `windows`: the flat Windows package, and what one user's Windows knows of an installation.
 //! - `files`, `disk`, `install`: the file system as the steps see it, the real one, and the steps.
+//! - `product`: every name the program has on Windows.
+//! - `setup`: the one file that installs on Windows with a double click. Its program is `src/bin/xiu-setup`.
 
 pub mod disk;
 pub mod evidence;
@@ -27,6 +29,8 @@ pub mod manifest;
 pub mod notices;
 mod pe;
 pub mod pins;
+pub mod product;
+pub mod setup;
 pub mod texts;
 pub mod verify;
 pub mod version;

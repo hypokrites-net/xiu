@@ -1,5 +1,5 @@
-// One dynamic uniform slot per command. Coordinates are in local CSS pixels
-// until the affine maps them into the render attachment's device pixels.
+// One uniform slot per shape, the shapes of a draw one after the other. Coordinates are in
+// local CSS pixels until the affine maps them into the render attachment's device pixels.
 struct Paint {
     view: vec4f, // NDC scale, device-space top left of the shape relative to the target
     affine: vec4f,
@@ -10,8 +10,10 @@ struct Paint {
     widths: vec4f,
     colors: array<vec4f, 4>, // premultiplied
     styles: vec4f, // top, right, bottom, left
+    unused: array<vec4f, 4>, // a slot has 256 bytes
 };
-@group(0) @binding(0) var<uniform> paint: Paint;
+@group(0) @binding(0) var<uniform> paints: array<Paint, 64>;
+var<private> paint: Paint;
 @group(1) @binding(0) var picture: texture_2d<f32>;
 @group(1) @binding(1) var clip: texture_2d<f32>;
 @group(1) @binding(2) var image_filter: sampler;
@@ -36,9 +38,15 @@ struct Vertex {
     @builtin(position) pos: vec4f,
     @location(0) local: vec2f,
     @location(1) @interpolate(flat) tint: vec4f,
+    @location(2) @interpolate(flat) slot: u32,
 };
 
-@vertex fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) side: u32) -> Vertex {
+@vertex fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Vertex {
+    // A border that is drawn by its sides is alone in its draw. Otherwise each instance is a shape.
+    let sides = u32(paints[0].options.x) == SIDES;
+    let slot = select(instance, 0u, sides);
+    let side = select(0u, instance, sides);
+    paint = paints[slot];
     let uv = vec2f(f32(vertex & 1u), f32(vertex >> 1u));
     let size = paint.rect.xy;
     var local = uv * size + (2. * uv - 1.) * paint.rect.zw;
@@ -58,6 +66,7 @@ struct Vertex {
     out.pos = vec4f(pixel * paint.view.xy + vec2f(-1.,1.), 0., 1.);
     out.local = local;
     out.tint = paint.colors[side];
+    out.slot = slot;
     return out;
 }
 
@@ -290,6 +299,7 @@ fn border(p: vec2f, outer: f32, inner: f32) -> vec4f {
 }
 
 @fragment fn fs(in: Vertex) -> @location(0) vec4f {
+    paint = paints[in.slot];
     let mode = u32(paint.options.x);
     var color = in.tint;
     if mode == IMAGE {
@@ -299,7 +309,8 @@ fn border(p: vec2f, outer: f32, inner: f32) -> vec4f {
         let p = in.pos.xy - paint.view.zw;
         let m = paint.affine;
         let local = vec2f(m.w*p.x - m.z*p.y, m.x*p.y - m.y*p.x) / (m.x*m.w - m.y*m.z);
-        color *= textureSampleLevel(picture, image_filter, local/paint.rect.xy, 0.);
+        // A layer can fill just a part of its surface. The widths of an image hold that part.
+        color *= textureSampleLevel(picture, image_filter, local/paint.rect.xy*paint.widths.xy, 0.);
     } else if mode == STYLED_BORDER {
         let outer = box_coverage(in.local, paint.rect.xy, paint.rx, paint.ry);
         color = border(in.local, outer, inset_coverage(in.local, 1.));

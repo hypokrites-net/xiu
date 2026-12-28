@@ -15,7 +15,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
- "getrandom",
+ "getrandom 0.4.3",
  "once_cell",
  "serde",
  "version_check",
@@ -829,6 +829,17 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "wasi",
+]
+
+[[package]]
+name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
@@ -1142,7 +1153,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom",
+ "getrandom 0.4.3",
  "libc",
 ]
 
@@ -1176,7 +1187,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "lhtml-css"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 dependencies = [
  "icu_properties",
  "lhtml-dom",
@@ -1185,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "lhtml-display-list"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 dependencies = [
  "postcard",
  "serde",
@@ -1195,14 +1206,14 @@ dependencies = [
 
 [[package]]
 name = "lhtml-dom"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 dependencies = [
  "url",
 ]
 
 [[package]]
 name = "lhtml-engine"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 dependencies = [
  "encoding_rs",
  "lhtml-css",
@@ -1220,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "lhtml-image"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 dependencies = [
  "lhtml-css",
  "lhtml-dom",
@@ -1229,12 +1240,13 @@ dependencies = [
  "png",
  "tiny-skia",
  "url",
+ "windows",
  "zeno",
 ]
 
 [[package]]
 name = "lhtml-layout"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 dependencies = [
  "icu_properties",
  "lhtml-css",
@@ -1246,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "lhtml-paint"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 dependencies = [
  "lhtml-css",
  "lhtml-display-list",
@@ -1258,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "lhtml-parse"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 dependencies = [
  "encoding_rs",
  "lhtml-dom",
@@ -1267,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "lhtml-resource"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 dependencies = [
  "rustix 1.1.6",
  "url",
@@ -1275,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "lhtml-text"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 dependencies = [
  "brotli-decompressor",
  "cosmic-text",
@@ -2168,6 +2180,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "ring"
+version = "0.17.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "getrandom 0.2.17",
+ "libc",
+ "untrusted",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "roxmltree"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2218,6 +2244,40 @@ dependencies = [
  "libc",
  "linux-raw-sys 0.12.1",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rustls"
+version = "0.23.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
+dependencies = [
+ "once_cell",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.103.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "untrusted",
 ]
 
 [[package]]
@@ -2448,6 +2508,12 @@ name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
+
+[[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swash"
@@ -2703,6 +2769,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
+name = "untrusted"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
 name = "url"
 version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2771,6 +2843,12 @@ dependencies = [
  "same-file",
  "winapi-util",
 ]
+
+[[package]]
+name = "wasi"
+version = "0.11.1+wasi-snapshot-preview1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasm-bindgen"
@@ -3442,9 +3520,10 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xiu-app"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "arboard",
+ "encoding_rs",
  "env_logger",
  "fontdb",
  "lhtml-engine",
@@ -3453,6 +3532,7 @@ dependencies = [
  "lhtml-text",
  "libc",
  "log",
+ "miniz_oxide 0.8.9",
  "png",
  "read-fonts 0.37.0",
  "rustix 1.1.6",
@@ -3460,6 +3540,7 @@ dependencies = [
  "url",
  "wayland-client",
  "wayland-protocols",
+ "wgpu",
  "windows-sys 0.61.2",
  "winit",
  "x11rb",
@@ -3468,6 +3549,7 @@ dependencies = [
  "xiu-core",
  "xiu-demos",
  "xiu-draw",
+ "xiu-fetch",
  "xiu-perf",
  "xiu-pty",
  "xiu-render",
@@ -3477,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-classic"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -3486,7 +3568,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-cli"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "libc",
  "png",
@@ -3496,11 +3578,11 @@ dependencies = [
 
 [[package]]
 name = "xiu-command"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 
 [[package]]
 name = "xiu-core"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "libc",
  "log",
@@ -3523,7 +3605,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-draw"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "lhtml-display-list",
  "png",
@@ -3534,8 +3616,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "xiu-fetch"
+version = "1.0.15-alpha.15"
+dependencies = [
+ "flate2",
+ "ring",
+ "rustls",
+ "url",
+ "windows-sys 0.61.2",
+ "xiu-command",
+]
+
+[[package]]
 name = "xiu-glyphs"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "etagere",
  "libc",
@@ -3550,9 +3644,10 @@ dependencies = [
 
 [[package]]
 name = "xiu-package"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "lhtml-image",
+ "miniz_oxide 0.8.9",
  "png",
  "serde",
  "serde_json",
@@ -3563,7 +3658,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-perf"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -3577,7 +3672,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-pty"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "libc",
  "log",
@@ -3590,7 +3685,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-render"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "cosmic-text",
  "lhtml-display-list",
@@ -3608,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-scheme"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "log",
  "wgpu",
@@ -3616,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-term"
-version = "1.0.3-alpha.2"
+version = "1.0.15-alpha.15"
 dependencies = [
  "libc",
  "memchr",
@@ -3727,6 +3822,12 @@ dependencies = [
  "syn 3.0.10",
  "synstructure",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zerotrie"

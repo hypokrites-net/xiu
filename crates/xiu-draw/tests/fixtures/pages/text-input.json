@@ -114,9 +114,9 @@
       "PushClip": {
         "rect": {
           "x": 10.0,
-          "y": -10000000.0,
+          "y": 10.0,
           "width": 84.0,
-          "height": 20000000.0
+          "height": 22.0
         },
         "radii": null
       }

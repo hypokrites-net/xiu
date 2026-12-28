@@ -30,6 +30,12 @@ pub struct Widgets<'a> {
     /// What a key has just set, for a moment: on a line of its own beside the message or the status, with the row of
     /// tabs and without it.
     pub sign: Option<&'a str>,
+    /// The frames a second, at the right end of the title strip ([`StripEnd`]). The search field covers them while
+    /// that is open. They are a picture only: they have no part in [`TabHits`], so nothing there is clicked, selected or
+    /// read aloud.
+    pub frames: Option<&'a str>,
+    /// Which Xiu this is, last in the title strip. A picture only, as the frames are.
+    pub version: Option<&'a str>,
     pub flash: bool,
 }
 
@@ -130,15 +136,25 @@ pub fn find_band(width: u32, cell: CellSize, top: u32, scale: f64) -> Rect {
 const TITLE_CELLS: u32 = 6;
 
 /// Where the title stands in the title strip, `top` pixels high, and what of it has room. It is centred in the window.
-/// Where it would touch the symbols it moves aside, then it is cut, and a window too narrow for that has none.
-pub fn title_place(
+/// Where it would touch the symbols or the texts at the right `end` it moves aside, then it is cut, and a window too narrow for
+/// that has none.
+pub fn title_place<'a>(
     width: u32,
     cell: CellSize,
     top: u32,
     scale: f64,
-    text: &str,
-) -> Option<(Rect, std::borrow::Cow<'_, str>)> {
-    let free = find_band(width, cell, top, scale);
+    text: &'a str,
+    end: StripEnd<'_>,
+) -> Option<(Rect, std::borrow::Cow<'a, str>)> {
+    let mut free = find_band(width, cell, top, scale);
+    if let Some(place) = end
+        .places(width, cell, top, scale)
+        .into_iter()
+        .flatten()
+        .next()
+    {
+        free.width = place.x - free.x;
+    }
     // As much is left free at the right end as beside the word Menu.
     let room = free.width.checked_sub(cell.width)? / cell.width;
     let wanted = tabs::cells(text, u32::MAX);
@@ -148,7 +164,9 @@ pub fn title_place(
     let text = tabs::cut(text, room);
     let taken = tabs::cells(&text, room) * cell.width;
     let place = Rect {
-        x: (width.saturating_sub(taken) / 2).max(free.x),
+        x: (width.saturating_sub(taken) / 2)
+            .min(free.x + free.width - cell.width - taken)
+            .max(free.x),
         width: taken,
         ..free
     };
@@ -163,6 +181,43 @@ pub fn status_band((width, height): (u32, u32), cell: CellSize, top: u32) -> Rec
         y: height - h,
         width,
         height: h,
+    }
+}
+
+/// The texts at the right end of the title strip: there they cover nothing of what is shown below it.
+#[derive(Clone, Copy, Default)]
+pub struct StripEnd<'a> {
+    pub frames: Option<&'a str>,
+    /// The last one, in the corner.
+    pub version: Option<&'a str>,
+}
+
+impl StripEnd<'_> {
+    /// Where the frames and the version stand in a strip `top` pixels high. Neither is cut. Without room for both the
+    /// version goes, which somebody can also ask for, and without room for the frames there is nothing.
+    fn places(&self, width: u32, cell: CellSize, top: u32, scale: f64) -> [Option<Rect>; 2] {
+        let free = find_band(width, cell, top, scale);
+        // The first cell that is taken at the right, or the edge of the window.
+        let before = |right: u32, text: &str| {
+            let wide = tabs::cells(text, u32::MAX) * cell.width;
+            let x = right.checked_sub(wide + cell.width);
+            x.filter(|x| *x >= free.x && top >= cell.height)
+                .map(|x| Rect {
+                    x,
+                    width: wide,
+                    ..free
+                })
+        };
+        let version = self.version.and_then(|text| before(width, text));
+        let Some(frames) = self.frames else {
+            return [None, version];
+        };
+        // Their grounds reach half a cell further, and a cell of the strip is seen between them.
+        let beside = version.and_then(|at| before(at.x.checked_sub(cell.width)?, frames));
+        match beside {
+            Some(place) => [Some(place), version],
+            None => [before(width, frames), None],
+        }
     }
 }
 
@@ -475,6 +530,8 @@ impl Painter {
             && widgets.title.is_none()
             && widgets.status.is_none()
             && widgets.sign.is_none()
+            && widgets.frames.is_none()
+            && widgets.version.is_none()
             && !widgets.flash
             && self.scrollbar.is_none()
         {
@@ -516,6 +573,10 @@ impl Painter {
         if widgets.flash {
             labels.fill(area, [255, 224, 153], 0.24);
         }
+        let end = StripEnd {
+            frames: widgets.frames,
+            version: widgets.version,
+        };
         if let Some(find) = widgets.find {
             // Use the free part of the title strip. Leave the first and
             // last rows visible, even when the current match is there.
@@ -538,7 +599,7 @@ impl Painter {
             labels.label(band, find, Face::Regular, labels.palette.ink);
         } else if let Some((place, title)) = widgets
             .title
-            .and_then(|title| title_place(size.0, cell, top, self.scale, title))
+            .and_then(|title| title_place(size.0, cell, top, self.scale, title, end))
         {
             // On black, as the word Menu, and in the quiet colour: a program that sets its title cannot make it look
             // like something of the window's own.
@@ -549,6 +610,21 @@ impl Painter {
             };
             labels.fill(ground, [0; 3], 1.);
             labels.label(place, &title, Face::Regular, labels.palette.dim);
+        }
+        if widgets.find.is_none() {
+            let places = end.places(size.0, cell, top, self.scale);
+            for (place, text) in places.into_iter().zip([end.frames, end.version]) {
+                let (Some(place), Some(text)) = (place, text) else {
+                    continue;
+                };
+                let ground = Rect {
+                    x: place.x - cell.width / 2,
+                    width: place.width + cell.width,
+                    ..place
+                };
+                labels.fill(ground, [0; 3], 1.);
+                labels.label(place, text, Face::Regular, labels.palette.dim);
+            }
         }
         if let Some(tabs) = tabs {
             let address = labels.tab_bars(&self.tab_hits, tabs);

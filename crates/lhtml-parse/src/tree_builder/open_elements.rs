@@ -45,8 +45,10 @@ impl OpenElements {
     }
 
     pub(super) fn push(&mut self, id: NodeId, doc: &Document) {
+        let Some(element) = doc.element(id) else {
+            return;
+        };
         let pos = self.nodes.len();
-        let element = doc.element(id).unwrap();
         let (index, key) = self.name_index(element);
         if let Some(positions) = index.get_mut(key.as_ref()) {
             positions.push(pos);
@@ -108,11 +110,8 @@ impl OpenElements {
     }
 
     pub(super) fn remove_temporary_head(&mut self, pos: usize, doc: &Document) {
-        // AfterHead processes one head start tag. Only that tag can remain above head.
-        let child = (self.len() == pos + 2).then(|| self.pop(doc).unwrap());
-        self.pop(doc);
-        if let Some(child) = child {
-            self.push(child, doc);
+        if self.get(pos).is_some_and(|&id| doc.is_html_element(id, "head")) {
+            self.remove_at(pos, doc);
         }
     }
 
@@ -126,7 +125,16 @@ impl OpenElements {
     }
 
     pub(super) fn remove_at(&mut self, pos: usize, doc: &Document) {
-        let tail = self.nodes[pos + 1..].to_vec();
+        let Some([_, tail @ ..]) = self.get(pos..) else {
+            return;
+        };
+        // AfterHead can leave one child above the temporary head. Avoid allocating for it.
+        if let &[child] = tail {
+            self.truncate(pos, doc);
+            self.push(child, doc);
+            return;
+        }
+        let tail = tail.to_vec();
         self.truncate(pos, doc);
         for id in tail {
             self.push(id, doc);

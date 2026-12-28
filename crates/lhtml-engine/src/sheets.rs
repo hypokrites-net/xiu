@@ -3,10 +3,10 @@
 //! ([`Document::set_sheet_text`]), and the next update shows it.
 
 use lhtml_dom::{Document, NodeId};
-use lhtml_resource::{Destination, Resource, ResourceRequest, ResourceResolver, resolve_reference};
-use url::Url;
+use lhtml_resource::{Destination, MAX_FILE_BYTES, Resource, ResourceRequest, ResourceResolver, resolve_reference};
+use url::{Position, Url};
 
-use crate::{SheetEncoding, css_charset, encoding_label};
+use crate::{MAX_URL_BYTES, SheetEncoding, css_charset, encoding_label};
 
 /// An element with a style sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,21 +56,45 @@ pub fn sheet_source(doc: &Document, node: NodeId, resolver: &dyn ResourceResolve
         }
         SheetOwner::Link(href) => href,
     };
+    if href.len() > MAX_URL_BYTES {
+        return None;
+    }
     let url = resolve_reference(doc.base_url(), href).ok()?;
+    if url.as_str().len() > MAX_URL_BYTES {
+        return None;
+    }
     let request = ResourceRequest {
         url: url.clone(),
         destination: Destination::Style,
         initiator: Some(doc.url().clone()),
     };
-    let resource = resolver
-        .fetch_with_limit(&request, lhtml_resource::MAX_FILE_BYTES)
-        .ok()?;
+    let resource = resolver.fetch_with_limit(&request, MAX_FILE_BYTES).ok()?;
+    // As in Loading::supply_request, a provider may ignore the limit or drop the fragment.
+    if resource.bytes.len() as u64 > MAX_FILE_BYTES
+        || resource.url[..Position::AfterQuery] != url[..Position::AfterQuery]
+        || !accepts_sheet(doc, &resource)
+    {
+        return None;
+    }
     let named = doc.attr(node, "charset").and_then(encoding_label);
     let document = encoding_label(doc.encoding()).map(|encoding| encoding.output_encoding());
     let (css, _) = decode(&resource, named.or(document));
     Some(SheetSource {
         css: css.into_owned(),
         base_url: url,
+    })
+}
+
+/// CSSOM §6.3.1: a response labelled with another MIME type is not CSS,
+/// except for CORS-same-origin sheets in quirks mode. Fetch §4.1 gives
+/// data URLs a basic response even though their URL origin is opaque.
+/// Local providers can also supply bytes without transport metadata.
+pub(crate) fn accepts_sheet(doc: &Document, resource: &Resource) -> bool {
+    resource.media_type.as_deref().is_none_or(|mime| {
+        let essence = mime.split(';').next().unwrap_or_default().trim_ascii();
+        essence.eq_ignore_ascii_case("text/css")
+            || (doc.quirks_mode() == lhtml_dom::QuirksMode::Quirks
+                && (resource.url.scheme() == "data" || resource.url.origin() == doc.url().origin()))
     })
 }
 

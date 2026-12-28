@@ -13,6 +13,9 @@ struct Parts {
     counters: Option<Counters>,
     averages: Option<[f64; 3]>,
     programs: HashMap<u64, String>,
+    /// What the engines of each card did, and the cards that were asked for.
+    cards: Vec<(CardId, graphics::Reading)>,
+    cards_asked: Vec<CardId>,
     asked: Vec<u64>,
     looks: usize,
 }
@@ -46,6 +49,40 @@ impl Made {
             });
         });
     }
+
+    /// The card worked `own` more units for Xiu and `others` for another program, of 1000 that passed.
+    fn drew(&self, card: &Card, own: u64, others: u64) {
+        self.set(|p| {
+            let at = p.cards.iter().position(|(id, _)| *id == card.id);
+            let at = at.unwrap_or_else(|| {
+                p.cards.push((card.id.clone(), Default::default()));
+                p.cards.len() - 1
+            });
+            let engines = &mut p.cards[at].1.engines;
+            if engines.is_empty() {
+                *engines = [true, false]
+                    .map(|own| graphics::Spent {
+                        who: own.into(),
+                        engine: 0,
+                        own,
+                        busy: 0,
+                        whole: 0,
+                    })
+                    .to_vec();
+            }
+            for (spent, busy) in engines.iter_mut().zip([own, others]) {
+                spent.busy += busy;
+                spent.whole += 1000;
+            }
+        });
+    }
+}
+
+fn card(name: &str, luid: u64) -> Card {
+    Card {
+        name: name.into(),
+        id: CardId::Luid(luid),
+    }
 }
 
 impl Machine for Made {
@@ -63,6 +100,13 @@ impl Machine for Made {
     }
     fn averages(&mut self) -> Option<[f64; 3]> {
         self.set(|p| p.averages)
+    }
+    fn graphics(&mut self, card: &CardId) -> Option<graphics::Reading> {
+        self.set(|p| {
+            p.cards_asked.push(card.clone());
+            let found = p.cards.iter().find(|(id, _)| id == card);
+            found.map(|(_, reading)| reading.clone())
+        })
     }
     fn program(&mut self, tab: &Watch) -> Option<String> {
         self.set(|p| {
@@ -89,6 +133,7 @@ fn wanted(plugins: &[&str], tabs: &[u64], room: Option<u32>) -> Wanted {
         tabs: tabs.iter().map(|&id| watch(id)).collect(),
         room,
         remote: None,
+        card: None,
         seen: true,
     }
 }
@@ -185,32 +230,34 @@ fn the_load_shows_bars_the_share_and_three_numbers_in_the_colour_of_their_height
     assert!(block.items.is_empty(), "one reading is no measurement");
     made.passed(1000, 4000);
     let block = load.look(&mut made.clone(), 5000);
-    assert_eq!(texts(&block), ["25.0%", "2.00 2.00 2.00"]);
+    assert_eq!(texts(&block), ["CPU", "25.0%", "2.00 2.00 2.00"]);
     let drawn = bars(&block).unwrap();
     assert_eq!(drawn.len(), BARS);
     assert_eq!(drawn[BARS - 1], (25, Ink::Calm));
     assert!(drawn[..BARS - 1].iter().all(|bar| *bar == (0, Ink::Calm)));
-    // what gives way first: the three numbers, then the bars, then the share
+    // what gives way first: the three numbers, then the bars, then the share with the name of what it is of
     let ranks: Vec<u8> = block.items.iter().map(|item| item.rank).collect();
-    assert_eq!(ranks, [1, 2, 0]);
-    assert!(block.items.iter().all(|item| item.ink == Ink::Calm));
+    assert_eq!(ranks, [4, 3, 4, 2]);
+    let measured = |block: &Block| Vec::from_iter(block.items[1..].iter().map(|item| item.ink));
+    assert_eq!(block.items[0].ink, Ink::Quiet);
+    assert_eq!(measured(&block), [Ink::Calm; 3]);
     // All processors busy for a minute: the bar is at its limit from 95 %, and so is the first number, which
     // cannot pass the number of processors here.
     made.passed(4000, 4000);
     let block = load.look(&mut made.clone(), 65_000);
-    let numbers: Vec<f64> = texts(&block)[1]
+    let numbers: Vec<f64> = texts(&block)[2]
         .split(' ')
         .map(|n| n.parse().unwrap())
         .collect();
     let first = 2. + 6. * (1. - (-1f64).exp());
     assert!((numbers[0] - first).abs() < 0.006, "{numbers:?}");
     assert!(numbers[0] > numbers[1] && numbers[1] > numbers[2] && numbers[2] > 2.);
-    assert_eq!(texts(&block)[0], "100.0%");
+    assert_eq!(texts(&block)[1], "100.0%");
     assert_eq!(
         bars(&block).unwrap()[BARS - 2..],
         [(25, Ink::Calm), (100, Ink::Hot)]
     );
-    assert!(block.items.iter().all(|item| item.ink == Ink::Warm));
+    assert_eq!(measured(&block), [Ink::Warm; 3]);
     for (busy, ink) in [
         (69, Ink::Calm),
         (70, Ink::Warm),
@@ -224,7 +271,7 @@ fn the_load_shows_bars_the_share_and_three_numbers_in_the_colour_of_their_height
         made.passed(busy, 100);
         let block = load.look(&mut made.clone(), 5000);
         assert_eq!(bars(&block).unwrap()[BARS - 1], (busy as u8, ink));
-        assert_eq!(block.items[1].ink, ink, "{busy}");
+        assert_eq!(block.items[2].ink, ink, "{busy}");
     }
     // The bars are the last sixteen looks, the oldest first.
     let made = Made::new();
@@ -257,11 +304,11 @@ fn the_load_shows_bars_the_share_and_three_numbers_in_the_colour_of_their_height
         let block = load.look(&mut made.clone(), 5000);
         assert_eq!(
             texts(&block),
-            ["1.0%".into(), format!("{one:.2} 1.50 0.25")]
+            ["CPU".into(), "1.0%".into(), format!("{one:.2} 1.50 0.25")]
         );
         // a bar has the colour of its own height, the texts that of the load
         assert_eq!(bars(&block).unwrap()[BARS - 1], (1, Ink::Calm));
-        assert_eq!(block.items[1].ink, ink);
+        assert!(block.items[1..].iter().all(|item| item.ink == ink));
     }
     // A machine that gives no counters shows no load, and none that is made up.
     let made = Made::new();
@@ -389,7 +436,300 @@ fn the_day_and_the_time_are_local_and_the_host_is_named_without_its_domain() {
     }
     // The ranks: the day goes before the time, and the host stays longest.
     let ranks = [&date, &time, &host].map(|block| block.items[0].rank);
-    assert_eq!(ranks, [3, 4, 5]);
+    assert_eq!(ranks, [5, 6, 7]);
+}
+
+/// The plot beside the load is a graph of its own, on another ground and with its name, and is read like it: the same
+/// bars, and the colours change at the same limits.
+#[test]
+fn the_graphics_card_has_bars_and_a_share_as_the_processors_have() {
+    let made = Made::new();
+    let one = Arc::new(card("One", 1));
+    let mut gpu = Gpu::default();
+    assert!(gpu.drawn_by(Some(&one)));
+    assert_eq!(gpu.every(), Load::default().every());
+    made.drew(&one, 0, 0);
+    let block = gpu.look(&mut made.clone(), 0);
+    assert_eq!((block.plugin, block.ground), ("gpu", Ground::Card));
+    assert!(
+        block.items.is_empty() && block.hint.is_empty(),
+        "one reading is no measurement"
+    );
+    // Idle is a figure too.
+    made.drew(&one, 0, 0);
+    let block = gpu.look(&mut made.clone(), 5000);
+    assert_eq!(texts(&block), ["GPU", "0.0%"]);
+    assert_eq!(bars(&block).unwrap(), [(0, Ink::Calm); BARS]);
+    assert_eq!(block.hint, "One  ·  0.0% busy  ·  0.0% by Xiu");
+    // Each limit is that of the load, up to full.
+    for (busy, ink) in [
+        (690, Ink::Calm),
+        (700, Ink::Warm),
+        (940, Ink::Warm),
+        (950, Ink::Hot),
+        (1000, Ink::Hot),
+    ] {
+        made.drew(&one, 125, busy - 125);
+        let block = gpu.look(&mut made.clone(), 10_000);
+        assert_eq!(bars(&block).unwrap()[BARS - 1], ((busy / 10) as u8, ink));
+        assert_eq!(texts(&block), ["GPU", &format!("{}.0%", busy / 10)]);
+        assert_eq!(block.items[0].ink, Ink::Quiet);
+        assert!(
+            block.items[1..].iter().all(|item| item.ink == ink),
+            "{busy}"
+        );
+        let hint = format!("One  ·  {}.0% busy  ·  12.5% by Xiu", busy / 10);
+        assert_eq!(block.hint, hint);
+    }
+    // The bars are the last sixteen looks.
+    for look in 0..20 {
+        made.drew(&one, 0, 10 * look);
+        gpu.look(&mut made.clone(), 0);
+    }
+    made.drew(&one, 0, 200);
+    let block = gpu.look(&mut made.clone(), 0);
+    let heights: Vec<u8> = bars(&block).unwrap().iter().map(|bar| bar.0).collect();
+    assert_eq!(heights, (5..=20).collect::<Vec<u8>>());
+}
+
+/// With two cards in the computer the plot is of the one that draws, and what the other did is not in it. It goes to
+/// the other card with Xiu, at once and without the bars of the first.
+#[test]
+fn the_plot_follows_the_card_that_draws_and_starts_anew_on_another() {
+    let made = Made::new();
+    // The same name twice: only the number that the system gives them parts them.
+    let (one, two) = (card("Twin", 1), card("Twin", 2));
+    let on = |card: &Card| Wanted {
+        card: Some(Arc::new(card.clone())),
+        ..wanted(&["load", "gpu"], &[], WIDE)
+    };
+    let step = || {
+        made.passed(100, 1000);
+        made.drew(&one, 0, 250);
+        made.drew(&two, 0, 750);
+    };
+    step();
+    let mut looker = Looker::new(&on(&one).plugins);
+    let mut shown = Facts::default();
+    let draws = run(
+        &mut looker,
+        &made,
+        &on(&one),
+        &mut shown,
+        (0, 11_000),
+        |_| step(),
+    );
+    assert!(draws.contains(&5000));
+    let gpu = &shown.blocks[1];
+    assert_eq!((gpu.plugin, texts(gpu)), ("gpu", vec!["GPU", "25.0%"]));
+    assert!(
+        made.set(|p| std::mem::take(&mut p.cards_asked))
+            .iter()
+            .all(|id| *id == one.id)
+    );
+    // The same card again, as after a renderer that was started anew, changes nothing and is not looked at early.
+    looker.turn(11_000, &mut made.clone(), &on(&one), &mut shown);
+    assert!(made.set(|p| p.cards_asked.is_empty()));
+    assert_eq!(texts(&shown.blocks[1]), ["GPU", "25.0%"]);
+    // Between two looks Xiu goes to the other card.
+    let (_, draw, _) = looker.turn(11_100, &mut made.clone(), &on(&two), &mut shown);
+    assert!(draw && shown.blocks[1].items.is_empty());
+    assert_eq!(
+        made.set(|p| std::mem::take(&mut p.cards_asked)),
+        std::slice::from_ref(&two.id)
+    );
+    step();
+    looker.turn(16_100, &mut made.clone(), &on(&two), &mut shown);
+    let gpu = &shown.blocks[1];
+    assert_eq!(texts(gpu), ["GPU", "75.0%"]);
+    let heights: Vec<u8> = bars(gpu).unwrap().iter().map(|bar| bar.0).collect();
+    assert_eq!(
+        heights[..BARS - 1],
+        [0; BARS - 1],
+        "no bar of the first card"
+    );
+    // A plug-in that is put into the row later is told the card as well.
+    looker.set(&["host".into()]);
+    looker.set(&["gpu".into()]);
+    let alone = Wanted {
+        plugins: vec!["gpu".into()],
+        ..on(&two)
+    };
+    step();
+    looker.turn(20_000, &mut made.clone(), &alone, &mut shown);
+    step();
+    looker.turn(25_000, &mut made.clone(), &alone, &mut shown);
+    assert_eq!(texts(&shown.blocks[0]), ["GPU", "75.0%"]);
+}
+
+/// Without a figure there is no plot and no message. The hint of the load says it, once, and only to somebody who has
+/// the plot in the row.
+#[test]
+fn a_card_without_a_figure_has_no_plot_and_the_load_says_so() {
+    let made = Made::new();
+    let one = card("One", 1);
+    let on = |plugins: &[&str], card: Option<&Card>| Wanted {
+        card: card.map(|card| Arc::new(card.clone())),
+        ..wanted(plugins, &[], WIDE)
+    };
+    let mut looker = Looker::new(&on(&["load", "gpu"], None).plugins);
+    let mut shown = Facts::default();
+    let mut look = |now, want: &Wanted| {
+        made.passed(250, 1000);
+        looker.set(&want.plugins);
+        looker.turn(now, &mut made.clone(), want, &mut shown).0
+    };
+    let said = "The load of the graphics card is not known here";
+    // The graphics library does not name a card.
+    let none = on(&["load", "gpu"], None);
+    assert_eq!(look(0, &none).blocks[0].hint, said);
+    let facts = look(5000, &none);
+    assert_eq!(
+        facts.blocks[0].hint,
+        format!("Processors  ·  25.0% busy  ·  {said}")
+    );
+    assert!(facts.blocks[1].items.is_empty());
+    assert_eq!(texts(&facts.blocks[0])[1], "25.0%", "the load goes on");
+    // It names one that the system has no counters for.
+    let named = on(&["load", "gpu"], Some(&one));
+    assert!(look(10_000, &named).blocks[0].hint.ends_with(said));
+    // The counters come: nothing is missing, not even before the second reading.
+    made.drew(&one, 0, 500);
+    assert_eq!(
+        look(15_000, &named).blocks[0].hint,
+        "Processors  ·  25.0% busy"
+    );
+    made.drew(&one, 0, 500);
+    assert_eq!(texts(&look(20_000, &named).blocks[1]), ["GPU", "50.0%"]);
+    // They fail, and come again: the bars from before do not stand beside the new ones.
+    let kept = made.set(|p| std::mem::take(&mut p.cards));
+    let facts = look(25_000, &named);
+    assert!(facts.blocks[1].items.is_empty() && facts.blocks[0].hint.ends_with(said));
+    made.set(|p| p.cards = kept);
+    assert!(look(30_000, &named).blocks[1].items.is_empty());
+    made.drew(&one, 0, 100);
+    let facts = look(35_000, &named);
+    let heights: Vec<u8> = bars(&facts.blocks[1])
+        .unwrap()
+        .iter()
+        .map(|b| b.0)
+        .collect();
+    assert_eq!((heights[BARS - 2], heights[BARS - 1]), (0, 10));
+    // Who took the plot out of the row is not told of it.
+    let without = on(&["load"], None);
+    assert_eq!(
+        look(40_000, &without).blocks[0].hint,
+        "Processors  ·  25.0% busy"
+    );
+}
+
+/// The tabs need the room: all of `gpu` goes before anything of `load` does.
+#[test]
+fn in_a_narrow_window_the_graphics_card_gives_way_before_the_load() {
+    let made = Made::new();
+    let one = card("One", 1);
+    let all = names();
+    let room = |cells| Wanted {
+        card: Some(Arc::new(one.clone())),
+        ..wanted(&all, &[], Some(cells))
+    };
+    let step = |_| {
+        made.passed(250, 1000);
+        made.drew(&one, 0, 250);
+    };
+    let mut looker = Looker::new(&room(200).plugins);
+    run(
+        &mut looker,
+        &made,
+        &room(200),
+        &mut Facts::default(),
+        (0, 6000),
+        step,
+    );
+    let kept = |cells| {
+        let blocks = looker.facts().shown(&room(cells)).blocks;
+        [blocks[0].items.len(), blocks[1].items.len()]
+    };
+    // 36 cells for the load, 21 for the card and 31 for the day, the time and the host.
+    assert_eq!(kept(88), [4, 3]);
+    assert_eq!(kept(87), [4, 2], "the bars of the card go first");
+    assert_eq!(kept(79), [4, 2]);
+    assert_eq!(kept(78), [4, 0], "then its share with its name");
+    assert_eq!(kept(67), [4, 0]);
+    assert_eq!(kept(66), [3, 0], "and only then the load");
+}
+
+/// The system can take half a second to open the counters of a card. The time and the names of the programs are there
+/// before that, and the card is looked at right after them.
+#[test]
+fn the_rest_of_the_row_does_not_wait_for_the_graphics_card() {
+    struct Slow(Made, mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Machine for Slow {
+        fn clock(&mut self) -> Clock {
+            self.0.clock()
+        }
+        fn host(&mut self) -> String {
+            self.0.host()
+        }
+        fn counters(&mut self) -> Option<Counters> {
+            self.0.counters()
+        }
+        fn averages(&mut self) -> Option<[f64; 3]> {
+            self.0.averages()
+        }
+        fn graphics(&mut self, card: &CardId) -> Option<graphics::Reading> {
+            let _ = self.1.send(());
+            let _ = self.2.recv();
+            self.0.graphics(card)
+        }
+        fn program(&mut self, tab: &Watch) -> Option<String> {
+            self.0.program(tab)
+        }
+    }
+    let made = Made::new();
+    made.set(|p| p.programs.insert(1, "vim".into()));
+    // The row waits for its thread when it goes, so `open` has to go before it when this test fails.
+    let mut row = Row::default();
+    let (asked, asks) = mpsc::channel();
+    let (open, opens) = mpsc::channel();
+    let (wake, woken) = mpsc::channel();
+    row.drawn_by(Some(card("One", 1)));
+    let slow = Slow(made, asked, opens);
+    row.start(
+        Box::new(slow),
+        || 0,
+        move || {
+            let _ = wake.send(());
+        },
+    );
+    row.sync(vec![watch(1)], WIDE, None, true);
+    let wait = Duration::from_secs(30);
+    asks.recv_timeout(wait).expect("the card is looked at");
+    // It is still being opened, and the rest is on the screen.
+    woken
+        .try_recv()
+        .expect("the window was woken for the rest before that");
+    let facts = row.sync(vec![watch(1)], WIDE, None, true);
+    assert_eq!(facts.programs, found(&[(1, Some("vim"))]));
+    let time = facts.blocks.iter().find(|b| b.plugin == "time").unwrap();
+    assert_eq!(texts(time), ["19:36"]);
+    drop(open);
+}
+
+/// What the window tells: the card of the renderer that it has now.
+#[test]
+fn the_looks_are_told_the_card_of_the_renderer() {
+    let mut row = Row::default();
+    row.drawn_by(Some(card("One", 1)));
+    row.sync(vec![], WIDE, None, true);
+    assert_eq!(row.told().card.as_deref(), Some(&card("One", 1)));
+    assert!(std::mem::take(&mut row.shared.lock().news));
+    row.drawn_by(Some(card("One", 1)));
+    row.sync(vec![], WIDE, None, true);
+    assert!(!row.shared.lock().news, "the same card is no news");
+    row.drawn_by(None);
+    row.sync(vec![], WIDE, None, true);
+    assert!(row.shared.lock().news && row.told().card.is_none());
 }
 
 #[test]
@@ -416,6 +756,15 @@ fn an_ssh_address_names_the_other_computer_and_three_programs_go_there() {
             "ssh://reader@192.0.2.7",
             Some(("reader@192.0.2.7", "192.0.2.7")),
         ),
+        (
+            "telnet://example.test:2323",
+            Some(("example.test", "example.test")),
+        ),
+        ("telnet://[::1]", Some(("[::1]", "::1"))),
+        ("sftp://ada@box:22/a", Some(("ada@box", "box"))),
+        ("sshfs://box/a", Some(("box", "box"))),
+        ("ftp://ada@[::1]:21", Some(("ada@[::1]", "::1"))),
+        ("file:///C:/ada@box", None),
         ("ssh://reader@", None),
         ("ssh://", None),
         ("shell://", None),
@@ -442,7 +791,7 @@ fn an_ssh_address_names_the_other_computer_and_three_programs_go_there() {
 
 #[test]
 fn the_setting_is_a_list_of_plug_ins_by_name_in_their_order() {
-    assert_eq!(names(), ["load", "date", "time", "host"]);
+    assert_eq!(names(), ["load", "gpu", "date", "time", "host"]);
     assert_eq!(COLOURS.map(|c| c.0), ["classic", "vivid"]);
     let made = Made::new();
     made.passed(0, 0);
@@ -474,7 +823,7 @@ fn a_plug_in_that_stays_in_a_changed_setting_keeps_what_it_knows() {
     looker.turn(0, &mut made.clone(), &both, &mut shown);
     made.passed(500, 1000);
     looker.turn(5000, &mut made.clone(), &both, &mut shown);
-    assert_eq!(texts(&shown.blocks[1]), ["50.0%", "4.00 4.00 4.00"]);
+    assert_eq!(texts(&shown.blocks[1]), ["CPU", "50.0%", "4.00 4.00 4.00"]);
     // The date goes and the host comes: the load still has its readings, so its next look is a measurement.
     let fewer = wanted(&["host", "load"], &[], WIDE);
     looker.set(&fewer.plugins);
@@ -483,7 +832,7 @@ fn a_plug_in_that_stays_in_a_changed_setting_keeps_what_it_knows() {
     assert_eq!(plugins(&shown.blocks), ["host", "load"]);
     assert_eq!(texts(&shown.blocks[0]), ["example"]);
     let load = &shown.blocks[1];
-    assert_eq!(texts(load)[0], "25.0%");
+    assert_eq!(texts(load)[1], "25.0%");
     assert_eq!(
         bars(load).unwrap()[BARS - 2..],
         [(50, Ink::Calm), (25, Ink::Calm)]
@@ -502,7 +851,7 @@ fn the_load_alone_is_drawn_as_soon_as_it_is_measured() {
     let busy = |_| made.passed(250, 1000);
     let draws = run(&mut looker, &made, &want, &mut shown, (0, 12_000), busy);
     assert!(draws.contains(&5000), "{draws:?}");
-    assert_eq!(texts(&shown.blocks[0]), ["25.0%", "2.00 2.00 2.00"]);
+    assert_eq!(texts(&shown.blocks[0]), ["CPU", "25.0%", "2.00 2.00 2.00"]);
     assert!(bars(&shown.blocks[0]).is_some());
 }
 
@@ -574,8 +923,8 @@ fn the_window_draws_only_when_something_that_the_row_shows_has_changed() {
     let narrower = Facts::shown(&looker.facts(), &wanted(&all, &[], Some(30)));
     assert!(narrower.blocks[1].items.is_empty());
     assert_eq!(texts(&narrower.blocks[2]), ["19:37"]);
-    let nearly = Facts::shown(&looker.facts(), &wanted(&all, &[], Some(48)));
-    assert_eq!(texts(&nearly.blocks[0]).len(), 1);
+    let nearly = Facts::shown(&looker.facts(), &wanted(&all, &[], Some(52)));
+    assert_eq!(texts(&nearly.blocks[0]).len(), 2);
     assert!(bars(&nearly.blocks[0]).is_some());
     // Where the tabs leave the right side no room at all, nor does the clock draw anything.
     let none = wanted(&all, &[], None);
@@ -677,7 +1026,7 @@ fn the_host_block_names_the_other_computer_while_its_tab_is_selected() {
     assert_eq!(here[1].ground, Ground::Tag);
     let far = row.blocks(Some("build.example.test"));
     assert_eq!(texts(&far[1]), ["build"]);
-    assert_eq!((far[1].ground, far[1].items[0].rank), (Ground::Remote, 5));
+    assert_eq!((far[1].ground, far[1].items[0].rank), (Ground::Remote, 7));
     // The other blocks stay. The looks lay out the same row, so the change of the name is drawn once.
     assert_eq!(far[0], here[0]);
     let there = Wanted {
@@ -715,7 +1064,7 @@ fn the_window_tells_the_looks_what_the_row_shows_and_takes_what_they_found() {
     let told = row.told();
     assert_eq!(told.room, Some(40));
     assert_eq!(told.remote.as_deref(), Some("build.example.test"));
-    assert_eq!(told.plugins, ["load", "date", "time", "host"]);
+    assert_eq!(told.plugins, ["load", "gpu", "date", "time", "host"]);
     assert!(told.tabs == [watch(1)] && told.seen);
     assert!(std::mem::take(&mut row.shared.lock().news));
     // the same again is no news for the thread
@@ -751,6 +1100,7 @@ fn the_program_of_a_windows_tab_is_the_one_that_goes_elsewhere_or_the_last_that_
             .map(|(name, pid)| xiu_pty::Proc {
                 pid,
                 name: name.to_string(),
+                idle_helper: false,
             })
             .collect()
     };
@@ -797,6 +1147,10 @@ fn the_program_of_a_windows_tab_is_the_one_that_goes_elsewhere_or_the_last_that_
             "{shown}"
         );
     }
+    // A helper that zeta keeps ready is newer than the shell started in it, and is not what listens.
+    let mut helped = job(&["zeta.exe", "cmd.exe", "zeta.exe"]);
+    helped[2].idle_helper = true;
+    assert_eq!(job_program(&helped, |_| Some(10)), Some("cmd"));
     // Two that say they started each other end the search.
     let circle = |pid| Some(if pid == 10 { 11 } else { 10 });
     assert_eq!(

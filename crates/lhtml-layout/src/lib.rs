@@ -53,8 +53,8 @@ pub use box_tree::{
 };
 pub use flow::{BlockMeasurements, Viewport, layout, layout_changed};
 pub use fragment::{
-    Affine, BorderGap, BoxFragment, Fragment, FragmentKind, FragmentTree, LineFragment, Scrolled, Sides, TextFragment,
-    UsedTracks, overflow_sides,
+    Affine, BorderGap, BoxFragment, Fragment, FragmentKind, FragmentTree, LineFragment, ScrollBar, Scrolled, Sides,
+    TextFragment, UsedTracks, overflow_sides,
 };
 
 /// Maximum fragments from one node, including the inline boxes reopened by
@@ -181,13 +181,20 @@ pub fn font_unit_metrics(
     } else {
         1.
     };
+    // the same whole pixels that a line is made of (`Layout::font_info`)
+    let normal_line = |m: lhtml_text::FontMetrics| {
+        let px = |part: f32| (part * scale * style.font_size).round();
+        (px(m.ascent) + px(m.descent) + whole_line_gap(m.line_gap * scale * style.font_size)) / style.font_size
+    };
     lhtml_css::values::FontUnitMetrics {
         x_height: style
             .source_x_height
             .or_else(|| metrics.map(|m| m.x_height))
             .map(|height| height * scale),
+        cap_height: metrics.map(|m| m.cap_height * scale),
         zero_advance: metrics.and_then(|m| m.zero_advance).map(|advance| advance * scale),
-        normal_line_height: metrics.map(|m| (m.ascent + m.descent + m.line_gap) * scale),
+        // at no size any factor gives a line of nothing
+        normal_line_height: metrics.map(|m| if style.font_size > 0. { normal_line(m) } else { 1. }),
     }
 }
 
@@ -372,4 +379,10 @@ pub fn font_query(style: &ComputedValues) -> FontQuery {
         variations,
         optical_size: (style.font_optical_sizing == FontOpticalSizing::Auto).then_some(style.font_size),
     }
+}
+
+/// A font's line gap in whole pixels. An exact half goes down: the descent's half has gone up
+/// already, and both up would make the line a pixel higher than the font asks for.
+pub(crate) fn whole_line_gap(px: f32) -> f32 {
+    (px - 0.5).ceil()
 }

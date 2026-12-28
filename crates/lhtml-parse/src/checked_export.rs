@@ -38,7 +38,7 @@ impl CheckedHtml for Document {
                 return Err(id);
             }
             let mut document = Document::new(url);
-            document.set_quirks_mode(self.quirks_mode());
+            document.set_quirks_mode(self.quirks_mode_of(id));
             let in_form =
                 self.is_html_element(id, "form") || self.ancestors(id).any(|a| self.is_html_element(a, "form"));
             let parsed = parse_fragment_in_context(

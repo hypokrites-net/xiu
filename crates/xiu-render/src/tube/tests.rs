@@ -205,7 +205,8 @@ fn the_renderer_s_frame_draws_the_switch_over_a_page() {
         "self.painter.set_tube(moment);",
         "self.painter.tube_over_page=self.page.is_some();",
         // the page is still drawn behind the text while that is switched
-        "chrome.overlay&&!self.painter.switching(),",
+        "self.painter.place_page(chrome.overlay);self.errors.step();page.draw(",
+        "self.painter.text_covers(chrome.overlay),",
         // and the text after it, before the symbols
         "self.painter.tube_after_page(&self.device,&self.queue,&target);\
          self.painter.symbols_after_page(&self.device,&self.queue,&target);",

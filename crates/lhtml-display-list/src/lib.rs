@@ -39,6 +39,7 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
+mod mesh;
 mod polygon;
 pub use polygon::{Picture, polygon_coverage};
 

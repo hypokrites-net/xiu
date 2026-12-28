@@ -135,6 +135,54 @@ fn the_row_stays_and_is_used_by_mouse_and_finger_while_the_text_is_hidden() {
     }
 }
 
+/// The systems tell the focus before the press, after it, or after the whole click. λ and the circle act on that one
+/// click each time, over hidden text and over a page.
+#[test]
+fn a_click_on_lambda_or_the_circle_acts_also_when_it_brings_the_window_back() {
+    let tmp = Folder::new();
+    for (focus, page, lambda) in (0..12).map(|n| (n % 3, n / 3 % 2 == 1, n / 6 == 1)) {
+        let (mut x, _h) = named();
+        if page {
+            load(&mut x, &tmp, PAGE);
+        }
+        x.shell.as_mut().unwrap().set_overlay(false);
+        show(&mut x);
+        x.focus_lost();
+        x.sync_surfaces();
+        show(&mut x);
+        let on = if lambda {
+            centre(x.widget_pointer.bars.button(CONSOLE).unwrap())
+        } else {
+            symbol_at(&x, Symbol::Circle)
+        };
+        let moved = WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: on.into(),
+        };
+        let button = |state| mouse(MouseButton::Left, state);
+        let steps = [
+            (moved, 1000.),
+            (button(ElementState::Pressed), 1020.),
+            (button(ElementState::Released), 1090.),
+        ];
+        for (at, (event, now)) in steps.into_iter().enumerate() {
+            let presented = show_at(&mut x, 1.);
+            let step = match x.pointer_event(&event, now, presented) {
+                Pointed::Window(outcome) => outcome.action.map_or(Step::Done, Step::Control),
+                _ => Step::Done,
+            };
+            finish(&mut x, step);
+            if at == focus {
+                x.focus_gained(now + 5.);
+                x.sync_surfaces();
+            }
+        }
+        let what = format!("focus {focus}, page {page}, lambda {lambda}");
+        assert!(x.shown(), "{what}");
+        assert_eq!(x.surfaces.active_id() == CONSOLE, lambda, "{what}");
+    }
+}
+
 #[test]
 fn a_click_elsewhere_or_a_finger_brings_the_row_back_and_does_nothing_else() {
     for at in PLACES {
@@ -228,6 +276,7 @@ fn launchers(starter: &OnceStarter) -> tabs::Launchers<'_> {
         shell: starter,
         wsl: starter,
         ssh: starter,
+        telnet: starter,
     }
 }
 
@@ -496,6 +545,62 @@ fn a_block_tells_its_address_and_state_when_the_pointer_or_the_keys_rest_on_it()
     }
     send(&mut x, "Esc", None);
     assert_eq!(hint(&x), None);
+}
+
+/// A plot is a few bars and a number: what it is of stands in its hint. A block without words takes no notice of the
+/// pointer, and no frame is drawn for it.
+#[test]
+fn a_plug_in_that_has_words_says_them_when_the_pointer_rests_on_it() {
+    use crate::window::row;
+    let (mut x, _h) = named();
+    let block = |plugin, text: &str, hint: &str| row::Block {
+        plugin,
+        ground: xiu_render::Ground::Well,
+        items: vec![row::Item {
+            show: row::Show::Text(text.into()),
+            ink: xiu_render::Ink::Calm,
+            bold: false,
+            rank: 1,
+        }],
+        hint: hint.into(),
+    };
+    x.surfaces.row.give(row::Facts {
+        blocks: vec![
+            block("gpu", "25.0%", "One  ·  25.0% busy"),
+            block("time", "19:36", ""),
+        ],
+        programs: Vec::new(),
+    });
+    show(&mut x);
+    let right = x.widget_pointer.bars.right().expect("room for both");
+    let line = centre(right).1;
+    let to = |x: &mut Ui, left: f64, now: f64| {
+        let event = WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: (left, line).into(),
+        };
+        let presented = show_at(x, 1.);
+        let _ = x.pointer_event(&event, now, presented);
+        x.widget_pointer.tick(&mut x.surfaces, now as u64 + 300)
+    };
+    let hint = |x: &Ui| x.surfaces.hint(&x.widget_pointer, x.pointer.focus);
+    let first = f64::from(right.x);
+    let last = (right.x..right.x + right.width)
+        .map(f64::from)
+        .find(|&left| x.widget_pointer.bars.plugin_hit(left, line) == Some(1))
+        .expect("the time is there");
+    assert!(to(&mut x, first, 1000.));
+    let words = (Stop::Plugin(0), "One  ·  25.0% busy".to_owned());
+    assert_eq!(hint(&x), Some(words));
+    show(&mut x);
+    let place = x.widget_pointer.bars.hint().expect("it is drawn");
+    assert!(place.y < right.y && place.x <= right.x);
+    // Nothing there is pressed.
+    click(&mut x, (first, line), MouseButton::Left);
+    assert_eq!((x.surfaces.active_id(), x.surfaces.owner()), (2, None));
+    assert!(!to(&mut x, last, 2000.));
+    assert_eq!((hint(&x), x.widget_pointer.rest_deadline()), (None, None));
+    assert!(to(&mut x, first, 3000.), "the click is not in the way");
 }
 
 #[test]

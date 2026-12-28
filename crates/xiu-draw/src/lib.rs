@@ -14,7 +14,8 @@ mod page_text;
 pub use drawer::page_strikes;
 #[cfg(feature = "display-list")]
 pub use drawer::{
-    DrawError, DrawReport, Drawer, ImageSource, Rgba8Image, Skipped, Stuck, Target, stuck,
+    DrawError, DrawReport, Drawer, ImageSource, Index, Rgba8Image, Skipped, Spent, Stuck, Target,
+    stuck,
 };
 #[cfg(feature = "display-list")]
 pub use page_text::{PageGlyph, PageRasterizer};

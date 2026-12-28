@@ -211,6 +211,8 @@ pub struct Tube {
     carried: Option<(Beam, f64)>,
     /// Nobody saw what was switched ([`Tube::end`]): the next moment asked for is at rest.
     unseen: bool,
+    /// No frame of this switch was on the screen yet ([`Tube::wait`]).
+    waits: bool,
 }
 
 impl Tube {
@@ -222,7 +224,24 @@ impl Tube {
             switch: 0,
             carried: None,
             unseen: false,
+            waits: false,
         }
+    }
+
+    /// Before a frame at `now` is made: a switch of which no frame was on the screen yet is still where it began,
+    /// however long that took.
+    pub fn wait(&mut self, now: u64) {
+        if self.waits
+            && let Some((_, at)) = &mut self.turned
+        {
+            *at = now;
+        }
+    }
+
+    /// A frame is on the screen at `now`. The time of a switch counts from its first one.
+    pub fn frame_shown(&mut self, now: u64) {
+        self.wait(now);
+        self.waits = false;
     }
 
     /// At rest at once, as for an overlay that is `shown`. The switches stay counted, so the
@@ -303,6 +322,7 @@ impl Tube {
             self.shown = shown;
             self.switch = self.switch.wrapping_add(1);
             self.turned = Some((level, now));
+            self.waits = true;
             self.carried = beam.map(|beam| (beam, within));
         }
         let level = self.level(now);
@@ -470,6 +490,30 @@ mod tests {
         assert_eq!(t.follow(false, 10_000 + TUBE_OFF_MS, true), None);
         assert_eq!(t.level(10_000 + TUBE_OFF_MS), 0.0);
         assert!(!t.going_off() && !t.moving());
+    }
+
+    #[test]
+    fn the_time_of_a_switch_counts_from_its_first_frame_on_the_screen() {
+        let mut t = Tube::new(false);
+        // Three frames are made and missed, and the one that is shown takes long.
+        for now in [0, 300, 900] {
+            t.wait(now);
+            assert_eq!(level(&mut t, true, now), Some(0.0), "{now}");
+        }
+        t.frame_shown(1500);
+        t.wait(1600);
+        let on = level(&mut t, true, 1600).unwrap();
+        assert!((on - 100.0 / TUBE_ON_MS as f64).abs() < 1e-12);
+        // The frames after the first one change nothing.
+        t.frame_shown(1650);
+        // Turned round, it stays where it was until that is seen.
+        t.wait(1700);
+        let turned = level(&mut t, false, 1700).unwrap();
+        t.wait(2500);
+        assert_eq!(level(&mut t, false, 2500), Some(turned));
+        assert!((turned - 200.0 / TUBE_ON_MS as f64).abs() < 1e-12);
+        t.frame_shown(3000);
+        assert_eq!(t.follow(false, 3000 + TUBE_OFF_MS, true), None);
     }
 
     #[test]

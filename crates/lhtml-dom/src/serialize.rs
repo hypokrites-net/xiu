@@ -1,7 +1,9 @@
 //! The tree written out for tests: the html5lib-tests dump, and HTML.
 
+use std::borrow::Cow;
+
 use crate::document::Document;
-use crate::node::{AttrName, Element, Namespace, NodeData, NodeId};
+use crate::node::{AttrName, Attribute, Element, Namespace, NodeData, NodeId};
 
 /// Whether an HTML element of this local name is void: it has no end tag and no contents
 /// (HTML's "void elements", with the obsolete ones the serializer still knows).
@@ -170,19 +172,27 @@ impl Document {
             Node(NodeId, String),
             End(NodeId),
         }
-        let default = around
-            .filter(|&id| self.prefix(id).is_none())
-            .and_then(|id| self.element(id));
-        let default = default.map_or("", |element| element.name.ns.url());
+        // The default namespace inside an element that is in `default` itself.
+        let default_in = |id: NodeId, element: &Element, default: String| match self.xml_prefix(id) {
+            None => element.name.ns.url().to_owned(),
+            Some(_) => declared(element, None).map_or(default, str::to_owned),
+        };
+        let default = around.and_then(|id| Some(default_in(id, self.element(id)?, String::new())));
+        let default = default.unwrap_or_default();
         let mut out = String::new();
-        let mut stack: Vec<_> = nodes.map(|id| Step::Node(id, default.into())).collect();
+        let mut stack: Vec<_> = nodes.map(|id| Step::Node(id, default.clone())).collect();
         stack.reverse();
-        let name = |id: NodeId, element: &Element| match self.prefix(id) {
+        // What is above the output declares nothing in it.
+        let outside = match (around, stack.first()) {
+            (Some(id), _) | (None, Some(&Step::Node(id, _))) => self.parent(id),
+            _ => None,
+        };
+        let name = |id: NodeId, element: &Element| match self.xml_prefix(id) {
             Some(prefix) => format!("{prefix}:{}", element.name.local),
             None => element.name.local.clone(),
         };
         while let Some(step) = stack.pop() {
-            let (id, mut default) = match step {
+            let (id, default) = match step {
                 Step::Node(id, default) => (id, default),
                 Step::End(id) => {
                     if let Some(element) = self.element(id) {
@@ -196,51 +206,61 @@ impl Document {
                     NodeData::Text(text) if self.is_cdata_section(id) => {
                         out.push_str(&format!("<![CDATA[{text}]]>"));
                     }
-                    NodeData::Text(text) => escape_into(text, false, &mut out),
-                    _ => self.serialize_node(id, false, &mut out, &mut Vec::new()),
+                    NodeData::Text(text) => escape_xml_into(text, false, &mut out),
+                    _ => self.serialize_node(id, false, Purpose::Script, &mut out, &mut Vec::new()),
                 }
                 continue;
             };
             out.push('<');
             out.push_str(&name(id, element));
             let ns = element.name.ns.url();
-            let declared = |prefix: Option<&str>| {
-                element.attrs.iter().any(|attr| {
-                    attr.name.ns == Some(Namespace::Xmlns)
-                        && attr.name.prefix.as_deref() == prefix.map(|_| "xmlns")
-                        && attr.name.local == prefix.unwrap_or("xmlns")
-                })
-            };
-            match self.prefix(id) {
-                None if ns != default => {
-                    if !declared(None) {
-                        out.push_str(" xmlns=\"");
-                        escape_into(ns, true, &mut out);
-                        out.push('"');
-                    }
-                    default = ns.into();
-                }
-                Some(prefix) if !declared(Some(prefix)) => {
-                    let above = self.ancestors(id).filter_map(|id| Some((id, self.element(id)?)));
-                    let known = Some(id) != around
-                        && above
-                            .take(64)
-                            .any(|(id, element)| self.prefix(id) == Some(prefix) && element.name.ns.url() == ns);
-                    if !known {
-                        out.push_str(&format!(" xmlns:{prefix}=\""));
-                        escape_into(ns, true, &mut out);
-                        out.push('"');
-                    }
-                }
-                _ => {}
-            }
-            for attr in &element.attrs {
-                out.push(' ');
-                out.push_str(&attr.name.qualified());
-                out.push_str("=\"");
-                escape_into(&attr.value, true, &mut out);
+            let own = self.xml_prefix(id);
+            if own.is_none() && ns != default && declared(element, None) != Some(ns) {
+                out.push_str(" xmlns=\"");
+                escape_xml_into(ns, true, &mut out);
                 out.push('"');
             }
+            let mut prefixes = Vec::new();
+            for prefix in own.into_iter().chain(element.attrs.iter().filter_map(attr_prefix)) {
+                if matches!(prefix, "xml" | "xmlns") || prefixes.contains(&prefix) {
+                    continue;
+                }
+                prefixes.push(prefix);
+                let ns = self.xml_binding(id, prefix, true);
+                let above = || {
+                    self.ancestors(id)
+                        .take_while(|&id| Some(id) != outside)
+                        .take(64)
+                        .find_map(|id| self.xml_binding(id, prefix, Some(id) != around))
+                };
+                if declared(element, Some(prefix)) != ns && above() != ns {
+                    out.push_str(&format!(" xmlns:{prefix}=\""));
+                    escape_xml_into(ns.unwrap_or_default(), true, &mut out);
+                    out.push('"');
+                }
+            }
+            for attr in &element.attrs {
+                // A declaration that contradicts the element's own name does not count.
+                let contradicts = attr.name.ns == Some(Namespace::Xmlns)
+                    && attr.value != ns
+                    && match &attr.name.prefix {
+                        None => own.is_none(),
+                        Some(_) => own == Some(attr.name.local.as_str()),
+                    };
+                if contradicts {
+                    continue;
+                }
+                out.push(' ');
+                if let Some(prefix) = attr_prefix(attr) {
+                    out.push_str(prefix);
+                    out.push(':');
+                }
+                out.push_str(&attr.name.local);
+                out.push_str("=\"");
+                escape_xml_into(&attr.value, true, &mut out);
+                out.push('"');
+            }
+            let default = default_in(id, element, default);
             let parent = element.template_contents.unwrap_or(id);
             if self.first_child(parent).is_none() {
                 let html = element.name.ns == Namespace::Html;
@@ -262,6 +282,28 @@ impl Document {
             stack[start..].reverse();
         }
         out
+    }
+
+    /// The prefix an element is written with in XML, whose own namespace cannot be a default one.
+    fn xml_prefix(&self, id: NodeId) -> Option<&str> {
+        let own = self
+            .element(id)
+            .is_some_and(|element| element.name.ns == Namespace::Xml);
+        if own { Some("xml") } else { self.prefix(id) }
+    }
+
+    /// The namespace that the element `id` gives `prefix` by its name or its declarations. If it is `written` itself,
+    /// the names of its attributes count too, as their prefixes are declared with it.
+    fn xml_binding(&self, id: NodeId, prefix: &str, written: bool) -> Option<&str> {
+        let element = self.element(id)?;
+        if self.xml_prefix(id) == Some(prefix) {
+            return Some(element.name.ns.url());
+        }
+        declared(element, Some(prefix)).or_else(|| {
+            let mut attrs = element.attrs.iter();
+            let attr = attrs.find(|attr| written && attr_prefix(attr) == Some(prefix))?;
+            attr.name.ns.as_ref().map(Namespace::url)
+        })
     }
 
     fn serialize_html(&self, first: HtmlStep, purpose: Purpose) -> Result<String, NodeId> {
@@ -315,7 +357,7 @@ impl Document {
                     }
                     // The newline that a parser drops again is not what the standard gives a script.
                     let whole = purpose != Purpose::Script;
-                    self.serialize_node(node, raw_parent, &mut out, &mut stack);
+                    self.serialize_node(node, raw_parent, purpose, &mut out, &mut stack);
                     if whole && self.starts_with_newline(node) {
                         out.push('\n');
                     }
@@ -331,7 +373,7 @@ impl Document {
                     }
                     if let Some(element) = self.element(node) {
                         out.push_str("</");
-                        out.push_str(&element.name.local);
+                        out.push_str(&self.html_name(node, element));
                         out.push('>');
                     }
                 }
@@ -340,14 +382,27 @@ impl Document {
         Ok(out)
     }
 
+    /// The name HTML writes an element's tags with: the prefix counts only in the namespaces HTML does not know.
+    fn html_name<'a>(&self, id: NodeId, element: &'a Element) -> Cow<'a, str> {
+        let local = &element.name.local;
+        match self.prefix(id) {
+            Some(prefix) if !matches!(element.name.ns, Namespace::Html | Namespace::Svg | Namespace::MathMl) => {
+                Cow::Owned(format!("{prefix}:{local}"))
+            }
+            _ => Cow::Borrowed(local),
+        }
+    }
+
     /// Whether a parser would drop the first newline of what this element holds.
     fn starts_with_newline(&self, id: NodeId) -> bool {
         ["pre", "listing", "textarea"]
             .iter()
             .any(|name| self.is_html_element(id, name))
             && self
-                .first_child(id)
-                .and_then(|child| self.text(child))
+                .children(id)
+                .map(|child| self.text(child))
+                .find(|&text| text != Some(""))
+                .flatten()
                 .is_some_and(|s| s.starts_with('\n'))
     }
 
@@ -387,8 +442,12 @@ impl Document {
         })
     }
 
-    /// What `id` holds (a `template`'s contents for a template), to serialize next.
+    /// What `id` holds (a `template`'s contents for a template, nothing for a void element), to serialize next.
     fn push_html_children(&self, id: NodeId, stack: &mut Vec<HtmlStep>) {
+        let void = |e: &Element| e.name.ns == Namespace::Html && is_void_element(&e.name.local);
+        if self.element(id).is_some_and(void) {
+            return;
+        }
         let raw = self
             .element(id)
             .is_some_and(|e| e.name.ns == Namespace::Html && is_raw_text_parent(&e.name.local));
@@ -406,7 +465,23 @@ impl Document {
 
     /// One node: a leaf whole, an element's start tag, with its contents and end tag
     /// pushed to come next.
-    fn serialize_node(&self, id: NodeId, raw_parent: bool, out: &mut String, stack: &mut Vec<HtmlStep>) {
+    fn serialize_node(
+        &self,
+        id: NodeId,
+        raw_parent: bool,
+        purpose: Purpose,
+        out: &mut String,
+        stack: &mut Vec<HtmlStep>,
+    ) {
+        // A parser makes a newline of a raw carriage return, but the standard gives a script the character.
+        let escape_into = |text: &str, attribute: bool, out: &mut String| {
+            for (index, part) in text.split('\r').enumerate() {
+                if index > 0 {
+                    out.push_str(if purpose == Purpose::Script { "\r" } else { "&#13;" });
+                }
+                escape_into(part, attribute, out);
+            }
+        };
         match self.data(id) {
             NodeData::Document | NodeData::DocumentFragment => stack.push(HtmlStep::Children(id)),
             NodeData::Doctype(doctype) => {
@@ -447,10 +522,16 @@ impl Document {
             NodeData::Element(element) => {
                 let name = &element.name.local;
                 out.push('<');
-                out.push_str(name);
+                out.push_str(&self.html_name(id, element));
                 for attr in &element.attrs {
                     out.push(' ');
-                    out.push_str(&attr.name.qualified());
+                    if attr.name.ns == Some(Namespace::XLink) {
+                        out.push_str("xlink:");
+                    } else if let Some(prefix) = attr_prefix(attr) {
+                        out.push_str(prefix);
+                        out.push(':');
+                    }
+                    out.push_str(&attr.name.local);
                     out.push_str("=\"");
                     escape_into(&attr.value, true, out);
                     out.push('"');
@@ -514,12 +595,47 @@ fn dump_attr_name(name: &AttrName) -> String {
     }
 }
 
+/// The prefix an attribute is written with: the usual one for the namespaces that have one, else its own.
+fn attr_prefix(attr: &Attribute) -> Option<&str> {
+    match attr.name.ns {
+        Some(Namespace::Xml) => Some("xml"),
+        Some(Namespace::Xmlns) => (attr.name.local != "xmlns").then_some("xmlns"),
+        Some(Namespace::XLink) => attr.name.prefix.as_deref().or(Some("xlink")),
+        _ => attr.name.prefix.as_deref(),
+    }
+}
+
+/// What an element's `xmlns:prefix` attribute says, or its `xmlns` without a prefix.
+fn declared<'a>(element: &'a Element, prefix: Option<&str>) -> Option<&'a str> {
+    let declares = |attr: &&Attribute| {
+        attr.name.ns == Some(Namespace::Xmlns)
+            && attr.name.prefix.as_deref() == prefix.map(|_| "xmlns")
+            && attr.name.local == prefix.unwrap_or("xmlns")
+    };
+    element.attrs.iter().find(declares).map(|attr| attr.value.as_str())
+}
+
+/// Escapes text for XML, which has no `&nbsp;`. A parser would make spaces of an attribute's tabs and line ends.
+fn escape_xml_into(text: &str, attribute: bool, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '\r' => out.push_str("&#13;"),
+            '\n' if attribute => out.push_str("&#10;"),
+            '\t' if attribute => out.push_str("&#9;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attribute => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+}
+
 /// HTML's "escaping a string": `&` and U+00A0 always, `"` in attribute values; `<` and
 /// `>` everywhere (in attribute values too, as the Living Standard now asks).
 fn escape_into(text: &str, attribute: bool, out: &mut String) {
     for c in text.chars() {
         match c {
-            '\r' => out.push_str("&#13;"),
             '&' => out.push_str("&amp;"),
             '\u{a0}' => out.push_str("&nbsp;"),
             '<' => out.push_str("&lt;"),

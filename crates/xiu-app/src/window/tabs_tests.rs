@@ -149,6 +149,7 @@ fn desktop(starter: &dyn Starter) -> Launchers<'_> {
         shell: starter,
         wsl: starter,
         ssh: starter,
+        telnet: starter,
     }
 }
 
@@ -226,6 +227,105 @@ fn the_console_has_no_tab_and_stays_when_a_tab_is_closed_and_when_the_last_one_g
     assert_eq!((tabs(&x), x.surfaces.active_id()), (0, CONSOLE));
 }
 
+/// Closing the window asks nothing, whatever its tab runs. Each kind of tab gets Ctrl+C first. The idle one is closed
+/// at once and the busy one as soon as its program has ended; what Xiu cannot see into, or what ignores Ctrl+C, is
+/// closed when the time is over and not before. Nothing is ended by force, and the window's end is never later than
+/// four seconds after it was asked for.
+#[test]
+fn quitting_asks_nothing_and_closes_every_kind_of_tab_within_the_limit() {
+    use crate::tab::tests::Harness;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let process = |pid, name: &str, idle_helper| xiu_pty::Proc {
+        pid,
+        name: name.into(),
+        idle_helper,
+    };
+    let shell = || process(71, "shell", false);
+    let busy = || Some(vec![shell(), process(72, "editor", false)]);
+    let helped = Some(vec![shell(), process(72, "zeta", true)]);
+    // What runs, the program of the tab, when that ends by itself, and when the tab is closed (half seconds).
+    for (case, running, profile, ends, closed) in [
+        ("idle", Some(vec![shell()]), "shell", None, 0),
+        ("idle with a helper", helped, "shell", None, 0),
+        ("busy", busy(), "shell", Some(2), 2),
+        ("ignores Ctrl+C", busy(), "shell", None, 6),
+        ("opaque", Some(vec![shell()]), "ssh", None, 6),
+        ("opaque, and gone", Some(vec![shell()]), "ssh", Some(1), 1),
+        ("unreadable", None, "shell", None, 6),
+    ] {
+        let mut h = Harness::new(Kind::Linux);
+        *h.running.lock().unwrap() = running;
+        h.tab.profile = profile.into();
+        let mut x = ui(h.tab);
+        assert!(x.quits(CloseTarget::Window), "{case}");
+        assert!(x.surfaces.widget().is_none(), "{case} was asked about");
+        assert_eq!(recv(&h.writes), [3], "{case}");
+        let begun = x.started.elapsed();
+        let mut plan = x.shutdown.take().unwrap();
+        for half in 0..closed {
+            if ends == Some(half) {
+                *h.running.lock().unwrap() = Some(Vec::new());
+            }
+            let at = begun + Duration::from_millis(500) * half;
+            assert!(plan.tick(at).is_some(), "{case}");
+            assert!(h.closed.try_recv().is_err(), "{case} at {half}");
+        }
+        if ends == Some(closed) {
+            *h.running.lock().unwrap() = Some(Vec::new());
+        }
+        let at = begun + Duration::from_millis(500) * closed;
+        assert!(plan.tick(at).is_some(), "{case}");
+        recv(&h.closed);
+        assert_eq!(plan.tick(at + Duration::from_secs(1)), None, "{case}");
+        assert_eq!(h.forced.load(Ordering::SeqCst), 0, "{case}");
+    }
+}
+
+/// What a person changed last is on the disk before the window goes: nothing comes after that would keep it.
+#[test]
+fn quitting_keeps_the_settings_and_the_place_of_the_window() {
+    let mut x = ui(Harness::new(Kind::Linux).tab);
+    let place = xiu_core::WindowPlace {
+        x: 10,
+        y: 20,
+        w: 900,
+        h: 600,
+        maximised: false,
+        dpi: 96,
+    };
+    x.tracker.set(PlaceTracker::new(Some(place)));
+    let shell = x.shell.as_mut().unwrap();
+    shell.choose_asks_to_quit(false);
+    shell.opened_by_hand(xiu_core::recent::Recent::Profile("work".into()));
+    assert!(x.quits(CloseTarget::Window));
+    assert_eq!(x.store.load_ask_quit().unwrap(), Some(false));
+    assert_eq!(x.store.load_recent().unwrap().as_deref(), Some("on p:work"));
+    assert_eq!(x.store.load().unwrap(), Some(place));
+}
+
+/// The setting brings the question of the whole window back, and one tab's close asks with it and without it.
+#[test]
+fn the_setting_asks_before_quitting_and_one_tab_always_asks() {
+    for asks in [false, true] {
+        let h = Harness::new(Kind::Linux);
+        *h.running.lock().unwrap() = None;
+        let mut x = ui(h.tab);
+        x.shell.as_mut().unwrap().set_asks_to_quit(asks);
+        assert!(!x.quits(CloseTarget::Tab) && x.shutdown.is_none());
+        assert!(!x.request_next_close(CloseTarget::Tab));
+        assert_eq!(x.surfaces.owner(), Some(Owner::Tab), "the tab asks");
+        x.answer_widget(1, MenuOutcome::Activate(menu::Action::Cancel));
+        assert_eq!(x.quits(CloseTarget::Window), !asks);
+        assert_eq!(x.shutdown.is_none(), asks);
+        if asks {
+            assert!(!x.request_next_close(CloseTarget::Window));
+            assert_eq!(x.surfaces.owner(), Some(Owner::Window));
+            assert!(h.writes.try_recv().is_err() && h.closed.try_recv().is_err());
+        }
+    }
+}
+
 #[test]
 fn closing_the_window_asks_for_the_console_s_programs_after_those_of_the_tabs() {
     let h = Harness::numbered(CONSOLE, Kind::Linux);
@@ -297,6 +397,7 @@ fn the_window_starts_its_console_and_a_named_profile_opens_in_front_of_it() {
             shell: &shell,
             wsl: &wsl,
             ssh: &ssh,
+            telnet: &ssh,
         });
         let started = (shell.calls(), wsl.calls(), ssh.calls());
         assert_eq!(started, calls, "{commands:?}");
@@ -326,6 +427,7 @@ fn the_console_has_the_look_of_a_default_profile_on_another_computer_and_nothing
         shell: &shell,
         wsl: &shell,
         ssh: &ssh,
+        telnet: &ssh,
     });
     x.select_id(CONSOLE);
     let shell = x.shell.as_ref().unwrap();
@@ -482,8 +584,14 @@ fn a_window_starts_with_its_row_and_shows_the_shell_when_asked() {
     x.startup(&host);
     assert!(!x.shown() && !x.surfaces.attempted);
     assert_eq!(starter.calls(), 0, "the shell waits until it is seen");
-    assert_eq!(x.surfaces.active_id(), CONSOLE);
-    assert_eq!(x.surfaces.marked(x.shown()), ROOT, "λ is not red");
+    // With pages the first tab is one on which a session is picked, and that is in front.
+    let front = if cfg!(feature = "page") {
+        (1, 1)
+    } else {
+        (CONSOLE, ROOT)
+    };
+    let marked = x.surfaces.marked(x.shown());
+    assert_eq!((x.surfaces.active_id(), marked), front, "λ is not red");
     assert!(x.tip().unwrap().contains("Ctrl+Shift+`"));
     // λ brings it up, it starts, and nobody is told how again.
     x.use_bar(Bar::Select(CONSOLE), &host);
@@ -1218,6 +1326,96 @@ fn ssh_address_profile_and_retry_use_only_resolved_desktop_argv() {
         x.surfaces.tabs.current().unwrap().label().state,
         "verifying"
     );
+}
+
+/// By the line, by a command, by a profile and again. What the server does is in the tests of the tab.
+#[test]
+fn a_telnet_address_opens_its_own_starter_and_says_that_it_is_not_secret() {
+    let mut x = with_profiles(&[
+        "new router telnet://192.0.2.1:2323",
+        "set router args --enter cr --text koi8-r",
+    ]);
+    let absent = OnceStarter::unavailable();
+    let telnet = OnceStarter::unavailable();
+    let host = Launchers {
+        telnet: &telnet,
+        ..desktop(&absent)
+    };
+    let args = || telnet.args.lock().unwrap().join(" ");
+    x.open_profile("router", true, &host);
+    assert_eq!(args(), "192.0.2.1 2323 --enter cr --text koi8-r");
+    telnet.args.lock().unwrap().clear();
+    x.retry_start(&host);
+    assert_eq!(args(), "192.0.2.1 2323 --enter cr --text koi8-r");
+    run(&mut x, "tab new telnet://box.test", &host);
+    assert_eq!(args(), "box.test 23");
+    run(&mut x, "open telnet://[::1]:7000", &host);
+    assert_eq!(args(), "::1 7000");
+    assert_eq!((telnet.calls(), absent.calls()), (4, 0));
+
+    let slot = x.surfaces.tabs.current().unwrap();
+    assert_eq!(slot.label().url, "telnet://[::1]:7000");
+    assert!(slot.label().not_secret());
+    assert_eq!(slot.place(), xiu_render::Place::Remote);
+    assert_eq!(slot.remote_host(), Some("::1"));
+    let lines = x.surfaces.tab_lines(slot.id).unwrap().join("\n");
+    assert!(lines.contains("Not secret"), "{lines}");
+
+    // A login in the address goes nowhere: not to a server, not into the row, not to what is remembered.
+    let tabs = x.surfaces.tabs.order.len();
+    for address in ["telnet://ada:geheim@box.test", "telnet://ada@box.test"] {
+        x.open_text(address, &host);
+        let told = x.surfaces.message.take().unwrap();
+        assert!(
+            told.contains("no password") && !told.contains("geheim"),
+            "{told}"
+        );
+    }
+    assert_eq!((telnet.calls(), x.surfaces.tabs.order.len()), (4, tabs));
+    let kept = x.store.load_recent().unwrap().unwrap_or_default();
+    assert!(!kept.contains("ada"), "{kept}");
+    x.open_text("telnet://box.test", &host);
+    let kept = x.store.load_recent().unwrap().unwrap_or_default();
+    assert!(!kept.contains("geheim"), "{kept}");
+}
+
+#[test]
+fn both_menus_of_a_telnet_tab_reach_its_server_and_no_other_tab_has_the_row() {
+    use crate::window::access::surface_tests::{show, tree};
+    use std::io::Read;
+    use xiu_core::telnet::Ask;
+    let (tab, mut server) = crate::tab::telnet::tests::connected();
+    let mut x = empty_ui(WakeSender::new((), |_, _| true));
+    x.surfaces.front = Front::Tab;
+    x.surfaces.tabs.push("telnet://box.test:2323", "Telnet");
+    x.surfaces.attach(tab);
+    x.surfaces.access.connect();
+    show(&mut x);
+    assert_eq!(x.surfaces.tabs.current().unwrap().state(), "connected");
+    let told = tree(&x);
+    let spoken = "remote, not secret, connected, telnet://box.test:2323";
+    assert!(told.nodes.iter().any(|node| node.description == spoken));
+    let has = |x: &mut Xiu<()>| {
+        let menu = x.surfaces.menu.take().unwrap();
+        menu.items.iter().any(|item| item.id == "xiu.telnet")
+    };
+    x.open_tab_menu(1);
+    assert!(has(&mut x));
+    x.terminal_menu(0, (0., 0.), None);
+    assert!(has(&mut x));
+    x.tab_choice(1, menu::Action::Telnet(Ask::Break));
+    x.terminal_choice(1, menu::Action::Telnet(Ask::AreYouThere));
+    let mut got = [0; 4];
+    server.read_exact(&mut got).unwrap();
+    assert_eq!(got, [255, 243, 255, 246]);
+
+    let mut x = ui(Harness::new(Kind::Linux).tab);
+    x.surfaces.access.connect();
+    show(&mut x);
+    x.open_tab_menu(1);
+    assert!(!has(&mut x));
+    x.terminal_menu(0, (0., 0.), None);
+    assert!(!has(&mut x));
 }
 
 #[test]
@@ -2106,6 +2304,7 @@ fn an_ssh_tab_is_on_another_computer_and_wsl_is_this_one() {
             plugin: "host",
             ground: xiu_render::Ground::Tag,
             items: vec![here],
+            hint: String::new(),
         }],
         programs: Vec::new(),
     };
@@ -2279,14 +2478,14 @@ fn the_rows_setting_is_changed_by_a_command_and_kept_with_the_windows_settings()
     };
     let is = |x: &Xiu<()>| (x.surfaces.row.plugins().join(" "), x.surfaces.row.look());
     use xiu_render::RowLook::{Classic, Vivid};
-    // As Xiu comes: all four in their order, in the first set of colours, and nothing is written for that.
+    // As Xiu comes: all five in their order, in the first set of colours, and nothing is written for that.
     start(&mut x);
-    assert_eq!(is(&x), ("load date time host".into(), Classic));
+    assert_eq!(is(&x), ("load gpu date time host".into(), Classic));
     assert_eq!(x.store.load_row().unwrap(), None);
     enter(&mut x, "row");
     assert_eq!(
         said(&x),
-        "row: load date time host (at: bottom, colours: classic)"
+        "row: load gpu date time host (at: bottom, colours: classic)"
     );
     assert_eq!(x.store.load_row().unwrap(), None);
     enter(&mut x, "row set time host");
@@ -2305,7 +2504,7 @@ fn the_rows_setting_is_changed_by_a_command_and_kept_with_the_windows_settings()
     enter(&mut x, "row set time weather");
     assert_eq!(
         said(&x),
-        "row: no plug-in called weather (there are: load, date, time, host)"
+        "row: no plug-in called weather (there are: load, gpu, date, time, host)"
     );
     enter(&mut x, "row colours neon");
     assert_eq!(
@@ -2331,6 +2530,10 @@ fn the_rows_setting_is_changed_by_a_command_and_kept_with_the_windows_settings()
     assert_eq!(is(&x), (String::new(), Vivid));
     // What was kept by a Xiu with other plug-ins is not taken in part.
     x.store.save_row("vivid time weather").unwrap();
+    start(&mut x);
+    assert_eq!(is(&x), ("load gpu date time host".into(), Classic));
+    // A row that somebody chose before there was a `gpu` stays as it is, also when it was all that there was.
+    x.store.save_row("classic load date time host").unwrap();
     start(&mut x);
     assert_eq!(is(&x), ("load date time host".into(), Classic));
     // Its place is kept beside that, by itself.

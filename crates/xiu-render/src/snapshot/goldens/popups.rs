@@ -35,6 +35,8 @@ fn two_submenus(long: &str) -> Menu {
     ];
     let mut menu = window_menu();
     menu.items[2].label = long.into();
+    // Beside the one row that these pictures need.
+    menu.items[1].children.truncate(1);
     menu.items[1].children.push(size);
     assert_eq!(menu::activate(&mut menu, 1), menu::MenuOutcome::Stay);
     assert_eq!(menu::activate(&mut menu, 1), menu::MenuOutcome::Stay);
@@ -185,7 +187,7 @@ fn a_panel_of_settings_lies_on_the_text_with_its_title_and_its_cross() {
         account: String::new(),
     });
     let prefs = Preferences::new(&shell);
-    let grid = ground(84, 32);
+    let grid = ground(84, 37);
     let mut scene = TestConsole::new(&gpu, &grid, 1., 5 * 512 * 512);
     let cell = scene.painter.cell();
     let layout = menu_layout(&prefs.menu, scene.size, cell, 1.);

@@ -1,23 +1,16 @@
 //! A list box's scrolling (HTML §15.5.15): the bar over its end edge, the options a page
 //! key passes and the option brought into view.
-use super::{Elements, Input, forms::Forms};
-use lhtml_css::properties::{Direction, ScrollbarWidth};
+use super::{Elements, Input};
 use lhtml_dom::{Document, NodeId};
-use lhtml_layout::{BoxFragment, Fragment, FragmentTree, Rect};
+use lhtml_layout::{BoxFragment, Fragment, FragmentTree, Rect, ScrollBar};
 use std::collections::HashMap;
-use std::sync::Arc;
-
-/// The bar's thickness and its thumb's least length, in CSS px.
-const BAR: f32 = 8.;
-const MIN_THUMB: f32 = 16.;
 
 /// The overlay scroll bar of a list box with more rows than it shows.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Bar {
     node: NodeId,
-    /// The scrollport where it was laid out, before what moves the box.
-    port: Rect,
-    left: bool,
+    /// Where it was laid out, before what moves the box.
+    place: ScrollBar,
     offset: f32,
     range: f32,
 }
@@ -31,36 +24,28 @@ pub(super) struct Press {
 }
 
 impl Bar {
-    /// The bar of a box that scrolls. One with `scrollbar-width: none` still scrolls, without a
-    /// bar (css-scrollbars-1 §4).
+    /// The bar down a box that scrolls.
     pub(super) fn of(b: &BoxFragment, node: NodeId, x: f32, y: f32) -> Option<Bar> {
-        let range = b.scroll_range().height;
-        let shown = b.style.overflow_y.user_scrollable() && b.style.scrollbar_width != ScrollbarWidth::None;
-        (range >= 1. && b.scrollable_overflow.is_some() && shown).then(|| Bar {
+        let [down, _] = b.scroll_bars();
+        down.map(|bar| Bar {
             node,
-            port: b.padding_box().translate(x, y),
-            left: b.style.direction == Direction::Rtl,
+            place: ScrollBar {
+                track: bar.track.translate(x, y),
+                thumb: bar.thumb.translate(x, y),
+            },
             offset: b.scroll_offset.1,
-            range,
+            range: b.scroll_range().height,
         })
-    }
-
-    fn thumb(&self) -> Rect {
-        let Rect { x, y, width, height } = self.port;
-        let bar = BAR.min(width);
-        let length = (height * height / (height + self.range)).max(MIN_THUMB.min(height));
-        let along = (height - length) * self.offset / self.range;
-        let x = if self.left { x } else { x + width - bar };
-        Rect::new(x, y + along, bar, length)
     }
 
     /// How far the scroll position moves for the thumb to start at `top`.
     fn dragged(&self, top: f32) -> f32 {
-        let room = self.port.height - self.thumb().height;
+        let ScrollBar { track, thumb } = self.place;
+        let room = track.height - thumb.height;
         if room <= 0. {
             return 0.;
         }
-        ((top - self.port.y) / room) * self.range - self.offset
+        ((top - track.y) / room) * self.range - self.offset
     }
 }
 
@@ -77,7 +62,7 @@ impl Elements {
             .find(|&n| self.forms.list_box(n))?;
         let bar = self.bar(node)?;
         let (x, y) = self.hits.local(node, (x, y), self.scroll)?;
-        let thumb = bar.thumb();
+        let thumb = bar.place.thumb;
         (x >= thumb.x && x < thumb.right()).then_some((bar, y))
     }
 
@@ -109,7 +94,7 @@ impl Elements {
             _ => return None,
         };
         let (&bar, y) = self.bar_at(doc, x, y)?;
-        let thumb = bar.thumb();
+        let thumb = bar.place.thumb;
         let on_thumb = y >= thumb.y && y < thumb.bottom();
         if down {
             self.bar_press = Some(Press {
@@ -117,7 +102,7 @@ impl Elements {
                 grab: on_thumb.then_some(y - thumb.y),
             });
         }
-        let page = bar.port.height * crate::scroll::PAGE;
+        let page = bar.place.track.height * crate::scroll::PAGE;
         Some((
             bar.node,
             if on_thumb {
@@ -128,38 +113,6 @@ impl Elements {
                 page
             },
         ))
-    }
-
-    /// Gives each list box's fragment its bar's thumb, for painting.
-    pub(super) fn place_bars(&self, tree: &mut FragmentTree, styles: &lhtml_css::StyleMap) {
-        fn holds(children: &[Fragment], forms: &Forms) -> bool {
-            children.iter().any(|child| match child {
-                Fragment::Box(b) => b.node.is_some_and(|n| forms.list_box(n)) || holds(&b.children, forms),
-                Fragment::Line(l) => holds(&l.children, forms),
-                Fragment::Text(_) => false,
-            })
-        }
-        fn walk(children: &mut Vec<Fragment>, forms: &Forms, styles: &lhtml_css::StyleMap) {
-            for child in children {
-                match child {
-                    Fragment::Box(b) => {
-                        if let Some(n) = b.node.filter(|&n| forms.list_box(n) && !styles.in_base_list(n)) {
-                            let thumb = Bar::of(b, n, 0., 0.).map(|bar| bar.thumb());
-                            b.scroll_thumb = thumb.map(|t| Box::new(t.translate(-b.content.x, -b.content.y)));
-                        } else if holds(&b.children, forms) {
-                            walk(Arc::make_mut(&mut b.children), forms, styles);
-                        }
-                    }
-                    Fragment::Line(l) => walk(&mut l.children, forms, styles),
-                    Fragment::Text(_) => {}
-                }
-            }
-        }
-        if self.forms.order.iter().any(|&n| self.forms.list_box(n))
-            && let Some(root) = &mut tree.root
-        {
-            walk(Arc::make_mut(&mut root.children), &self.forms, styles);
-        }
     }
 
     /// Tells the forms how far a page key moves the focused list box's active option: to

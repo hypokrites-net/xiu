@@ -201,6 +201,21 @@ pub struct Shell {
     row_at_changed: bool,
     right_click: crate::controls::RightClick,
     right_click_changed: bool,
+    /// Whether the window shows its frames a second (`frames`).
+    frames: bool,
+    frames_changed: bool,
+    /// What a new tab is (`new-tabs`), and what was opened last (`recent`).
+    new_tabs: crate::controls::NewTabs,
+    new_tabs_changed: bool,
+    /// Whether closing the window asks about the programs in its tabs.
+    asks_to_quit: bool,
+    asks_to_quit_changed: bool,
+    sites: Option<crate::sites::Sites>,
+    sites_changed: bool,
+    recents: crate::recent::Recents,
+    recents_changed: bool,
+    /// The change was about the places that are off the page.
+    off_changed: bool,
     /// Consumed once by the window, regardless of the input path.
     requested_title: Option<String>,
     requested_times: Option<bool>,
@@ -296,6 +311,17 @@ impl Shell {
             row_at_changed: false,
             right_click: Default::default(),
             right_click_changed: false,
+            frames: false,
+            frames_changed: false,
+            new_tabs: Default::default(),
+            new_tabs_changed: false,
+            asks_to_quit: false,
+            asks_to_quit_changed: false,
+            sites: None,
+            sites_changed: false,
+            recents: Default::default(),
+            recents_changed: false,
+            off_changed: false,
             requested_title: None,
             requested_times: None,
             requested_scene: None,
@@ -487,6 +513,151 @@ impl Shell {
     /// What to keep after somebody chose.
     pub fn take_right_click_change(&mut self) -> Option<crate::controls::RightClick> {
         std::mem::take(&mut self.right_click_changed).then_some(self.right_click)
+    }
+
+    /// Whether the window shows its frames a second.
+    pub fn frames(&self) -> bool {
+        self.frames
+    }
+
+    /// What was kept, which is nothing new to keep.
+    pub fn set_frames(&mut self, on: bool) {
+        self.frames = on;
+        self.frames_changed = false;
+    }
+
+    /// What a person chose, in the window's menu or with `frames`.
+    pub fn choose_frames(&mut self, on: bool) {
+        self.frames = on;
+        self.frames_changed = true;
+    }
+
+    pub fn take_frames_change(&mut self) -> Option<bool> {
+        std::mem::take(&mut self.frames_changed).then_some(self.frames)
+    }
+
+    /// What a new tab is.
+    pub fn new_tabs(&self) -> crate::controls::NewTabs {
+        self.new_tabs
+    }
+
+    /// What was kept, which is nothing new to keep.
+    pub fn set_new_tabs(&mut self, to: crate::controls::NewTabs) {
+        self.new_tabs = to;
+        self.new_tabs_changed = false;
+    }
+
+    /// What a person chose, on the page itself, in the settings or with `new-tabs`.
+    pub fn choose_new_tabs(&mut self, to: crate::controls::NewTabs) {
+        self.new_tabs = to;
+        self.new_tabs_changed = true;
+    }
+
+    pub fn take_new_tabs_change(&mut self) -> Option<crate::controls::NewTabs> {
+        std::mem::take(&mut self.new_tabs_changed).then_some(self.new_tabs)
+    }
+
+    /// Whether closing the window asks about the programs that run in its tabs. As Xiu comes it does not.
+    pub fn asks_to_quit(&self) -> bool {
+        self.asks_to_quit
+    }
+
+    /// What was kept, which is nothing new to keep.
+    pub fn set_asks_to_quit(&mut self, on: bool) {
+        self.asks_to_quit = on;
+        self.asks_to_quit_changed = false;
+    }
+
+    /// What a person chose in the settings. There is no command for it: a program in a tab could give that.
+    pub fn choose_asks_to_quit(&mut self, on: bool) {
+        self.asks_to_quit = on;
+        self.asks_to_quit_changed = true;
+    }
+
+    pub fn take_asks_to_quit_change(&mut self) -> Option<bool> {
+        std::mem::take(&mut self.asks_to_quit_changed).then_some(self.asks_to_quit)
+    }
+
+    /// The sites that Xiu shows itself. `None` in a Xiu without pages.
+    pub fn sites(&self) -> Option<&crate::sites::Sites> {
+        self.sites.as_ref()
+    }
+
+    /// What was kept, which is nothing new to keep. Without it, or when it cannot be read, the list is as Xiu comes.
+    pub fn restore_sites(&mut self, kept: Option<&str>) {
+        let kept = kept.and_then(crate::sites::Sites::from_words);
+        self.sites = Some(kept.unwrap_or_default());
+        self.sites_changed = false;
+    }
+
+    /// The list that a person typed in the settings. There is no command for it: a program in a tab could give that.
+    pub fn choose_sites(&mut self, typed: &str) -> Result<(), &'static str> {
+        self.sites = Some(crate::sites::Sites::typed(typed)?);
+        self.sites_changed = true;
+        Ok(())
+    }
+
+    /// The words to keep after somebody changed the list.
+    pub fn take_sites_change(&mut self) -> Option<String> {
+        let changed = std::mem::take(&mut self.sites_changed);
+        self.sites.as_ref().filter(|_| changed).map(|s| s.words())
+    }
+
+    /// The last sessions that were opened by hand.
+    pub fn recents(&self) -> &crate::recent::Recents {
+        &self.recents
+    }
+
+    /// What was kept, which is nothing new to keep.
+    pub fn restore_recents(&mut self, kept: Option<&str>) {
+        self.recents = kept.map_or_else(Default::default, crate::recent::Recents::from_words);
+        self.recents_changed = false;
+    }
+
+    /// Somebody opened `recent` by hand.
+    pub fn opened_by_hand(&mut self, recent: crate::recent::Recent) {
+        self.recents_changed |= self.recents.add(recent);
+    }
+
+    pub fn clear_recents(&mut self) {
+        self.recents.clear();
+        self.recents_changed = true;
+    }
+
+    /// Takes `place` off the page of a new tab, or puts all of them back where it is none.
+    pub fn take_off_page(&mut self, place: Option<&str>) {
+        self.off_changed = true;
+        self.recents_changed |= match place {
+            Some(place) => self.recents.take_off(place),
+            None => {
+                self.recents.put_back();
+                true
+            }
+        };
+    }
+
+    /// Switched off, they are forgotten and no more are kept.
+    pub fn keep_recents(&mut self, on: bool) {
+        self.recents.switch(on);
+        self.recents_changed = true;
+    }
+
+    /// Whether the list changed, but not the places that are off the page. Those that are kept count then, because
+    /// another window may have changed them: see [`Shell::follow_off`].
+    pub fn follows_off(&self) -> bool {
+        self.recents_changed && !self.off_changed
+    }
+
+    /// The places that are off the page are those of what is `kept`.
+    pub fn follow_off(&mut self, kept: &str) {
+        let kept = crate::recent::Recents::from_words(kept);
+        self.recents.take_over_off(&kept);
+    }
+
+    /// The list to keep after it changed.
+    pub fn take_recents_change(&mut self) -> Option<String> {
+        self.off_changed = false;
+        std::mem::take(&mut self.recents_changed).then(|| self.recents.words())
     }
 
     /// Native window preference to save after an explicit, valid command.
@@ -1393,6 +1564,53 @@ mod tests {
         s.set_right_click(Program);
         assert_eq!(s.right_click(), Program);
         assert_eq!(s.take_right_click_change(), None);
+        // Off as Xiu comes, and only a choice is kept: asking how it is is none.
+        for (line, is, kept) in [
+            ("frames", false, None),
+            ("frames on", true, Some(true)),
+            ("frames 60", true, None),
+            ("frames off", false, Some(false)),
+        ] {
+            type_line(&mut s, line);
+            assert_eq!((s.frames(), s.take_frames_change()), (is, kept), "{line}");
+        }
+        s.choose_frames(false);
+        s.set_frames(true);
+        assert_eq!((s.frames(), s.take_frames_change()), (true, None));
+        use crate::controls::NewTabs;
+        for (line, is, kept) in [
+            ("new-tabs", NewTabs::Page, None),
+            ("new-tabs default", NewTabs::Default, Some(NewTabs::Default)),
+            ("new-tabs both", NewTabs::Default, None),
+            ("new-tabs page", NewTabs::Page, Some(NewTabs::Page)),
+        ] {
+            type_line(&mut s, line);
+            assert_eq!((s.new_tabs(), s.take_new_tabs_change()), (is, kept));
+        }
+        s.choose_new_tabs(NewTabs::Page);
+        s.set_new_tabs(NewTabs::Default);
+        assert_eq!(
+            (s.new_tabs(), s.take_new_tabs_change()),
+            (NewTabs::Default, None)
+        );
+        // The last sessions are counted there and not named: a program of another tab may ask.
+        s.restore_recents(Some("on p:work p:play"));
+        assert_eq!(s.take_recents_change(), None);
+        type_line(&mut s, "recent");
+        assert_eq!(s.lines().last().unwrap().text, "recent: on (2 kept)");
+        s.opened_by_hand(crate::recent::Recent::Profile("work".into()));
+        assert_eq!(s.take_recents_change(), None);
+        s.opened_by_hand(crate::recent::Recent::Profile("play".into()));
+        assert_eq!(s.take_recents_change().as_deref(), Some("on p:play p:work"));
+        for (line, kept) in [
+            ("recent clear", Some("on")),
+            ("recent off", Some("off")),
+            ("recent both", None),
+            ("recent on", Some("on")),
+        ] {
+            type_line(&mut s, line);
+            assert_eq!(s.take_recents_change().as_deref(), kept, "{line}");
+        }
         // What was kept is taken whole or not at all.
         for (kept, row) in [
             ("vivid host time", "host time / vivid"),

@@ -372,6 +372,8 @@ pub struct TreeBuilder {
     position: SourcePosition,
     /// The fragment case's context element (made in the document, never inserted).
     context: Option<NodeId>,
+    // The synthetic root outlives the stack of open elements at EOF.
+    fragment_root: Option<NodeId>,
     /// The first encoding a `<meta>` asked for.
     encoding_request: Option<&'static encoding_rs::Encoding>,
     head_template_seen: bool,
@@ -458,6 +460,7 @@ impl TreeBuilder {
             errors: ParseErrors::default(),
             position: SourcePosition::default(),
             context: None,
+            fragment_root: None,
             encoding_request: None,
             head_template_seen: false,
         };
@@ -495,6 +498,7 @@ impl TreeBuilder {
         builder.doc.append_child(NodeId::DOCUMENT, root);
         builder.open.push(root, &builder.doc);
         builder.context = Some(context);
+        builder.fragment_root = Some(root);
         if builder.doc.is_html_element(context, "template") {
             builder.template_modes.push(TemplateMode::new(InsertionMode::InBody));
         }
@@ -504,7 +508,7 @@ impl TreeBuilder {
 
     /// The fragment's parent: the root `html` element, in the fragment case.
     pub fn fragment_root(&self) -> Option<NodeId> {
-        self.context.and_then(|_| self.open.first().copied())
+        self.fragment_root
     }
 
     /// The adjusted current node: the context element in the fragment case while only the
@@ -883,14 +887,14 @@ impl TreeBuilder {
     /// The first `<base href>` freezes the document's base URL (`data:` and `javascript:`
     /// ones are refused, as the standard says).
     fn set_base_url(&mut self, base: NodeId) {
-        if self.base_seen {
+        if self.base_seen || self.parsing_template_contents() {
             return;
         }
         let Some(href) = self.doc.attr(base, "href").map(str::to_string) else {
             return;
         };
         self.base_seen = true;
-        if let Ok(url) = self.doc.url().join(href.trim())
+        if let Ok(url) = self.doc.url().join(&href)
             && url.scheme() != "data"
             && url.scheme() != "javascript"
         {
@@ -1190,7 +1194,15 @@ impl TreeBuilder {
         Step::Reprocess(token)
     }
 
-    fn in_head_noscript(&mut self, token: Token, switch: &mut Option<TokenizerState>) -> Step {
+    fn in_head_noscript(&mut self, mut token: Token, switch: &mut Option<TokenizerState>) -> Step {
+        if let Token::Characters(text) = &mut token {
+            let (space, rest) = split_leading_space(text);
+            self.insert_text(space);
+            if rest.is_empty() {
+                return Step::Done;
+            }
+            text.drain(..space.len());
+        }
         match &token {
             Token::Doctype(_) => self.error("unexpected DOCTYPE"),
             Token::StartTag(tag) if tag.name == "html" => return self.in_body(token, switch),
@@ -1199,7 +1211,6 @@ impl TreeBuilder {
                 self.mode = InsertionMode::InHead;
             }
             Token::Comment(_) | Token::ProcessingInstruction { .. } => return self.in_head(token, switch),
-            Token::Characters(text) if text.chars().all(is_space) => return self.in_head(token, switch),
             Token::StartTag(tag)
                 if matches!(
                     tag.name.as_str(),
@@ -1763,6 +1774,7 @@ impl TreeBuilder {
                     name: "br".to_string(),
                     ..Tag::default()
                 });
+                self.frameset_ok = false;
             }
             n if n == "table" || TABLE_PARTS.contains(&n) => {
                 if self.in_scope(&[n], Boundary::Table) {

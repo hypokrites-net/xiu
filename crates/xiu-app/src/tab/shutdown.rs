@@ -1,12 +1,14 @@
-//! The system can end the process when its budget expires. Never join a worker.
+//! The end of all tabs at once, without a question: when the window is closed, when the system signs out, and after a
+//! failure. The system can end the process when its budget expires. Never join a worker.
+use super::Tab;
+use super::closing::StartedAs;
 use crate::recover::guarded;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use xiu_pty::close::{Act, Closer, Runs};
-use xiu_pty::running::besides_shell;
 use xiu_pty::session::Session;
 
-type Registered = (u64, Arc<Session>);
+type Registered = (u64, Arc<Session>, StartedAs);
 
 #[derive(Default, Clone)]
 pub(crate) struct Sessions(Arc<Mutex<Vec<Registered>>>);
@@ -17,20 +19,21 @@ impl Sessions {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn register(&self, id: u64, session: &Arc<Session>) {
+    pub(crate) fn register(&self, tab: &Tab) {
         let mut sessions = self.list();
-        sessions.retain(|(existing, _)| *existing != id);
-        sessions.push((id, session.clone()));
+        sessions.retain(|(existing, ..)| *existing != tab.id);
+        sessions.push((tab.id, tab.session.clone(), tab.started()));
     }
 
     pub(crate) fn remove(&self, id: u64) {
-        self.list().retain(|(existing, _)| *existing != id);
+        self.list().retain(|(existing, ..)| *existing != id);
     }
 }
 
 /// Clock decisions for one tab. The caller does the I/O and brings back the
 /// next sample. Once the budget is spent, no sample is asked for.
 struct Plan {
+    started: StartedAs,
     closer: Closer,
     exit_until: Option<Duration>,
     retry: Option<Duration>,
@@ -40,7 +43,7 @@ struct Plan {
 pub(crate) enum Budget {
     /// Xiu failed (at its start, or later): no time for Ctrl+C, only for the close.
     Failure,
-    #[cfg(any(windows, test))]
+    /// Windows signs out, and on every system the window is closed: no more than Windows allows.
     Windows,
     #[cfg(any(unix, test))]
     Sigterm,
@@ -50,7 +53,6 @@ impl Budget {
     fn interrupt(self) -> Duration {
         match self {
             Self::Failure => Duration::ZERO,
-            #[cfg(any(windows, test))]
             Self::Windows => Duration::from_secs(3),
             #[cfg(any(unix, test))]
             Self::Sigterm => xiu_pty::close::INTERRUPT_WAIT,
@@ -71,13 +73,13 @@ impl Shutdown {
         now: Duration,
         save: impl FnOnce(),
     ) -> Self {
-        if guarded(save).is_none() {
+        if guarded(save).is_err() {
             log::error!("term.close: end-session save failed; the tabs are closed all the same");
         }
         let sessions = sessions.list().clone();
         let tabs = sessions
             .into_iter()
-            .map(|(id, session)| {
+            .map(|(id, session, started)| {
                 let (closer, first) = Closer::shutdown(now);
                 if first == Act::Interrupt && !budget.interrupt().is_zero() {
                     session.interrupt();
@@ -86,6 +88,7 @@ impl Shutdown {
                 (
                     session,
                     Plan {
+                        started,
                         closer,
                         exit_until: None,
                         retry: None,
@@ -124,10 +127,7 @@ impl Shutdown {
             } else {
                 // At the deadline the answer no longer matters, and a stuck tab may never give it.
                 let hangup = now >= self.hangup_at || {
-                    let runs = guarded(|| {
-                        let processes = session.running();
-                        Runs::from(besides_shell(processes.as_deref(), session.pid()), None)
-                    });
+                    let runs = guarded(|| plan.started.still_runs(session));
                     plan.closer.tick(now, &runs.unwrap_or(Runs::Unknown)) == Some(Act::Hangup)
                 };
                 if hangup {
@@ -136,7 +136,7 @@ impl Shutdown {
                 }
                 hangup
             };
-            if hangup && !matches!(guarded(|| close(session)), Some(Ok(()))) {
+            if hangup && !matches!(guarded(|| close(session)), Ok(Ok(()))) {
                 // Failure to schedule the closer is retryable. Keep the original
                 // deadline, including if every attempt during the grace fails.
                 let until = plan.exit_until.unwrap();
@@ -177,9 +177,10 @@ mod tests {
         h.running.lock().unwrap().as_mut().unwrap().push(Proc {
             pid: 72,
             name: "active".into(),
+            idle_helper: false,
         });
         let registry = Sessions::default();
-        registry.register(h.tab.id, &h.tab.session);
+        registry.register(&h.tab);
         let mut run = Shutdown::start(&registry, Budget::Failure, Duration::ZERO, || {});
         assert_eq!(run.tick(Duration::ZERO), Some(Duration::from_secs(1)));
         h.closed.recv_timeout(Duration::from_secs(4)).unwrap();
@@ -192,7 +193,7 @@ mod tests {
     fn a_failed_close_retries_without_extending_the_exit_grace() {
         let h = Harness::new(Kind::Linux);
         let registry = Sessions::default();
-        registry.register(h.tab.id, &h.tab.session);
+        registry.register(&h.tab);
         let mut run = Shutdown::start(&registry, Budget::Windows, Duration::ZERO, || {});
         assert_eq!(
             run.tick_with(Duration::ZERO, |_| Err(
@@ -217,9 +218,10 @@ mod tests {
             h.running.lock().unwrap().as_mut().unwrap().push(Proc {
                 pid: 72,
                 name: "active".into(),
+                idle_helper: false,
             });
             let sessions = Sessions::default();
-            sessions.register(h.tab.id, &h.tab.session);
+            sessions.register(&h.tab);
             let mut saved = false;
             let mut run = Shutdown::start(&sessions, budget, Duration::ZERO, || {
                 // A worker acknowledgement makes this an order check even if
@@ -256,7 +258,7 @@ mod tests {
     fn a_tab_that_never_answers_is_closed_at_the_deadline_without_being_asked() {
         let h = Harness::new(Kind::Linux);
         let registry = Sessions::default();
-        registry.register(h.tab.id, &h.tab.session);
+        registry.register(&h.tab);
         let mut run = Shutdown::start(&registry, Budget::Windows, Duration::ZERO, || {});
         // whoever asks what runs in the tab waits for as long as this is held
         let stuck = h.running.lock().unwrap();
@@ -282,7 +284,7 @@ mod tests {
         );
         let registry = Sessions::default();
         for h in [&broken, &sound] {
-            registry.register(h.tab.id, &h.tab.session);
+            registry.register(&h.tab);
         }
         // the stand-in panics on its poisoned list, and the registry's lock is poisoned too
         assert!(
@@ -291,7 +293,7 @@ mod tests {
                 let _registry = registry.list();
                 panic!("a worker failed")
             })
-            .is_none()
+            .is_err()
         );
         let mut run = Shutdown::start(&registry, Budget::Windows, Duration::ZERO, || {
             panic!("the save failed")
@@ -313,7 +315,7 @@ mod tests {
         for panics in [false, true] {
             let h = Harness::new(Kind::Linux);
             let registry = Sessions::default();
-            registry.register(h.tab.id, &h.tab.session);
+            registry.register(&h.tab);
             let mut run = Shutdown::start(&registry, Budget::Failure, Duration::ZERO, || {});
             let (mut now, mut tries) = (Duration::ZERO, 0);
             while let Some(at) = run.tick_with(now, |_| {
@@ -333,7 +335,7 @@ mod tests {
     fn an_idle_session_hangs_up_on_the_first_tick_even_with_time_left() {
         let h = Harness::new(Kind::Conpty);
         let registry = Sessions::default();
-        registry.register(h.tab.id, &h.tab.session);
+        registry.register(&h.tab);
         let mut run = Shutdown::start(&registry, Budget::Windows, Duration::ZERO, || {});
         assert_eq!(run.tick(Duration::ZERO), Some(Duration::from_secs(1)));
         h.closed.recv_timeout(Duration::from_secs(4)).unwrap();

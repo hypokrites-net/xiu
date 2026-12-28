@@ -69,6 +69,8 @@ fn local_process_creation_is_confined_to_reviewed_desktop_sites() {
         sites,
         [
             "xiu-app/src/window/viewer.rs",
+            // the button Start of the setup for Windows: Xiu itself, as it was just installed
+            "xiu-package/src/bin/xiu-setup/main.rs",
             "xiu-pty/src/linux.rs",
             "xiu-pty/src/windows.rs",
         ]
@@ -89,6 +91,17 @@ fn only_a_desktop_gesture_can_submit_a_browser_destination() {
     assert!(viewer.contains("Destination::Browser(url)=>platform::open(&url)"));
     assert!(viewer.contains("Destination::Folder(path)=>platform::reveal(&path)"));
     assert_eq!(viewer.matches("platform::open(").count(), 1);
+    // A file is opened from one place, after the question in a folder tab.
+    assert_eq!(viewer.matches("platform::start(").count(), 1);
+    assert_eq!(viewer.matches("show(Destination::File(").count(), 1);
+    assert!(viewer.contains("fnopen_file(&mutself,path:&std::path::Path)->bool"));
+    let folders = include_str!("../src/window/files.rs");
+    assert_eq!(folders.matches(".open_file(").count(), 1);
+    assert!(folders.contains("Wish::Program(path) => {"));
+    let explorer = include_str!("../src/window/files/explorer.rs");
+    assert_eq!(explorer.matches("Wish::Program(").count(), 1);
+    let (_, answered) = explorer.split_once("fn yes(").unwrap();
+    assert!(answered.contains("Wish::Program("));
     let (open, reveal) = viewer.split_once("fnreveal(path:").unwrap();
     assert!(open.contains("fnopen(address:&Url)"));
     assert!(open.contains("leturl=wide(address.as_str());"));

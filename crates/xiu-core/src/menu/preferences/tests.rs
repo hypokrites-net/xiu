@@ -67,7 +67,7 @@ fn a_setting_is_read_as_its_name_and_value_without_the_padding() {
         }
         assert_eq!(n, count);
     };
-    check(&ui, 15);
+    check(&ui, 18);
     let rows = &ui.prefs.menu.items;
     assert_eq!(rows[5].spoken.value.as_deref(), Some("System"));
     assert_eq!(rows[9].spoken.checked, Some(true));
@@ -97,7 +97,7 @@ fn keyboard_traverses_the_sections_and_escapes_one_level_at_a_time() {
     assert_eq!(ui.prefs.menu.focus, 0);
     for field in [
         Details, Name, Url, Program, Folder, Layout, Scheme, Ground, Scrollback, Bell, Default,
-        Startup, Tabs, RightClick, Keyboard, New, Delete, Done,
+        Startup, Tabs, RightClick, NewTabs, Recent, AskQuit, Keyboard, New, Delete, Done,
     ] {
         let menu = &ui.prefs.menu;
         assert_eq!(menu.items[menu.focus].action, Action::Preference(field));
@@ -477,8 +477,79 @@ fn lists_without_an_order_go_round_and_the_right_click_is_a_setting_of_the_windo
     ui.shell.choose_right_click(To::Menu);
     ui.prefs.refresh(&ui.shell);
     assert_eq!(value(&ui, "window.right-click").0, "Menu");
+    use crate::controls::NewTabs as Opens;
+    assert_eq!(value(&ui, "window.new-tabs").0, "Session options");
+    ui.choose(NewTabs, false);
+    assert_eq!(value(&ui, "window.new-tabs").0, "Default profile");
+    assert_eq!(ui.shell.take_new_tabs_change(), Some(Opens::Default));
+    let kept = |ui: &Screen| {
+        let mut rows = ui.prefs.menu.items.iter();
+        let row = rows.find(|r| r.id == "window.recent").unwrap();
+        row.spoken.value.clone().unwrap()
+    };
+    assert_eq!(kept(&ui), "Kept");
+    ui.choose(Recent, false);
+    assert_eq!(kept(&ui), "Not kept");
+    assert_eq!(ui.shell.take_recents_change().as_deref(), Some("off"));
     // A row without arrows has no steps.
     assert!(!ui.prefs.step(&mut ui.shell, 1, true));
+}
+
+/// Closing the window asks nothing until somebody wants it, and the row says in words what it is about.
+#[test]
+fn asking_before_quitting_is_off_until_a_person_switches_it_on() {
+    let mut ui = Screen::new();
+    let shown = |ui: &Screen| {
+        let mut rows = ui.prefs.menu.items.iter();
+        let row = rows.find(|r| r.id == "window.ask-quit").unwrap();
+        (row.label.clone(), row.spoken.checked)
+    };
+    let row = |value: &str| format!("Ask before quitting while programs run   {value}");
+    assert!(!ui.shell.asks_to_quit());
+    assert_eq!(shown(&ui), (row("Off"), Some(false)));
+    for on in [true, false] {
+        ui.choose(AskQuit, false);
+        assert_eq!(shown(&ui).1, Some(on));
+        assert_eq!(ui.shell.take_asks_to_quit_change(), Some(on));
+        assert_eq!(ui.shell.take_asks_to_quit_change(), None, "kept once");
+    }
+    ui.shell.set_asks_to_quit(true);
+    assert_eq!(ui.shell.take_asks_to_quit_change(), None);
+    ui.prefs.refresh(&ui.shell);
+    assert_eq!(shown(&ui), (row("On"), Some(true)));
+}
+
+/// The person alone says which sites Xiu fetches: hosts are added and removed here, and a wrong one changes nothing.
+#[test]
+fn the_sites_that_xiu_shows_are_added_and_removed_as_a_list() {
+    let mut ui = Screen::new();
+    let none = |ui: &Screen| ui.prefs.menu.items.iter().all(|r| r.id != "window.sites");
+    assert!(none(&ui), "a Xiu without pages has no such setting");
+    ui.shell.restore_sites(Some("demo.example.org"));
+    ui.prefs.refresh(&ui.shell);
+    let shown = |ui: &Screen| {
+        let mut rows = ui.prefs.menu.items.iter();
+        let row = rows.find(|r| r.id == "window.sites").unwrap();
+        row.spoken.value.clone().unwrap()
+    };
+    assert_eq!(shown(&ui), "demo.example.org");
+    ui.choose(Sites, false);
+    assert_eq!(ui.text(), "demo.example.org");
+    ui.prefs.insert(", https://a.test/x");
+    ui.press(MenuKey::Enter);
+    assert_eq!(shown(&ui), "demo.example.org and 1 more");
+    let kept = ui.shell.take_sites_change();
+    assert_eq!(kept.as_deref(), Some("demo.example.org a.test"));
+    ui.enter(Sites, "http://b.test");
+    assert_eq!(ui.text(), "http://b.test", "the draft stays");
+    ui.prefs.show_edit(68);
+    assert!(ui.prefs.menu.title_lines[1].contains("hosts such as"));
+    ui.press(MenuKey::Escape);
+    assert_eq!(ui.shell.take_sites_change(), None);
+    ui.enter(Sites, "");
+    assert_eq!(shown(&ui), "None");
+    assert_eq!(ui.shell.take_sites_change().as_deref(), Some("-"));
+    assert_eq!(ui.shell.take_profile_change(), None);
 }
 
 #[test]

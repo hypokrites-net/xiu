@@ -54,6 +54,9 @@ mod imp {
     }
 
     fn join(slot: usize, font: FontId) -> Option<FontId> {
+        if slot > ((u32::MAX - WEB_BASE) / SLOT) as usize {
+            return None;
+        }
         (font.0 < SLOT).then(|| FontId(WEB_BASE + slot as u32 * SLOT + font.0))
     }
 

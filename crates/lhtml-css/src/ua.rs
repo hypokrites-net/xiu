@@ -64,7 +64,7 @@ svg|style, svg|script, svg|title, svg|desc, svg|metadata { display: none; }
 
 address, blockquote, center, dialog, div, figure, figcaption, footer, form,
 header, hr, legend, listing, main, p, plaintext, pre, search, xmp, article,
-aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section, table, caption,
+aside, :heading, hgroup, nav, section, table, caption,
 colgroup, col, thead, tbody, tfoot, tr, td, th, dir, dd, dl, dt, menu,
 ol, ul, li, bdi, output, [dir=rtl i], [dir=ltr i], [dir=auto i] { unicode-bidi: isolate; }
 bdo, bdo[dir] { unicode-bidi: isolate-override; }
@@ -80,7 +80,8 @@ area, base, basefont, datalist, head, link, meta, noembed,
 noframes, param, rp, script, style, template, title {
   display: none;
 }
-[hidden]:not([hidden=until-found i]) { display: none; }
+[hidden]:not([hidden=until-found i]):not(embed) { display: none; }
+[hidden=until-found i]:not(embed) { content-visibility: hidden; }
 embed[hidden] { display: inline; height: 0; width: 0; }
 input[type=hidden i] { display: none !important; }
 
@@ -146,15 +147,16 @@ nobr { white-space: nowrap; }
 wbr { display: inline; }
 
 /* 15.3.6 Sections and headings */
-article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section {
+article, aside, :heading, hgroup, nav, section {
   display: block;
 }
-h1 { margin-block: 0.67em; font-size: 2.00em; font-weight: bold; }
-h2 { margin-block: 0.83em; font-size: 1.50em; font-weight: bold; }
-h3 { margin-block: 1.00em; font-size: 1.17em; font-weight: bold; }
-h4 { margin-block: 1.33em; font-size: 1.00em; font-weight: bold; }
-h5 { margin-block: 1.67em; font-size: 0.83em; font-weight: bold; }
-h6 { margin-block: 2.33em; font-size: 0.67em; font-weight: bold; }
+:heading { font-weight: bold; }
+:heading(1) { margin-block: 0.67em; font-size: 2.00em; }
+:heading(2) { margin-block: 0.83em; font-size: 1.50em; }
+:heading(3) { margin-block: 1.00em; font-size: 1.17em; }
+:heading(4) { margin-block: 1.33em; font-size: 1.00em; }
+:heading(5) { margin-block: 1.67em; font-size: 0.83em; }
+:heading(6, 7, 8, 9) { margin-block: 2.33em; font-size: 0.67em; }
 
 /* 15.3.7 Lists */
 dir, dd, dl, dt, menu, ol, ul { display: block; }
@@ -192,12 +194,12 @@ table:is([rules=none i], [rules=groups i], [rules=rows i], [rules=cols i], [rule
 table[rules=groups i] > :is(thead, tbody, tfoot),
 table[rules=rows i] > tr,
 table[rules=rows i] > :is(thead, tbody, tfoot) > tr {
-  border-top: 1px solid black; border-bottom: 1px solid black;
+  border-block-start: 1px solid black; border-block-end: 1px solid black;
 }
 table[rules=groups i] > colgroup,
 table[rules=cols i] > tr > :is(td, th),
 table[rules=cols i] > :is(thead, tbody, tfoot) > tr > :is(td, th) {
-  border-left: 1px solid black; border-right: 1px solid black;
+  border-inline-start: 1px solid black; border-inline-end: 1px solid black;
 }
 table[rules=all i] > tr > :is(td, th),
 table[rules=all i] > :is(thead, tbody, tfoot) > tr > :is(td, th) {
@@ -237,7 +239,10 @@ input[type=radio i] { margin: 3px 3px 0 5px; }
 input[type=checkbox i][switch] { border-radius: 9999px; background-color: #767676; text-align: start; }
 input[type=checkbox i][switch]:checked { background-color: #0075ff; text-align: end; }
 input[type=checkbox i][switch]:disabled { opacity: 0.5; }
-input[type=range i] { align-content: center; text-align: center; width: 129px; margin: 2px; padding: 0; border: none; background-color: transparent; color: #767676; }
+/* CSS Grid 2 §6.2: range controls are resizable, non-replaced boxes.
+   The native track has an intrinsic width independent of the glyphs used
+   to draw it. Keep width auto so normal and explicit stretch can size it. */
+input[type=range i] { align-content: center; text-align: center; contain: inline-size; contain-intrinsic-width: 129px; margin: 2px; padding: 0; border: none; background-color: transparent; color: #767676; }
 input[type=color i] { width: 50px; height: 27px; padding: 1px 2px; border: 1px solid #767676; background-color: #efefef; text-align: center; overflow: hidden; }
 button, input[type=submit i], input[type=reset i], input[type=button i] { box-sizing: border-box; border: 2px outset #767676; background-color: #efefef; color: black; padding: 1px 6px; text-align: center; text-indent: initial; }
 /* css-overflow-5 §2: scroll buttons look like buttons */

@@ -1,10 +1,11 @@
 //! "What still runs" in a Linux tab: the processes of the shell's session, read from `/proc/*/stat` (background jobs),
 //! and the pty's foreground process group (`tcgetpgrp`, a foreground job when it is not the shell's). Names (`comm`)
-//! only, never arguments. Reading `/proc` starts nothing.
+//! only; of zeta's own arguments the one yes or no of [`Proc::idle_helper`]. Reading `/proc` starts nothing.
 //!
 //! The parsing is pure, so it is tested with stand-in `stat` lines.
 
 use crate::Proc;
+use crate::running::{idle_helper_words, is_idle_helper};
 
 /// What a `/proc/<pid>/stat` line says that a tab needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +55,7 @@ pub fn session_procs(stats: &[Stat], sid: u32) -> Vec<Proc> {
         .map(|s| Proc {
             pid: s.pid,
             name: s.comm.clone(),
+            idle_helper: false,
         })
         .collect()
 }
@@ -79,6 +81,7 @@ pub fn with_foreground(
         procs.push(Proc {
             pid: g as u32,
             name: String::new(),
+            idle_helper: false,
         });
     }
     Some(procs)
@@ -135,7 +138,13 @@ pub fn read_session_in(root: &std::path::Path, sid: u32) -> Option<Vec<Proc>> {
     if stats.is_empty() {
         return None;
     }
-    Some(session_procs(&stats, sid))
+    let mut procs = session_procs(&stats, sid);
+    for p in &mut procs {
+        let cmdline = root.join(p.pid.to_string()).join("cmdline");
+        let started_so = || Some(idle_helper_words(&std::fs::read(cmdline).ok()?));
+        p.idle_helper = is_idle_helper(&p.name, started_so);
+    }
+    Some(procs)
 }
 
 /// The processes of the session `sid`, read from `/proc`; `None` when `/proc` cannot be read (unknown is never
@@ -284,12 +293,47 @@ mod tests {
         }
     }
 
+    /// From the files to the answer: only the helper that waits is a part of the shell. The one with work, the
+    /// program under a helper, the namesake's words and the one whose words cannot be read all count.
+    #[test]
+    fn an_idle_helper_of_zeta_is_told_by_its_command_line() {
+        let root = std::env::temp_dir().join(format!("xiu-procs-helper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let helper = &b"zeta\0--zeta-worker\x0011\0"[..];
+        for (pid, comm, parent, cmdline) in [
+            (10, "zeta", 1, Some(&b"-zeta\0"[..])),
+            (11, "zeta", 10, Some(helper)),
+            (12, "zeta", 10, Some(helper)),
+            (13, "zeta", 10, Some(b"zeta\0--zeta-worker\x0011\x0013\0")),
+            (14, "make", 11, Some(b"make\0")),
+            (15, "other", 10, Some(helper)),
+            (16, "zeta", 10, None),
+        ] {
+            let folder = root.join(pid.to_string());
+            std::fs::create_dir_all(&folder).unwrap();
+            let stat = format!("{pid} ({comm}) S {parent} 10 10 0 -1 0");
+            std::fs::write(folder.join("stat"), stat).unwrap();
+            if let Some(cmdline) = cmdline {
+                std::fs::write(folder.join("cmdline"), cmdline).unwrap();
+            }
+        }
+        let procs = read_session_in(&root, 10).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let idle = procs.iter().filter(|p| p.idle_helper).map(|p| p.pid);
+        assert_eq!(idle.collect::<Vec<_>>(), [11, 12]);
+        assert_eq!(
+            crate::running::besides_started_shell(Some(&procs), 10, "/usr/bin/zeta").unwrap(),
+            ["zeta", "make", "other", "zeta"]
+        );
+    }
+
     /// A foreground job the session's list does not show still counts.
     #[test]
     fn a_foreground_job_the_list_misses_is_still_running() {
         let shell = vec![Proc {
             pid: 10,
             name: "bash".into(),
+            idle_helper: false,
         }];
         let with = with_foreground(Some(shell.clone()), Some(20), 10).unwrap();
         assert_eq!(
@@ -306,10 +350,12 @@ mod tests {
             Proc {
                 pid: 10,
                 name: "bash".into(),
+                idle_helper: false,
             },
             Proc {
                 pid: 20,
                 name: "vim".into(),
+                idle_helper: false,
             },
         ];
         assert_eq!(

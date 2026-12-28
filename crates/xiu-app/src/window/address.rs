@@ -305,18 +305,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         };
         if let Some(id) = address.names {
             self.name_tab(id, target, host);
-        } else if target.contains("://") {
-            self.open_address(&target, false, true, host);
-        } else if html::is_page(std::path::Path::new(&target))
-            && self
-                .shell
-                .as_ref()
-                .and_then(|s| s.profiles().get(&target))
-                .is_none()
-        {
-            self.ask_html(target.into(), None);
         } else {
-            self.open_profile(&target, true, host);
+            self.open_text(&target, host);
         }
     }
 
@@ -355,7 +345,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 let (x, y) = (position.x, position.y);
                 let bars = &self.widget_pointer.bars;
                 let tab = bars.tab_hit(x, y).map(controls::Stop::Tab);
+                // A block that has nothing to say in words is no place to rest on.
+                let plugin = || {
+                    let at = bars.plugin_hit(x, y)?;
+                    self.surfaces.plugin_hint(at)?;
+                    Some(controls::Stop::Plugin(at))
+                };
                 tab.or(bars.new_tab_hit(x, y).then_some(controls::Stop::NewTab))
+                    .or_else(plugin)
                     .filter(|_| {
                         // Not on the way of a selection, or of a drag that is a program's.
                         self.row_free()
@@ -463,6 +460,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     pub(super) fn use_bar(&mut self, action: Bar, host: &tabs::Launchers<'_>) {
         self.pointer.focus = controls::Focus::default();
         match action {
+            // λ again puts the console away.
+            Bar::Select(CONSOLE) if self.put_away() => {}
+            Bar::Select(CONSOLE) => self.switch_to(CONSOLE),
             Bar::Select(id) => self.choose(id),
             // λ is no tab.
             Bar::Close(CONSOLE) => {}
@@ -470,7 +470,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             Bar::Menu(id) => self.open_tab_menu(id),
             // What is typed already stays.
             Bar::NewTab if self.surfaces.address.is_some() => {}
-            Bar::NewTab => self.ask_address(),
+            Bar::NewTab => self.new_tab(true, host),
             Bar::Suggestion(at) => {
                 self.cancel_composition();
                 if let Some(address) = &mut self.surfaces.address

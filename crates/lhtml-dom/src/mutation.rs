@@ -33,6 +33,8 @@ impl std::error::Error for TreeError {}
 #[derive(Clone, Debug)]
 pub(crate) struct OtherDocument {
     url: Url,
+    /// The base URL of the document it is a copy of, contents included.
+    base_url: Option<Url>,
     content_type: String,
     quirks_mode: QuirksMode,
 }
@@ -47,6 +49,7 @@ impl Document {
             id,
             OtherDocument {
                 url: Url::parse("about:blank").expect("a valid URL"),
+                base_url: None,
                 content_type: content_type.into(),
                 quirks_mode: QuirksMode::NoQuirks,
             },
@@ -96,7 +99,7 @@ impl Document {
     /// What relative URLs of the document `id` belongs to resolve against.
     pub fn base_url_of(&self, id: NodeId) -> &Url {
         match self.others.get(&self.node_document(id)) {
-            Some(other) => &other.url,
+            Some(other) => other.base_url.as_ref().unwrap_or(&other.url),
             None => self.base_url(),
         }
     }
@@ -263,7 +266,10 @@ impl Document {
         let top = |id: NodeId| {
             let root = |id| self.ancestors(id).last().unwrap_or(id);
             let mut top = root(id);
-            while let Some(host) = self.shadow_host(top) {
+            // Only from a shadow root: a node taken out of a shadow tree still has its host until the next refresh.
+            while matches!(self.data(top), NodeData::DocumentFragment)
+                && let Some(host) = self.shadow_host(top)
+            {
                 top = root(host);
             }
             top
@@ -271,6 +277,7 @@ impl Document {
         if self.is_parent(parent) && top(parent) != top(node) {
             return Err(TreeError::Hierarchy("The node is in another tree"));
         }
+        self.check_place(parent, node, child)?;
         if matches!(self.data(node), NodeData::Doctype(_) | NodeData::DocumentFragment) {
             return Err(TreeError::Hierarchy("Only elements and text can be moved"));
         }
@@ -374,9 +381,10 @@ impl Document {
                 NodeData::Document => {
                     let (url, content_type) = (source.url_of(id).clone(), source.content_type_of(id).to_owned());
                     let quirks_mode = source.quirks_mode_of(id);
+                    let base_url = deep.then(|| source.base_url_of(id).clone());
                     document = self.create_document(content_type);
                     let other = self.others.get_mut(&document).expect("made above");
-                    (other.url, other.quirks_mode) = (url, quirks_mode);
+                    (other.url, other.base_url, other.quirks_mode) = (url, base_url, quirks_mode);
                     document
                 }
                 NodeData::Element(element) => {

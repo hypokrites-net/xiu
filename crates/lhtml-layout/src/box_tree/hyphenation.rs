@@ -1,4 +1,4 @@
-//! English automatic hyphenation, using the US English patterns and exceptions
+//! Explicit hyphen handling and automatic hyphenation with the US English patterns and exceptions
 //! described in hyph-en-us.LICENSE.
 
 use lhtml_css::ComputedValues;
@@ -14,6 +14,55 @@ const DATA: &[u8] = include_bytes!("hyph-en-us.hyb");
 const MAX_WORD: usize = 64;
 const MIN_BEFORE: usize = 2;
 const MIN_AFTER: usize = 3;
+
+/// CSS Text 3 §5.4: the writing system determines the spelling at a break.
+/// In Hanyu Pinyin a written hyphen goes with the following syllable, and
+/// a discretionary marker ends the preceding line (Yin Binyong, ch. 11.4).
+/// This needs no syllabification: only tailor an existing intraword hyphen.
+/// U+2060 prevents a competing break immediately after it (UAX #14 LB11).
+pub(super) fn explicit_hyphens(text: &mut String, style: &ComputedValues, mut spare: usize) {
+    let Some(tag) = style.language.as_deref() else { return };
+    if style.hyphens == Hyphens::None
+        || !super::wraps(style)
+        || tag.len() > 255
+        || !crate::inline::is_language(Some(tag), &["zh", "cmn"], "Latn")
+        || !tag
+            .split('-')
+            .take_while(|s| s.len() > 1)
+            .any(|s| s.eq_ignore_ascii_case("pinyin"))
+        || !text.contains(['-', '\u{2010}'])
+    {
+        return;
+    }
+    const JOIN: char = '\u{2060}';
+    let mut expanded = String::new();
+    let mut start = 0;
+    for (at, c) in text.match_indices(['-', '\u{2010}']) {
+        let end = at + c.len();
+        let left = &text[..at];
+        let word = left.strip_suffix(SOFT_HYPHEN).unwrap_or(left);
+        if !word.ends_with(char::is_alphabetic) || !text[end..].starts_with(char::is_alphabetic) {
+            continue;
+        }
+        let add_marker = word.len() == left.len();
+        let cost = JOIN.len_utf8() + usize::from(add_marker) * SOFT_HYPHEN.len_utf8();
+        if spare < cost {
+            break;
+        }
+        spare -= cost;
+        expanded.push_str(&text[start..at]);
+        if add_marker {
+            expanded.push(SOFT_HYPHEN);
+        }
+        expanded.push_str(c);
+        expanded.push(JOIN);
+        start = end;
+    }
+    if start > 0 {
+        expanded.push_str(&text[start..]);
+        *text = expanded;
+    }
+}
 
 pub(super) fn enabled(style: &ComputedValues) -> bool {
     style.hyphens == Hyphens::Auto
@@ -68,8 +117,7 @@ fn insert_opportunities(boxes: &mut [LayoutBox], leaves: &[BoxId], extra_bytes: 
     for (start, word) in text.split_word_bound_indices() {
         // Punctuation delimits words. A word containing an explicit soft
         // hyphen, a digit or an unsupported letter gets no automatic breaks.
-        if !(MIN_BEFORE + MIN_AFTER..=MAX_WORD).contains(&word.len()) || !word.bytes().all(|b| b.is_ascii_alphabetic())
-        {
+        if !(2..=MAX_WORD).contains(&word.len()) || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
             continue;
         }
         let first = ends.partition_point(|&end| end <= start);
@@ -79,7 +127,8 @@ fn insert_opportunities(boxes: &mut [LayoutBox], leaves: &[BoxId], extra_bytes: 
         }
         for offset in opportunities(word) {
             let leaf = ends.partition_point(|&end| end < start + offset);
-            if enabled(&boxes[leaves[leaf].index()].style) {
+            let style = &boxes[leaves[leaf].index()].style;
+            if enabled(style) && permits(style.hyphenate_limit_chars, word.len(), offset) {
                 let leaf_start = if leaf == 0 { 0 } else { ends[leaf - 1] };
                 additions.push((leaf, start + offset - leaf_start));
                 *extra_bytes -= SOFT_HYPHEN.len_utf8();
@@ -108,10 +157,19 @@ fn insert_opportunities(boxes: &mut [LayoutBox], leaves: &[BoxId], extra_bytes: 
     }
 }
 
+// CSS Text 4 §6.3.4: test all three minima against the complete word, even
+// when it spans inline boxes. Only ASCII letters reach this English matcher,
+// so each byte is one counted character. Auto keeps the dictionary defaults.
+fn permits([total, before, after]: [Option<u32>; 3], len: usize, at: usize) -> bool {
+    len >= total.map_or(MIN_BEFORE + MIN_AFTER, |n| n as usize)
+        && at >= before.map_or(MIN_BEFORE, |n| n as usize)
+        && len - at >= after.map_or(MIN_AFTER, |n| n as usize)
+}
+
 fn opportunities(word: &str) -> impl Iterator<Item = usize> + use<> {
     let mut scores = [0u8; MAX_WORD + 3];
     score(word, &mut scores);
-    (MIN_BEFORE..=word.len() - MIN_AFTER).filter(move |&i| scores[i + 1] % 2 == 1)
+    (1..word.len()).filter(move |&i| scores[i + 1] % 2 == 1)
 }
 
 fn read_u32(at: usize) -> usize {

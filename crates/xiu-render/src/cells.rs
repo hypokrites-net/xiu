@@ -125,6 +125,8 @@ struct Ink {
     fg: Rgb,
     bg: Rgb,
     solid_bg: bool,
+    /// Its ground has the colour that the tab's own ground has.
+    on_ground: bool,
 }
 
 impl Ink {
@@ -147,6 +149,9 @@ impl Ink {
                 || inverse
                 || reverse
                 || term.background_override().is_some(),
+            // A program that fills the window with its own theme says that colour once for the
+            // window and again for each cell: that is the ground, not a mark on it.
+            on_ground: !inverse && !reverse && bg == term.color_of(Color::DEFAULT, false),
         }
     }
 }
@@ -341,11 +346,11 @@ impl Grid {
         quad
     }
 
-    /// How strong a cell's own ground is drawn, of 255: all of it, unless the window lets
-    /// such cells through too. Then it is as strong as the window's ground, and stronger under a
-    /// letter that needs it.
+    /// How strong a cell's own ground is drawn, of 255: all of it, unless it has the colour of
+    /// the tab's ground or the window lets such cells through too. Then it is as strong as the
+    /// window's ground, and stronger under a letter that needs it.
     fn own_ground(self, ink: Ink, cell: &Cell, asked: &Asked) -> u8 {
-        let Some(glass) = self.glass.filter(|glass| glass.cells) else {
+        let Some(glass) = self.glass.filter(|glass| glass.cells || ink.on_ground) else {
             return 255;
         };
         let base = glass.strength();
@@ -1249,6 +1254,7 @@ mod tests {
                 fg,
                 bg,
                 solid_bg: false,
+                on_ground: false,
             })
         };
         // a palette's ground is the window's black where no cell paints it
@@ -1820,5 +1826,42 @@ mod tests {
             assert_eq!(s, expected);
             assert_eq!(s.as_ptr(), original);
         }
+    }
+
+    /// A program with its own theme gave each cell the colour of its ground, and with that the
+    /// whole window became solid, whatever opacity was chosen.
+    #[test]
+    fn a_program_that_paints_every_cell_in_the_grounds_colour_is_see_through() {
+        let backs = |bytes: &str, cells: bool| -> Vec<([f32; 3], u8)> {
+            let term = screen(2, 1, bytes);
+            let grid = Grid {
+                glass: Glass::new(30, cells, false),
+                ..Grid::flat(CELL, 1.)
+            };
+            let mut out = CellLayers::default();
+            let source = Row::screen(&term, 0);
+            prepare_row(&term, source, 0, grid, &mut String::new(), &mut out);
+            let one = |q: &CellInstance| {
+                let [r, g, b, a] = q.tint;
+                ([r, g, b], (a * 255.).round() as u8)
+            };
+            out.back.iter().map(one).collect()
+        };
+        let base = Glass::new(30, false, false).unwrap().strength();
+        let ground = "\x1b]11;#282a36\x1b\\";
+        let all = |backs: &[([f32; 3], u8)]| backs.iter().map(|b| b.1).collect::<Vec<_>>();
+        // The window's ground alone, and the same colour said again for each cell.
+        assert_eq!(all(&backs(ground, false)), [base]);
+        let painted = backs(&format!("{ground}\x1b[48;2;40;42;54mab"), false);
+        assert_eq!(all(&painted), [base]);
+        // Another colour is a mark on the ground, and so are turned cells: those stay solid.
+        let marked = backs(&format!("{ground}\x1b[48;2;68;71;90mab"), false);
+        assert_eq!(all(&marked), [255]);
+        let turned = backs(&format!("{ground}\x1b[7mab"), false);
+        assert_eq!(all(&turned), [255]);
+        // Without a ground of the program's own, a colour that is not the window's stays, too.
+        assert_eq!(all(&backs("\x1b[48;2;40;42;54mab", false)), [255]);
+        assert_eq!(all(&backs("\x1b[48;2;40;42;54mab", true)), [base]);
+        assert!(backs("ab", false).is_empty());
     }
 }

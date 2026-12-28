@@ -9,7 +9,7 @@ use std::ops::Range;
 use lhtml_css::ComputedValues;
 use lhtml_css::properties::{UnicodeBidi, VerticalAlign};
 use lhtml_text::unicode::script_runs;
-use lhtml_text::{Direction, ShapedRun};
+use lhtml_text::{Direction, Script, ShapedRun};
 
 use super::{Boundary, Item, ParagraphLevels, decorated_edge, segment_ends, shape_segment, text_of};
 use crate::box_tree::{BoxId, BoxTree};
@@ -54,8 +54,11 @@ fn joins(mut from_edge: impl Iterator<Item = char>) -> bool {
 }
 
 /// What the ends of `text[range]` join with: the box's own text, or past it `outer`.
+/// An invalid byte range has no joining context.
 pub(super) fn context_of<'a>(text: &'a str, range: &Range<usize>, outer: &'a [String; 2]) -> [&'a str; 2] {
-    let slice = &text[range.clone()];
+    let Some(slice) = text.get(range.clone()) else {
+        return [""; 2];
+    };
     let before = if range.start > 0 {
         &text[..range.start]
     } else {
@@ -135,12 +138,19 @@ impl Layout<'_> {
     ) {
         let tree = self.tree;
         let mut pairs = Vec::new();
+        let mut kana = Vec::new();
         let mut previous = None;
         for &item in items {
             match item {
                 Item::Text(id, boundary) => {
                     // a ruby base keeps its own reading and advance
                     let base = ruby.contains_key(&id);
+                    if !base && !self.segments.contains_key(&id) {
+                        let text = text_of(tree, id);
+                        if !text.is_ascii() && text.chars().any(|c| Script::of(c).is_kana()) {
+                            kana.push(id);
+                        }
+                    }
                     if let Some(left) = previous.filter(|_| !base) {
                         pairs.push((left, id, boundary));
                     }
@@ -151,7 +161,7 @@ impl Layout<'_> {
             }
         }
         pairs.retain(|(left, ..)| !self.segments.contains_key(left));
-        if pairs.is_empty() {
+        if pairs.is_empty() && kana.is_empty() {
             return;
         }
         let computed;
@@ -162,6 +172,9 @@ impl Layout<'_> {
                 &computed
             }
         };
+        for id in kana {
+            self.join_kana(id, bidi);
+        }
         pairs.retain(|(left, right, _)| {
             let end = bidi.starts[left] + text_of(tree, *left).len();
             bidi.levels[end - 1] == bidi.levels[bidi.starts[right]]
@@ -224,6 +237,39 @@ impl Layout<'_> {
             });
         }
         self.shape_chain(&chain, bidi);
+    }
+
+    // CSS Fonts 4 §6.3: kerning applies between adjacent glyphs. The soft
+    // wrap opportunities between kana must not split OpenType pair lookups.
+    // Give each segment back its own glyphs, keeping every break available.
+    fn join_kana(&mut self, id: BoxId, bidi: &ParagraphLevels) {
+        let text = text_of(self.tree, id);
+        let style = &self.tree.get(id).style;
+        let (ends, _) = segment_ends(text, style, style);
+        let mut parts = Vec::new();
+        let mut start = 0;
+        for end in ends {
+            let slice = &text[start..end];
+            if slice.starts_with(|c| Script::of(c).is_kana())
+                && slice.chars().all(|c| {
+                    let script = Script::of(c);
+                    script.is_kana() || script.is_shared() && !c.is_whitespace() && !c.is_control() && c != '\u{ad}'
+                })
+            {
+                parts.push(Part {
+                    id,
+                    range: start..end,
+                    boundary: Boundary::Ordinary,
+                    divided: false,
+                });
+            } else if !parts.is_empty() {
+                self.shape_parts(&parts, bidi);
+                parts.clear();
+            }
+            start = end;
+        }
+        // If a glyph crosses a possible break, shape normally instead.
+        self.shape_parts(&parts, bidi);
     }
 
     /// Shapes the parts of one word together and gives each its clusters. A ligature belongs to

@@ -50,6 +50,8 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
             }
             self.pan(self.origin);
         }
+        let (moved, step) = self.step_on(moves);
+        changed |= moved;
         if !moves {
             return (changed, None);
         }
@@ -64,7 +66,8 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
             }
         }
         let due = |next: f32| (started + next.ceil() as u64).max(now + 1);
-        (changed, self.next_change().map(due))
+        let next = self.next_change().map(due);
+        (changed, next.into_iter().chain(step).min())
     }
 
     fn next_change(&mut self) -> Option<f32> {

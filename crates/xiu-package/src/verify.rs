@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn a_folder_is_whole_unchanged_and_has_nothing_more() {
-        let good = made("1.0.0.2");
+        let good = made("1.2.0.2");
         verify(&good, "").unwrap();
 
         let mut f = good.clone();

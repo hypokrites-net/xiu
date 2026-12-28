@@ -1159,8 +1159,7 @@ impl Elements {
                     || (0, placed.bounds(b.border_box().translate(x, y))),
                     |(rank, own)| (rank + 1, own.seen),
                 );
-                if b.scroll_thumb.is_some()
-                    && self.forms.list_box(n)
+                if self.forms.list_box(n)
                     && let Some((_, own)) = own
                 {
                     let border = b.border_box();
@@ -1315,7 +1314,6 @@ pub(super) fn paint(
     backgrounds: &[Option<lhtml_layout::ImageInfo>],
 ) -> (lhtml_display_list::DisplayList, Vec<lhtml_paint::LimitReached>) {
     use lhtml_display_list::{BorderStyle, Color, DisplayItem, MAX_ITEMS, Sides};
-    ui.place_bars(tree, styles);
     let mut path = Vec::new();
     let mut original = None;
     let mut popup = None;

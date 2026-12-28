@@ -63,11 +63,30 @@ pub enum Action {
     Preferences,
     Preference(preferences::Field),
     ToggleText,
+    ToggleFrames,
     Help,
     ReloadPage,
     ClosePage,
     CloseWindow,
+    Telnet(crate::telnet::Ask),
+    /// The files of the computer that the tab is on.
+    FilesThere,
+    /// Of the place on the page of a new tab that the menu is about.
+    Place(OnPlace),
     Submenu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnPlace {
+    Open,
+    /// In another tab.
+    Aside,
+    /// The shell in this folder, where the card itself opens the folder.
+    Shell,
+    /// The files of this computer, where the card itself opens a session on it.
+    Files,
+    Change,
+    TakeOff,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,6 +351,28 @@ fn commands_of_xiu() -> MenuItem {
     MenuItem::new("xiu.root", "Commands of Xiu", Scope::Window, Action::Root)
 }
 
+/// The switch of the frames a second. Its label has room for the mark in both states, so that it stays in its place.
+fn frames_row(on: bool) -> MenuItem {
+    const NAME: &str = "Frames a second";
+    let row = MenuItem::new(FRAMES, NAME, Scope::Window, Action::ToggleFrames);
+    MenuItem {
+        glyph: Some(if on { '✓' } else { ' ' }),
+        ..row.switches(NAME, on)
+    }
+}
+
+const FRAMES: &str = "xiu.view.frames";
+
+/// Marks in the window's menu, which may be a part of another one, whether the frames a second are shown.
+pub fn mark_frames(items: &mut [MenuItem], on: bool) {
+    for item in items {
+        if item.id == FRAMES {
+            *item = frames_row(on);
+        }
+        mark_frames(&mut item.children, on);
+    }
+}
+
 /// The window menu. Sessions are local to this window.
 pub fn window_menu() -> Menu {
     let item = |id, label, action| MenuItem::new(id, label, Scope::Window, action);
@@ -344,6 +385,7 @@ pub fn window_menu() -> Menu {
     let mut view = item("xiu.view", "View", Action::Submenu);
     view.children
         .push(item("xiu.view.text", "Show/hide text", Action::ToggleText));
+    view.children.push(frames_row(false));
     let mut close = item("xiu.close.window", "Close window", Action::CloseWindow);
     close.capability = Some(Capability::Close);
     Menu::new(
@@ -1367,6 +1409,42 @@ mod tests {
                 assert_eq!(m.focus, 1);
             }
             assert_eq!(key(&mut m, Escape), MenuOutcome::Back);
+        }
+    }
+
+    /// The mark is all that says how the switch stands, to the eye and to a reader, also in the menu of a right
+    /// click, which has the window's menu inside.
+    #[test]
+    fn the_frames_a_second_are_a_switch_with_a_mark_that_is_off_at_first() {
+        fn row(items: &[MenuItem]) -> &MenuItem {
+            let own = items.iter().find(|i| i.id == "xiu.view.frames");
+            own.unwrap_or_else(|| {
+                row(&items
+                    .iter()
+                    .find(|i| !i.children.is_empty())
+                    .unwrap()
+                    .children)
+            })
+        }
+        let mut inside = MenuItem::new("test", "Menu", Scope::Window, Action::Submenu);
+        inside.children = window_menu().items;
+        for mut items in [window_menu().items, vec![inside]] {
+            let plain = items.clone();
+            for (on, label) in [
+                (false, "  Frames a second"),
+                (true, "✓ Frames a second"),
+                (false, "  Frames a second"),
+            ] {
+                mark_frames(&mut items, on);
+                let row = row(&items);
+                assert_eq!(row.row_label(), label);
+                assert_eq!(
+                    (row.name(), row.spoken.checked),
+                    ("Frames a second", Some(on))
+                );
+                assert_eq!(row.action, Action::ToggleFrames);
+                assert_eq!(items == plain, !on, "off is how the menu is made");
+            }
         }
     }
 

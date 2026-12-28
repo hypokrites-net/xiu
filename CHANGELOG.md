@@ -3,6 +3,62 @@
 ## Unreleased
 
 - For those who build Xiu: no test module written out inside a file stands before other code any more, which the Clippy of Rust 1.101 refuses.
+- Closing the window no longer asks about the programs in its tabs. The window goes at once; every tab gets `Ctrl+C`, up
+  to three seconds for its programs to end, and then the close. The new setting **Ask before quitting while programs
+  run** under **Sessions & Preferences** brings the question back. Closing one tab still asks when a program runs in it.
+- When the system signs out or ends Xiu, tabs with WSL, SSH or a connected Telnet get their time after `Ctrl+C` too.
+  Until now they were closed at once.
+- A tab with the shell `zeta` at its prompt closes without a question: the helpers that `zeta` keeps ready are no longer
+  taken for programs. A question that names several programs of one name says it once with the number, such as
+  `cargo.exe (3)`.
+- The version of Xiu stands at the right end of the window's first line.
+- The row of tabs shows how busy the graphics card is that draws Xiu, as blue bars and in percent, in a block of its own
+  beside that of the processors: the new plug-in `gpu`. The two blocks say `CPU` and `GPU`. A row whose plug-ins or colours you chose yourself stays as it is;
+  `row set load gpu date time host` adds it.
+- **Menu**, **View**, **Frames a second** shows in the first line, beside the title, how many frames Xiu draws and how long one takes; in Root
+  it is `frames on`. Test versions start with it on. See [Frames a second](docs/GUIDE.md#frames-a-second).
+- HTML pages scroll as far as in a browser at every notch of the wheel (100 pixels), moving the pointer over a page no
+  longer makes it stand still, and a page is laid out in about half the time.
+- HTML pages are drawn with the newest page renderer: long pages with many styles, which said "Cannot display this page", are
+  shown whole and sooner, `text-fit` works, and lines break and hang punctuation as in a browser.
+- Large pages scroll smoothly: a frame draws only what is near the window, so a page of 2.5 MB keeps up with a 4K screen.
+  A notch of the wheel, `PgUp`, `PgDn`, `Space`, `Home` and `End` take the page to its new place along a short way; a
+  touchpad moves it at once, and where the system asks for less motion it jumps.
+- A page that is taller than the window has a scroll bar at the right edge, which you can drag. A click above or below its
+  thumb goes a page. A page can hide the bar with `scrollbar-width: none`.
+- Xiu shows a few websites itself, in a tab and without a browser: the hosts that you add to
+  **Sites in Xiu** under **Sessions & Preferences**; every other web address still opens in your browser. The list begins
+  empty. See [Sites in Xiu](docs/GUIDE.md#sites-in-xiu).
+- The file explorer does more of what the Finder does, in every place it opens (this computer, SFTP, FTP, shares):
+  groups under headings by kind, date or size; what is known of the chosen thing at the right (`Ctrl+I`); choices for
+  each view (`Ctrl+J`); columns for the rights and the ending; new names for many files at once, undone with one
+  `Ctrl+Z`; packing into a zip archive and unpacking one, without writing over anything; and searching by kind, ending,
+  size and date, with searches that can be kept at the side. See [Folders](docs/GUIDE.md#folders).
+
+- The file explorer opens shared folders of other computers: `smb://computer/share/folder` or `\\computer\share\folder`, the tile **Windows share** on the start page, and cards for connected shares. Your system does the connecting and asks for a password in its own window; on Linux the share must be mounted or opened in the desktop's file manager first. See [Shares of other computers](docs/GUIDE.md#shares-of-other-computers).
+- The file explorer is finished more like the Finder: rows and icons light up under the pointer, an inactive
+  window dims its selection, long names are shortened in the middle, and columns give way when a name has no room.
+- The [Xiu skill for AI agents](skill/SKILL.md) explains the console, Root and tabs, with examples for every `xiu` command.
+- A tab can show folders: of this computer (`file://`), over SSH (`sftp://`) and of FTP servers (`ftp://`, not secret). Files are
+  copied, moved and dragged between them, with a question before anything is written over. See
+  [Folders](docs/GUIDE.md#folders). An SSH tab leads to the files of its computer, and web addresses in it open now.
+  On the start page Files, SFTP, SSHFS and FTP are tiles, and the card of a folder or a drive opens it in the tab; the
+  shell there is in the card's menu, as the files of an SSH computer are in the menu of its card.
+- The page of a new tab is a start page: one large line, a tile for each kind of session with a pop-up for its address,
+  and cards for your profiles, WSL systems, SSH computers, drives and last sessions, found on this computer alone.
+- Local pages with dense gradients draw faster at supported scales.
+- Xiu no longer ends at the start with a see-through window on graphics drivers that keep a window to the kind it had
+  first. The window begins with what it needs for that, and a driver that refuses it later makes it solid.
+- An error of the graphics driver no longer closes the window with its tabs: Xiu starts its drawing again, up to six times
+  in a row. Each failure leaves its time, version and place in the source in one small file, `crash.txt`, beside the
+  profiles; the notice names it, no text from the tabs is in it, and Xiu sends it nowhere.
+- `telnet://host` opens a Telnet session in a tab, without another program and with a sign that it is not secret.
+- When the program of a tab ends, the line that says so stands below its text and no longer over the second row of it.
+- A see-through window is see-through also behind a program that fills it with its own colour, such as a monitor with
+  a theme. It was solid there. Cells in another colour stay solid, unless `opacity cells` is on.
+- A new tab, and tab 1 of a new window, is a page on which you choose the session that this tab becomes: a name or an
+  address, a profile, SSH, a website, WSL, a file, or one of the last ten sessions. `Enter` opens the default profile,
+  and `new-tabs default` skips the page. `λ` puts the console away again, and a dot on it says that it printed something.
 - The row of tabs belongs to the window: it stays and works while the text is hidden, a page ends where it begins, and
   Xiu starts with the shell hidden (`λ`, the circle, `F13` or `` Ctrl+Shift+` `` bring it up; the setting `shell = "on"`
   starts with it). The console is tab 0 in commands, and the title of what is in front stands in the window's first line.
@@ -10,6 +66,8 @@
   The opacity stops at 30 % and at 100 % instead of going round, and an arrow that leads nowhere is drawn quiet. A click
   on the name or the value changes nothing any more. The panel keeps its width and its place while a value in it
   changes.
+- The console comes on like an old tube television the first time, too, once its shell has written something, and also
+  over a page and back to it with `λ`, the circle and `` Ctrl+Shift+` ``.
 - Menus, settings, questions, the search and the address line stay open when you go to another program, with the row and
   the text you were at. The click that brings the window back to the front does nothing else to them.
 - A right click opens Xiu's menu also over a program that takes the mouse, such as `vim` or `mc`; with `Shift` it is the
@@ -50,6 +108,9 @@
 - The new command `row`, also as `xiu row`.
 - The row of tabs is the last line of the window, in place of the address bar, which now shows only while you type an
   address; `row at top` or the settings put the row back at the top.
+- A setup for Windows: one file that installs, upgrades, repairs and uninstalls Xiu for your account with a double click,
+  or with `/quiet` without a window. It can put a shortcut on the desktop and Xiu into your `PATH`. Release candidates get
+  one, that is 1.1 and later with an even third number; [it is not signed](README.md#the-setup-for-windows).
 - HTML pages look much more as in a browser: columns, grids, tables, vertical text and text from right to left follow the
   rules of CSS more closely, `clip-path` cuts boxes to a shape, and a click, a label or a menu in a bar that stays while
   the page scrolls works where you see it ([what pages can do](docs/PAGES.md#what-a-page-can-look-like)).

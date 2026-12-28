@@ -6,14 +6,16 @@ the [README](../README.md#installing-and-going-back).
 The tool is `xiu-package`. `cargo build --release --locked -p xiu-package` builds it into `target/release`. It works on
 finished programs. It builds, downloads, signs and starts nothing.
 
-**Only releases are packaged**, from version 1.0.0 on. The tool refuses an alpha such as 1.0.0a, which is given out as
-source. It also stops while the [licence text of a library](#the-notices) is missing.
+**Only release candidates are packaged:** versions with a second number of 1 or more and an even third one, such as 1.1.0b
+and 1.2.0. The tool refuses x.0, which is an alpha and given out as source, and an odd third number, which is a build in
+development. It also stops while the [licence text of a library](#the-notices) is missing.
 
 - [What a release has](#what-a-release-has)
 - [Making one](#making-one)
 - [Evidence](#evidence)
 - [Installing](#installing)
 - [Windows, for one user](#windows-for-one-user)
+- [The setup for Windows](#the-setup-for-windows)
 
 ## What a release has
 
@@ -28,9 +30,16 @@ computer that built them, and what the [README](../README.md#what-you-need) name
 
 ### The version
 
-A release has four numbers, such as 1.0.0.417. The first three are the version in `Cargo.toml`, and the programs show
-them. The third is even; an odd one is for development and is refused. The fourth counts the builds and is only in the
-manifest. None is above 65535.
+A version is MAJOR.MINOR.SUB. MINOR says what it is: 0 an alpha with the letter a, 1 a beta with the letter b, 2 or more a
+release without a letter. SUB is even; an odd one is for development. A fourth number may count the builds. None is above
+65535.
+
+| Version | In `Cargo.toml` |
+| --- | --- |
+| 1.1.0b | `1.1.0-beta` |
+| 1.1.0.12b | `1.1.0-beta.12` |
+| 1.2.0 | `1.2.0` |
+| 1.2.0.417 | `1.2.0`; the 417 is only in the manifest, and the programs do not show it |
 
 ### The notices
 
@@ -68,7 +77,7 @@ kept](../crates/xiu-package/texts/README.md) also says which one is missing now,
 4. Write the notices and the manifest, and check the folder. For Windows the system is `windows-x86_64`:
 
    ```sh
-   xiu-package manifest build --version 1.0.0.417 --system linux-x86_64 --cargo-toml Cargo.toml --cargo-lock Cargo.lock --metadata metadata.json
+   xiu-package manifest build --version 1.2.0.417 --system linux-x86_64 --cargo-toml Cargo.toml --cargo-lock Cargo.lock --metadata metadata.json
    xiu-package verify build
    ```
 5. Make the package in an empty folder, on Linux here `tree`. The prefix is `usr/local` or `.local`:
@@ -82,6 +91,15 @@ kept](../crates/xiu-package/texts/README.md) also says which one is missing now,
    ```powershell
    xiu-package stage-windows build package
    ```
+6. For Windows make the setup file, in a folder that exists:
+
+   ```powershell
+   xiu-package setup package out
+   ```
+
+   It writes `out/liminal-xiu-1.2.0.417-setup.exe` and prints its SHA-256, which is published beside it. The front of the
+   file is `xiu-setup.exe`, which step 1 built beside `xiu-package.exe`; do not copy it into `build`. On Linux name it with
+   `--program FILE`. The same package and the same front give the same bytes.
 
 `verify` wants every file of the manifest, unchanged, and none more. It works on the finished packages too.
 
@@ -102,7 +120,7 @@ and the desktop entry, into the folder OUT. The picture in the README is the PNG
 
 ## Evidence
 
-[This table](../crates/xiu-package/src/evidence/REQUIREMENTS.md) lists what is checked on each system before 1.0.0.
+[This table](../crates/xiu-package/src/evidence/REQUIREMENTS.md) lists what is checked on each system before a release.
 `xiu-package evidence` keeps a record of each check and says what is proven, failed, missing or from an older commit.
 
 A record is made from a text file with the output of the check: a header, an empty line, the output, and the exit code.
@@ -112,7 +130,7 @@ For the tests on Linux:
 commit=$(git rev-parse HEAD)
 mkdir -p release/evidence
 {
-  printf 'xiu-evidence-output 1\ncommit %s\nsystem linux-x86_64\nbuild 1.0.0.417\nitem tests\n\n' "$commit"
+  printf 'xiu-evidence-output 1\ncommit %s\nsystem linux-x86_64\nbuild 1.2.0.417\nitem tests\n\n' "$commit"
   status=0
   cargo test --locked --workspace --no-fail-fast --color never -- --show-output || status=$?
   printf '\nxiu-evidence-exit %s\n' "$status"
@@ -155,7 +173,7 @@ It changes no `PATH`, no login shell and no default terminal. After it you have 
 ### On the disk
 
 ```text
-ROOT/lib/liminal-xiu/versions/1.0.0.417/…     the package as it was verified (Windows: ROOT/liminal-xiu/versions)
+ROOT/lib/liminal-xiu/versions/1.2.0.417/…     the package as it was verified (Windows: ROOT/liminal-xiu/versions)
 ROOT/lib/liminal-xiu/current                  a link to the version in use
 ROOT/bin/liminal-xiu, ROOT/share/…            links through current, one per file (Linux only)
 ```
@@ -192,7 +210,9 @@ folder `liminal-xiu` as described above. Around them are three entries of yours:
 
 All three name files below `current`, so they are right after an upgrade or a rollback. Nothing else of the
 computer changes: no `PATH`, no file type, no service, no scheduled task, nothing for other users. For the `xiu`
-command add `liminal-xiu\current` to your `PATH` yourself.
+command add `liminal-xiu\current` to your `PATH` yourself, or use [the setup](#the-setup-for-windows), which offers it.
+An uninstall takes this folder out of your `PATH` again if it stands there in full, without a variable such as
+`%LOCALAPPDATA%`, and a shortcut to Xiu named `Liminal Xiu.lnk` off your desktop.
 
 - **An entry of somebody else** stops an install, an upgrade and a rollback before the first change. An uninstall
   leaves it and says so. The entries are ours when they name this installation's folder.
@@ -204,4 +224,79 @@ command add `liminal-xiu\current` to your `PATH` yourself.
   `HKCU\Software\Liminal\Xiu`.
 - **Folders:** Windows is asked where they are, so a redirected one works on any drive of the computer. A network
   folder is refused for the programs, because `current` is a junction. So is a folder so long that a path would
-  reach 260 characters, with which Windows starts nothing. `--programs FOLDER` and `--menu FOLDER` choose others.
+  reach 260 characters, with which Windows starts nothing. `--programs FOLDER`, `--menu FOLDER` and `--desktop FOLDER`
+  choose others.
+
+## The setup for Windows
+
+`liminal-xiu-VERSION-setup.exe` is a small program with the package behind it. It does what `xiu-package user` does, for
+the same account and in the same folders, and asks for no administrator. It uses no network.
+
+- **A double click** opens one window with the version and the folder, a box for a shortcut on the desktop (off) and one
+  for your `PATH` (on), **Install** and **Cancel**, and afterwards **Start**. On an upgrade or a repair the boxes show what
+  is there now.
+- **What is installed already:** an older version is upgraded and stays for a rollback. The same one can be repaired or
+  uninstalled; a repair replaces files that you changed. A newer one is replaced only after a second question.
+- **While Xiu runs**, or another setup works in the same folder, nothing is changed. The window says so and waits. It ends
+  no program.
+- **When something fails** the version in use stays. Only if the files are through and an entry cannot be written, the new
+  one is in use already; the setup says which. Every file is held against the manifest before the first one is written, and
+  all go below `liminal-xiu` only. Start the setup again to finish, or to uninstall what is left.
+- **An uninstall keeps your settings** and says where they are.
+
+The file is not signed, so Windows may say "Windows protected your PC" and name an unknown publisher; **More info** and
+then **Run anyway** start it. Before that, compare what `Get-FileHash liminal-xiu-VERSION-setup.exe` prints in PowerShell
+with the published SHA-256, and delete the file if they differ.
+
+### Without a window
+
+| Word | What it does |
+| --- | --- |
+| `/quiet` | installs, upgrades or repairs without a window and without a question |
+| `/uninstall` | uninstalls; with `/quiet` without a window |
+| `/dir FOLDER` | installs below FOLDER, in `FOLDER\liminal-xiu`. The folder is made if only its last part is missing |
+| `/log FILE` | adds what was done, and the exit code, to FILE |
+
+A first `/quiet` puts Xiu into your `PATH` and no shortcut on the desktop; a later one leaves both as they are. Without
+`/dir` the setup works on the installation that Windows lists, wherever it is.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | done |
+| 1 | it failed; the log says why, and which version is installed if that could be read |
+| 2 | a word is wrong, or the log cannot be written |
+| 3 | the window was closed before anything was done |
+| 4 | Xiu runs, or another setup does; nothing was changed. `/quiet` does not wait |
+| 5 | a newer version is installed; nothing was changed |
+| 6 | there was nothing to uninstall |
+| 7 | the setup file is damaged |
+
+PowerShell does not wait for a program with a window. This does, and gives the code:
+
+```powershell
+(Start-Process .\liminal-xiu-1.2.0-setup.exe '/quiet /log setup.txt' -Wait -PassThru).ExitCode
+```
+
+### For another program
+
+The setup knows Xiu by two files only, so another program of ours can take it over with a copy of
+`crates/xiu-package`:
+
+1. [product.rs](../crates/xiu-package/src/product.rs): the names, the programs of the package, the shortcut, the two
+   registry entries and where the settings are. Give each entry a name of its own, or the two programs take each other's.
+2. [icon.rs](../crates/xiu-package/src/icon.rs): `ico` is the icon file in the package, `resource` the same for the linker.
+3. Rename the crate and its two programs, `TOOL` in `product.rs` with them: the entry in the list of installed apps
+   starts it with `user uninstall`. `xiu-package setup` looks for the front by its file name, in
+   [main.rs](../crates/xiu-package/src/main.rs).
+4. Other files, such as a manual, are added where the package is made: `stage` in
+   [windows.rs](../crates/xiu-package/src/windows.rs) writes them and names them in the manifest. The setup installs,
+   repairs and removes what the manifest names, whatever it is. Every file lies in the one folder.
+5. A further entry in the registry belongs into `enter` and `uninstall` in the same file, with its owner checked in
+   `check_entries`.
+
+[setup.rs](../crates/xiu-package/src/setup.rs), its [pages](../crates/xiu-package/src/setup/dialog.rs) and the
+[window](../crates/xiu-package/src/bin/xiu-setup/window.rs) stay as they are. Which versions are packaged is in
+[version.rs](../crates/xiu-package/src/version.rs).
+
+`XIU_SETUP_PICTURES=FOLDER cargo test -p xiu-package --bin xiu-setup -- --ignored` writes pictures of the pages into
+FOLDER on Windows.

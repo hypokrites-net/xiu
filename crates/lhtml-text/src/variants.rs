@@ -44,6 +44,10 @@ pub(crate) fn shape(
         let mut run = shape_caps(
             &ShapeRequest {
                 size: r.size * 0.75,
+                size_adjust: r.size_adjust.map(|a| crate::SizeAdjust {
+                    size: a.size * 0.75,
+                    ..a
+                }),
                 ..plain
             },
             has_feature,
@@ -136,6 +140,10 @@ fn shape_caps(
         let part = shape(&ShapeRequest {
             text: if small { &upper } else { text },
             size: r.size * scale,
+            size_adjust: r.size_adjust.map(|a| crate::SizeAdjust {
+                size: a.size * scale,
+                ..a
+            }),
             features: if small { &synthetic } else { r.features },
             ..piece
         });

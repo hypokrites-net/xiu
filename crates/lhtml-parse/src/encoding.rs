@@ -75,12 +75,35 @@ impl EncodingSniffer for WhatwgSniffer {
 
 /// The `charset` parameter of a media type (`text/html; charset="utf-8"` gives `utf-8`).
 pub fn charset_from_content_type(content_type: &str) -> Option<String> {
-    content_type.split(';').skip(1).find_map(|param| {
+    // Quoted parameter values may contain both semicolons and escaped quotes.
+    let mut quoted = false;
+    let mut escaped = false;
+    let separator = |c| {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ => {}
+        }
+        c == ';' && !quoted
+    };
+    content_type.split(separator).skip(1).find_map(|param| {
         let (name, value) = param.split_once('=')?;
         if !name.trim().eq_ignore_ascii_case("charset") {
             return None;
         }
-        let value = value.trim().trim_matches('"');
+        let value = value.trim();
+        if value.contains('\\')
+            && let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        {
+            let mut label = String::new();
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                label.push(if c == '\\' { chars.next().unwrap_or(c) } else { c });
+            }
+            return (!label.is_empty()).then_some(label);
+        }
+        let value = value.trim_matches('"');
         (!value.is_empty()).then(|| value.to_string())
     })
 }
@@ -159,6 +182,10 @@ pub fn prescan(bytes: &[u8]) -> Option<&'static Encoding> {
             pos += end;
             while get_attribute(window, &mut pos)?.is_some() {}
             pos += 1;
+            // PLAINTEXT consumes the rest of the document, including any apparent end tag.
+            if name.eq_ignore_ascii_case(b"plaintext") {
+                return None;
+            }
             // In text elements only the matching end tag returns to markup.
             if [
                 "title", "style", "script", "textarea", "xmp", "iframe", "noembed", "noframes",

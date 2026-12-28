@@ -14,7 +14,7 @@ This page is for looking things up. How to use Xiu is in the [guide](GUIDE.md).
 | --- | --- |
 | `liminal-xiu` | opens the window, with the shell [hidden](GUIDE.md#first-start) |
 | `liminal-xiu --no-animation` | opens it without movement behind the text |
-| `liminal-xiu --page FILE.html` | opens it with a local [page](PAGES.md); also together with `--no-animation` |
+| `liminal-xiu --page FILE.html` | opens it with a local [page](PAGES.md); also together with `--no-animation`. An address as `https://HOST/` opens a [site in Xiu](GUIDE.md#sites-in-xiu) |
 | `liminal-xiu --classic` | draws one shell as text in the terminal it is started from; no other switch goes with it |
 | `liminal-xiu --version`, `-V` | prints the version |
 | `liminal-xiu --help`, `-h` | prints the switches |
@@ -42,7 +42,7 @@ picture to the file and ends. These switches go with it:
 | `--no-animation` | no movement behind the text |
 | `--maximised` | the symbols as in a maximised window |
 | `--hover SYMBOL` | the mouse over `circle`, `triangle`, `square` or `x` |
-| `--page FILE.html`, `--scroll Y` | a page, moved up by Y pixels |
+| `--page FILE.html`, `--scroll Y` | a page, moved up by Y pixels; none of the web |
 | `--bench SECONDS` | then draws 60 pictures a second for that long and prints what they cost |
 
 ```sh
@@ -73,6 +73,7 @@ A value of several words is one word for your shell: `xiu profile set ubuntu arg
 | `xiu console` | goes to [the console](GUIDE.md#the-console), the terminal of the window that has no tab |
 | `xiu tab`, `xiu tab list` | lists the console as 0, and then the tabs from 1 |
 | `xiu tab N`, `xiu tab next`, `xiu tab prev` | goes to a tab, or with 0 to the console, and shows the text if it is hidden |
+| `xiu tab new` | opens a tab with [the page on which one chooses the session](GUIDE.md#the-page-of-a-new-tab), or with the default profile if new tabs are set so |
 | `xiu tab new URL`, `xiu open URL` | opens a tab with an address such as `shell://` |
 | `xiu tab close [N]`, `xiu tab rename N TITLE` | closes, renames a tab |
 | `xiu title TEXT` | sets the title until a program changes it |
@@ -83,12 +84,15 @@ A value of several words is one word for your shell: `xiu profile set ubuntu arg
 | `xiu scheme set NAME\|none` | chooses one |
 | `xiu mystify [on\|off]` | starts and stops its movement |
 | `xiu row` | shows the plug-ins at the right of [the row of tabs](GUIDE.md#the-row-of-tabs), its place and its colours |
-| `xiu row set NAME...\|none` | chooses the plug-ins and their order: `load`, `date`, `time`, `host` |
+| `xiu row set NAME...\|none` | chooses the plug-ins and their order: `load`, `gpu`, `date`, `time`, `host` |
 | `xiu row colours classic\|vivid` | chooses the colours of the row |
 | `xiu row at bottom\|top` | puts the row at the bottom of the window, or below the strip at the top |
 | `xiu opacity [30-100]` | shows and sets how [see-through](GUIDE.md#a-see-through-window) the window is, in percent |
 | `xiu opacity cells on\|off`, `xiu opacity blur on\|off` | lets coloured cells through too, blurs what is behind |
 | `xiu right-click [menu\|program]` | shows and sets what a [right click](GUIDE.md#the-mouse) does while a program takes the mouse |
+| `xiu new-tabs [page\|default]` | shows and sets what a new tab is: that page, or the default profile at once |
+| `xiu recent [on\|off\|clear]` | keeps the last sessions for that page, or not, or forgets them |
+| `xiu frames [on\|off]` | shows and sets whether the [frames a second](GUIDE.md#frames-a-second) stand in the first line |
 | `xiu profile list` | lists the profiles, the default and the startup list |
 | `xiu profile show NAME` | shows the settings of a profile, and the startup list |
 | `xiu profile set NAME FIELD VALUE` | changes a [setting](GUIDE.md#profiles) |

@@ -99,8 +99,7 @@ impl Surfaces {
     fn opacity(&self, shell: &Shell) -> Opacity {
         let window = shell.opacity();
         let own = self
-            .tabs
-            .current()
+            .drawn_slot()
             .filter(|_| self.front == Front::Tab)
             .and_then(|slot| slot.opacity);
         Opacity {
@@ -338,6 +337,14 @@ mod tests {
         assert_eq!((seen(&x).percent, seen(&x).cells), (50, true));
         x.surfaces.front = Front::Root;
         assert_eq!(seen(&x).percent, 85);
+        // The console that goes off over a tab keeps its own until it is gone.
+        x.surfaces.front = Front::Tab;
+        let console = crate::tab::CONSOLE;
+        x.surfaces.tabs.by_id_mut(console).unwrap().opacity = Some(40);
+        x.surfaces.leaving = Some(console);
+        assert_eq!(seen(&x).percent, 40);
+        x.surfaces.leaving = None;
+        assert_eq!(seen(&x).percent, 50);
     }
 
     #[test]

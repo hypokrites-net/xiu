@@ -57,6 +57,7 @@ pub(super) fn transform_case<'a>(text: &'a str, style: &ComputedValues, word_sta
     let tailoring = Tailoring::of(style);
     match style.text_transform.case {
         TextCase::None => text.into(),
+        TextCase::MathAuto => math_auto(text),
         TextCase::Uppercase => match tailoring {
             Tailoring::Turkic => text.replace('i', "İ").to_uppercase(),
             Tailoring::Lithuanian => without_soft_dots(text).to_uppercase(),
@@ -72,6 +73,35 @@ pub(super) fn transform_case<'a>(text: &'a str, style: &ComputedValues, word_sta
         .into(),
         TextCase::Capitalize => capitalize(text, tailoring, word_start).into(),
     }
+}
+
+/// MathML Core §4.2 and appendix C.1. Only a single character in the
+/// original text node is eligible, before whitespace processing splits it.
+fn math_auto(text: &str) -> Cow<'_, str> {
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return text.into();
+    };
+    let italic = match c {
+        'h' => 'ℎ',
+        'ı' => '𝚤',
+        'ȷ' => '𝚥',
+        'A'..='Z' => char::from_u32(0x1d434 + (c as u32 - 'A' as u32)).unwrap(),
+        'a'..='z' => char::from_u32(0x1d44e + (c as u32 - 'a' as u32)).unwrap(),
+        'Α'..='Ρ' | 'Σ'..='Ω' => char::from_u32(0x1d6e2 + (c as u32 - 'Α' as u32)).unwrap(),
+        'α'..='ω' => char::from_u32(0x1d6fc + (c as u32 - 'α' as u32)).unwrap(),
+        'ϴ' => '𝛳',
+        '∇' => '𝛻',
+        '∂' => '𝜕',
+        'ϵ' => '𝜖',
+        'ϑ' => '𝜗',
+        'ϰ' => '𝜘',
+        'ϕ' => '𝜙',
+        'ϱ' => '𝜚',
+        'ϖ' => '𝜛',
+        _ => return text.into(),
+    };
+    italic.to_string().into()
 }
 
 fn capitalize(text: &str, tailoring: Tailoring, mut start: bool) -> String {

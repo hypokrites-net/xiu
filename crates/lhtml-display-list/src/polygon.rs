@@ -170,7 +170,32 @@ impl DisplayList {
     ///
     /// An image index at or past the length the image table had before counts into the
     /// pictures: those given to `draw`, and for the list itself those returned.
+    /// Also batches dense rectangle rows, using a conservative texture size.
     pub fn draw_polygon_groups<E: From<ValidationError>>(
+        &mut self,
+        scale: f32,
+        draw: impl FnMut(&DisplayList, &[Picture]) -> Result<Picture, E>,
+    ) -> Result<Vec<Picture>, E> {
+        self.prepare_for_draw(scale, 2048, draw)
+    }
+
+    /// Finish a frame for a drawer with the given maximum texture side.
+    /// Call on a fresh copy at the final scale, even on pages without polygons.
+    /// As in [Self::draw_polygon_groups], appended images index the returned
+    /// pictures in order. Drop them with the frame. No pixels enter a cache
+    /// or the serialized display list.
+    pub fn prepare_for_draw<E: From<ValidationError>>(
+        &mut self,
+        scale: f32,
+        max_side: u32,
+        draw: impl FnMut(&DisplayList, &[Picture]) -> Result<Picture, E>,
+    ) -> Result<Vec<Picture>, E> {
+        let mut pictures = self.flatten_polygons(scale, draw)?;
+        crate::mesh::pack(self, &mut pictures, max_side, scale);
+        Ok(pictures)
+    }
+
+    fn flatten_polygons<E: From<ValidationError>>(
         &mut self,
         scale: f32,
         mut draw: impl FnMut(&DisplayList, &[Picture]) -> Result<Picture, E>,

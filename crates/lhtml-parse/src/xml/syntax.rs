@@ -104,7 +104,9 @@ impl<'a> Cursor<'a> {
         self.take("<?xml");
         self.skip();
         self.expect("version")?;
-        if self.value()? != "1.0" {
+        // XML 1.0 Fifth Edition [26] VersionNum permits any nonempty decimal minor version.
+        let minor = self.value()?.strip_prefix("1.").ok_or(Error::Syntax)?;
+        if minor.is_empty() || !minor.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Error::Syntax);
         }
         let mut separated = self.skip();

@@ -8,6 +8,10 @@ use std::io::Read;
 /// The most a decoded font may hold.
 pub const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
 
+// OpenType, sfnt offset table: searchRange and rangeShift are u16 byte
+// counts in a directory of 16-byte records.
+const MAX_TABLES: usize = u16::MAX as usize / 16;
+
 /// Why a font file was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontDecodeError(pub &'static str);
@@ -32,7 +36,24 @@ pub fn decode_font(data: &[u8]) -> Result<Vec<u8>> {
     match data.get(..4) {
         Some(b"wOFF") => decode_woff(data),
         Some(b"wOF2") => decode_woff2(data),
-        Some(b"\0\x01\0\0" | b"OTTO" | b"true" | b"ttcf") => Ok(data.to_vec()),
+        Some(b"\0\x01\0\0" | b"OTTO" | b"true" | b"ttcf") => {
+            if data.len() < 12 {
+                return bad("truncated");
+            }
+            if data.len() > MAX_FONT_BYTES {
+                return bad("font too large");
+            }
+            // A collection lists face offsets, a standalone sfnt lists table records.
+            let (count, stride) = if data.starts_with(b"ttcf") {
+                (u32_at(data, 8)? as usize, 4)
+            } else {
+                (usize::from(u16_at(data, 4)?), 16)
+            };
+            if count == 0 || count > (data.len() - 12) / stride {
+                return bad("bad directory");
+            }
+            Ok(data.to_vec())
+        }
         _ => bad("not a font file"),
     }
 }
@@ -65,22 +86,32 @@ fn checksum(data: &[u8]) -> u32 {
 
 /// An sfnt file from its tables (sorted here by tag), with checksums and the head table's
 /// adjustment filled in.
-pub(crate) fn build_sfnt(flavor: u32, mut tables: Vec<([u8; 4], Vec<u8>)>) -> Result<Vec<u8>> {
+pub(crate) fn build_sfnt(flavor: u32, tables: Vec<([u8; 4], Vec<u8>)>) -> Result<Vec<u8>> {
+    build_sfnt_bounded(flavor, tables, MAX_FONT_BYTES)
+}
+
+fn build_sfnt_bounded(flavor: u32, mut tables: Vec<([u8; 4], Vec<u8>)>, limit: usize) -> Result<Vec<u8>> {
     tables.sort_by_key(|t| t.0);
     if tables.windows(2).any(|w| w[0].0 == w[1].0) {
         return bad("duplicate table");
     }
     let n = tables.len();
-    let n16 = u16::try_from(n).map_err(|_| FontDecodeError("too many tables"))?;
+    if n == 0 {
+        return bad("empty directory");
+    }
+    if n > MAX_TABLES {
+        return bad("too many tables");
+    }
+    let n16 = n as u16;
     let mut size = 12 + 16 * n;
     for (_, data) in &tables {
         size += pad4(data.len());
     }
-    if size > MAX_FONT_BYTES {
+    if size > limit {
         return bad("font too large");
     }
     let mut out = Vec::with_capacity(size);
-    let power = if n == 0 { 0 } else { 15 - n16.leading_zeros() as u16 };
+    let power = 15 - n16.leading_zeros() as u16;
     let search = (1u16 << power) * 16;
     out.extend_from_slice(&flavor.to_be_bytes());
     out.extend_from_slice(&n16.to_be_bytes());
@@ -98,7 +129,7 @@ pub(crate) fn build_sfnt(flavor: u32, mut tables: Vec<([u8; 4], Vec<u8>)>) -> Re
         out.extend_from_slice(&checksum(&sum_data).to_be_bytes());
         out.extend_from_slice(&(offset as u32).to_be_bytes());
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        if tag == b"head" {
+        if tag == b"head" && data.len() >= 12 {
             head_at = Some(offset);
         }
         offset += pad4(data.len());
@@ -128,7 +159,8 @@ fn check_blocks(data: &[u8], mut end: usize, blocks: [(usize, usize); 2], padded
         if offset == 0 && length == 0 {
             continue;
         }
-        if offset == 0 || length == 0 || offset % 4 != 0 || offset != pad4(end) {
+        // The font data ends after the header, so pad4(end) is both nonzero and aligned.
+        if length == 0 || offset > data.len() || offset != pad4(end) {
             return bad("misplaced block");
         }
         if data[end..offset].iter().any(|&b| b != 0) {
@@ -171,7 +203,7 @@ pub fn decode_woff(data: &[u8]) -> Result<Vec<u8>> {
         return bad("length mismatch");
     }
     let count = usize::from(u16_at(data, 12)?);
-    if count == 0 || u16_at(data, 14)? != 0 {
+    if !(1..=MAX_TABLES).contains(&count) || u16_at(data, 14)? != 0 {
         return bad("bad header");
     }
     let total_sfnt = u32_at(data, 16)? as usize;
@@ -211,18 +243,18 @@ pub fn decode_woff(data: &[u8]) -> Result<Vec<u8>> {
         }
         end = e.1 + e.2;
     }
-    let sfnt_size = 12 + 16 * count + entries.iter().map(|e| pad4(e.3)).sum::<usize>();
-    if total_sfnt != sfnt_size {
+    let sfnt_size = entries
+        .iter()
+        .try_fold(12 + 16 * count, |size, e| size.checked_add(pad4(e.3)));
+    if total_sfnt > MAX_FONT_BYTES || Some(total_sfnt) != sfnt_size {
         return bad("bad totalSfntSize");
     }
+    // WOFF §7. Check the block's bounds, but ignore invalid metadata.
+    // The sfnt does not use it, so there is no need to inflate it.
     if meta.1 > 0 {
-        let block = data
-            .get(meta.0..meta.0 + meta.1)
-            .ok_or(FontDecodeError("bad metadata"))?;
-        if meta_orig > MAX_FONT_BYTES {
+        if meta_orig > MAX_FONT_BYTES || meta.0.checked_add(meta.1).is_none_or(|end| end > data.len()) {
             return bad("bad metadata");
         }
-        inflate(block, meta_orig)?;
     } else if meta.0 != 0 || meta_orig != 0 {
         return bad("bad metadata");
     }
@@ -319,8 +351,25 @@ struct Woff2Table {
     length: usize,
 }
 
+// Grow with actual output. Vec's usual doubling can overshoot the limit even
+// when the bytes being appended fit, e.g. after a large composite glyph.
+fn reserve_output(out: &mut Vec<u8>, end: usize, limit: usize) {
+    if end > out.capacity() {
+        out.reserve_exact(end.next_power_of_two().min(limit) - out.len());
+    }
+}
+
+// Read at most one byte past the declared output to distinguish excess data from EOF.
+fn brotli(data: &[u8], expected: usize) -> impl Read + '_ {
+    brotli_decompressor::Decompressor::new(data, 4096).take(expected as u64 + 1)
+}
+
 /// WOFF2 (W3C Recommendation, 2024).
 pub fn decode_woff2(data: &[u8]) -> Result<Vec<u8>> {
+    decode_woff2_bounded(data, MAX_FONT_BYTES)
+}
+
+fn decode_woff2_bounded(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     if data.len() < 48 || &data[..4] != b"wOF2" {
         return bad("not WOFF2");
     }
@@ -330,7 +379,7 @@ pub fn decode_woff2(data: &[u8]) -> Result<Vec<u8>> {
     }
     let count = usize::from(u16_at(data, 12)?);
     // WOFF2 decoders must ignore the reserved header word (section 3).
-    if count == 0 {
+    if !(1..=MAX_TABLES).contains(&count) {
         return bad("bad header");
     }
     let compressed_size = u32_at(data, 20)? as usize;
@@ -342,13 +391,24 @@ pub fn decode_woff2(data: &[u8]) -> Result<Vec<u8>> {
     }
     let mut cursor = Cursor::new(data);
     cursor.pos = 48;
-    let mut tables = Vec::with_capacity(count);
+    let mut tables = Vec::new();
+    let mut tags = std::collections::BTreeSet::new();
+    let mut total = 0usize;
     for _ in 0..count {
         let flags = cursor.u8()?;
+        // WOFF2 §4.1 permits spelling out a known tag. Resolve it before
+        // checking uniqueness and interpreting the transform bits.
         let tag = match flags & 0x3f {
             63 => cursor.bytes(4)?.try_into().unwrap(),
             i => *KNOWN_TAGS[usize::from(i)],
         };
+        if !tags.insert(tag) {
+            return bad("duplicate table");
+        }
+        // WOFF2 §5.5 allows intervening tables in a single font.
+        if &tag == b"glyf" && tags.contains(b"loca") {
+            return bad("loca before glyf");
+        }
         let version = flags >> 6;
         let orig = cursor.base128()? as usize;
         let glyf_or_loca = &tag == b"glyf" || &tag == b"loca";
@@ -363,11 +423,13 @@ pub fn decode_woff2(data: &[u8]) -> Result<Vec<u8>> {
         if &tag == b"loca" && transformed && length != 0 {
             return bad("loca transform length");
         }
-        // For transformed tables origLength is only a hint (section 4.1), except
-        // for loca's required size checked below. Bound the stream and rebuilt sfnt.
-        if length > MAX_FONT_BYTES {
+        // WOFF2 5.1: origLength of a transformed glyf is a hint for the reconstructed
+        // size. A decoder must not refuse the font when it is wrong. loca's origLength
+        // is checked against the rebuilt table below (section 5.3).
+        if length > limit - total {
             return bad("table too large");
         }
+        total += length;
         tables.push(Woff2Table {
             tag,
             transformed,
@@ -388,34 +450,30 @@ pub fn decode_woff2(data: &[u8]) -> Result<Vec<u8>> {
         .checked_add(compressed_size)
         .filter(|&e| e <= data.len())
         .ok_or(FontDecodeError("compressed data past the end"))?;
-    let total: usize = tables.iter().map(|t| t.length).sum();
-    if total > MAX_FONT_BYTES {
-        return bad("font too large");
+    // Probe one byte beyond the declared length in scratch storage only.
+    let mut stream = Vec::new();
+    let mut reader = brotli(&data[stream_start..stream_end], total);
+    let mut buf = [0; 8192];
+    loop {
+        let n = reader.read(&mut buf).map_err(|_| FontDecodeError("bad Brotli data"))?;
+        if n == 0 {
+            break;
+        }
+        let end = stream.len() + n;
+        if end > total {
+            return bad("bad decompressed length");
+        }
+        reserve_output(&mut stream, end, total);
+        stream.extend_from_slice(&buf[..n]);
     }
-    let mut stream = Vec::with_capacity(total);
-    brotli_decompressor::Decompressor::new(&data[stream_start..stream_end], 4096)
-        .take(total as u64 + 1)
-        .read_to_end(&mut stream)
-        .map_err(|_| FontDecodeError("bad Brotli data"))?;
-    if stream.len() != total {
+    drop(reader); // Release the Brotli window before reconstructing glyf.
+    if stream.len() < total {
         return bad("bad decompressed length");
     }
-    if meta.1 > 0 && meta_orig == 0 || meta.1 == 0 && (meta.0 != 0 || meta_orig != 0) {
+    if meta_orig > limit || (meta.1 == 0) != (meta_orig == 0) {
         return bad("bad metadata");
     }
-    if meta.1 > 0 {
-        let block = data
-            .get(meta.0..meta.0 + meta.1)
-            .ok_or(FontDecodeError("bad metadata"))?;
-        let mut xml = Vec::new();
-        brotli_decompressor::Decompressor::new(block, 4096)
-            .take(meta_orig.min(MAX_FONT_BYTES) as u64 + 1)
-            .read_to_end(&mut xml)
-            .map_err(|_| FontDecodeError("bad metadata"))?;
-        if xml.len() != meta_orig {
-            return bad("bad metadata length");
-        }
-    }
+    // WOFF2 §6 inherits WOFF's rule to ignore invalid metadata contents.
     check_blocks(data, stream_end, [meta, private], true)?;
     let mut raw = Vec::with_capacity(count);
     let mut at = 0;
@@ -429,7 +487,7 @@ pub fn decode_woff2(data: &[u8]) -> Result<Vec<u8>> {
     if glyf == Some(true) {
         let gi = find(b"glyf").unwrap();
         let li = find(b"loca").unwrap();
-        let (glyf_data, loca_data, mins) = reconstruct_glyf(raw[gi])?;
+        let (glyf_data, loca_data, mins) = reconstruct_glyf(raw[gi], limit)?;
         if loca_data.len() != tables[li].orig {
             return bad("loca length mismatch");
         }
@@ -452,7 +510,7 @@ pub fn decode_woff2(data: &[u8]) -> Result<Vec<u8>> {
         };
         out.push((t.tag, table));
     }
-    build_sfnt(flavor, out)
+    build_sfnt_bounded(flavor, out, limit)
 }
 
 /// One decoded triplet: (dx, dy, bytes used).
@@ -500,8 +558,22 @@ fn triplet_len(flag: u8) -> usize {
     }
 }
 
+// Check the whole glyph including padding before copying any part of it.
+fn append_glyph(glyf: &mut Vec<u8>, parts: &[&[u8]], limit: usize) -> Result<()> {
+    let end = pad4(glyf.len() + parts.iter().map(|p| p.len()).sum::<usize>());
+    if end > limit {
+        return bad("glyf too large");
+    }
+    reserve_output(glyf, end, limit);
+    for part in parts {
+        glyf.extend_from_slice(part);
+    }
+    glyf.resize(end, 0);
+    Ok(())
+}
+
 /// The transformed glyf table (WOFF2 5.1) back to glyf and loca; also each glyph's xMin.
-fn reconstruct_glyf(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<i16>)> {
+fn reconstruct_glyf(data: &[u8], limit: usize) -> Result<(Vec<u8>, Vec<u8>, Vec<i16>)> {
     let mut header = Cursor::new(data);
     if header.u16()? != 0 {
         return bad("glyf reserved");
@@ -547,15 +619,20 @@ fn reconstruct_glyf(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<i16>)> {
         mut instructions,
     ]: [Cursor; 7] = streams.try_into().ok().unwrap();
     let bitmap_len = 4 * glyphs.div_ceil(32);
+    // WOFF2 §5.1 has exactly one Int16 per glyph in nContourStream.
+    // Validate that backing data before reserving any per-glyph storage.
+    if contours.data.len() != glyphs * 2 {
+        return bad("bad contour stream length");
+    }
     let bbox_bitmap = bbox.bytes(bitmap_len)?;
     let has_bbox = |g: usize| bbox_bitmap[g >> 3] & (0x80 >> (g & 7)) != 0;
     let mut glyf = Vec::new();
+    let mut simple = Vec::new();
     let mut loca = Vec::with_capacity(glyphs + 1);
     let mut x_mins = vec![0i16; glyphs];
     for g in 0..glyphs {
         loca.push(glyf.len());
         let n = contours.i16()?;
-        let start = glyf.len();
         if n == 0 {
             if has_bbox(g) {
                 return bad("bbox on an empty glyph");
@@ -567,8 +644,6 @@ fn reconstruct_glyf(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<i16>)> {
             }
             let bb = bbox.bytes(8)?;
             x_mins[g] = i16::from_be_bytes([bb[0], bb[1]]);
-            glyf.extend_from_slice(&(-1i16).to_be_bytes());
-            glyf.extend_from_slice(bb);
             let begin = composite.pos;
             let mut instructions_wanted = false;
             loop {
@@ -589,23 +664,28 @@ fn reconstruct_glyf(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<i16>)> {
                     break;
                 }
             }
-            glyf.extend_from_slice(&composite.data[begin..composite.pos]);
-            if instructions_wanted {
+            let code = if instructions_wanted {
                 let len = glyph_stream.u255()?;
-                glyf.extend_from_slice(&len.to_be_bytes());
-                glyf.extend_from_slice(instructions.bytes(usize::from(len))?);
-            }
+                instructions.bytes(usize::from(len))?
+            } else {
+                &[]
+            };
+            let length = (code.len() as u16).to_be_bytes();
+            let components = &composite.data[begin..composite.pos];
+            let size = if instructions_wanted { &length[..] } else { &[] };
+            append_glyph(&mut glyf, &[&n.to_be_bytes(), bb, components, size, code], limit)?;
         } else if n > 0 {
-            let mut ends = Vec::with_capacity(n as usize);
+            let mut ends = Vec::new();
             let mut total = 0usize;
             for _ in 0..n {
-                total += usize::from(points.u255()?);
-                if total == 0 || total > 0xffff {
+                let count = usize::from(points.u255()?);
+                total += count;
+                if count == 0 || total > 0xffff {
                     return bad("bad point count");
                 }
                 ends.push(total - 1);
             }
-            let mut coords = Vec::with_capacity(total);
+            let mut coords = Vec::new();
             let (mut x, mut y) = (0i32, 0i32);
             for _ in 0..total {
                 let flag = flags.u8()?;
@@ -620,6 +700,8 @@ fn reconstruct_glyf(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<i16>)> {
             }
             let instruction_len = glyph_stream.u255()?;
             let code = instructions.bytes(usize::from(instruction_len))?;
+            // §5.1: infer simple bounds from every point, including
+            // off-curve controls. Composite bounds must be supplied.
             let (x_min, y_min, x_max, y_max) = if has_bbox(g) {
                 let mut b = Cursor::new(bbox.bytes(8)?);
                 (b.i16()?, b.i16()?, b.i16()?, b.i16()?)
@@ -629,15 +711,16 @@ fn reconstruct_glyf(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<i16>)> {
                 })
             };
             x_mins[g] = x_min;
-            glyf.extend_from_slice(&n.to_be_bytes());
+            simple.clear();
+            simple.extend_from_slice(&n.to_be_bytes());
             for v in [x_min, y_min, x_max, y_max] {
-                glyf.extend_from_slice(&v.to_be_bytes());
+                simple.extend_from_slice(&v.to_be_bytes());
             }
             for e in ends {
-                glyf.extend_from_slice(&(e as u16).to_be_bytes());
+                simple.extend_from_slice(&(e as u16).to_be_bytes());
             }
-            glyf.extend_from_slice(&instruction_len.to_be_bytes());
-            glyf.extend_from_slice(code);
+            simple.extend_from_slice(&instruction_len.to_be_bytes());
+            simple.extend_from_slice(code);
             let overlapping = overlap.is_some_and(|bits| bits[g >> 3] & (0x80 >> (g & 7)) != 0);
             let (mut px, mut py) = (0i32, 0i32);
             let mut xs = Vec::new();
@@ -665,21 +748,20 @@ fn reconstruct_glyf(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<i16>)> {
                 } else {
                     ys.extend_from_slice(&(dy as i16).to_be_bytes());
                 }
-                glyf.push(f);
+                simple.push(f);
                 px = i32::from(x);
                 py = i32::from(y);
             }
-            glyf.extend_from_slice(&xs);
-            glyf.extend_from_slice(&ys);
+            append_glyph(&mut glyf, &[&simple, &xs, &ys], limit)?;
         } else {
             return bad("bad contour count");
         }
-        // glyphs start on 4-byte boundaries (2 suffices for the short format)
-        let _ = start;
-        glyf.resize(pad4(glyf.len()), 0);
-        if glyf.len() > MAX_FONT_BYTES {
-            return bad("glyf too large");
-        }
+    }
+    if [points, flags, glyph_stream, composite, bbox, instructions]
+        .iter()
+        .any(|c| c.pos != c.data.len())
+    {
+        return bad("unused glyf stream data");
     }
     loca.push(glyf.len());
     let mut loca_bytes = Vec::with_capacity(loca.len() * 4);

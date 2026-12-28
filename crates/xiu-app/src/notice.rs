@@ -28,17 +28,19 @@ pub fn error(caption: &str, text: &str) {
 #[cfg(target_os = "linux")]
 pub use panel::Failure;
 
+/// Says `reason` in a window of its own, with `lines` under it, and `diagnostic` on standard error.
 #[cfg(target_os = "linux")]
-pub fn startup(reason: Failure, diagnostic: &str) {
+pub fn startup(reason: Failure, diagnostic: &str, lines: &[String]) {
     error(xiu_core::title::APP_TITLE, diagnostic);
     // Both protocols can block even during setup. Bound the whole attempt,
     // including fallback. The process exits on return, closing the display.
     let start = std::time::Instant::now();
     let (done, dismissed) = std::sync::mpsc::channel();
+    let dots = panel::draw(reason, lines);
     match std::thread::Builder::new()
         .name("xiu-notice".into())
         .spawn(move || {
-            show(reason);
+            show(&dots);
             let _ = done.send(());
         }) {
         Ok(_) => {
@@ -49,12 +51,11 @@ pub fn startup(reason: Failure, diagnostic: &str) {
 }
 
 #[cfg(target_os = "linux")]
-fn show(reason: Failure) {
+fn show(dots: &[panel::Dot]) {
     use xiu_core::linux::{Backend, WINDOW_ENV, requested};
-    let dots = panel::draw(reason);
     let result = match requested(std::env::var(WINDOW_ENV).ok().as_deref()) {
-        Some(Backend::X11) => x11(&dots).or_else(|_| wayland::show(&dots)),
-        _ => wayland::show(&dots).or_else(|_| x11(&dots)),
+        Some(Backend::X11) => x11(dots).or_else(|_| wayland::show(dots)),
+        _ => wayland::show(dots).or_else(|_| x11(dots)),
     };
     if let Err(e) = result {
         log::warn!("Cannot display startup notice: {e}");
@@ -108,7 +109,11 @@ mod panel {
     }
 
     pub const W: u16 = 440;
-    pub const H: u16 = 148;
+    pub const H: u16 = 240;
+    /// Where the lines under the failure begin, how far they are apart, and how many there is room for.
+    const LINES: (u16, u16, usize) = (98, 18, 5);
+    /// How many letters of them stand side by side.
+    const COLUMNS: usize = 36;
     #[derive(Clone, Copy)]
     pub enum Failure {
         Display,
@@ -162,20 +167,81 @@ mod panel {
         [3, 4, 120, 4, 3],
         [97, 81, 73, 69, 67],
     ];
+    const SMALL_LETTERS: [[u8; 5]; 26] = [
+        [32, 84, 84, 84, 120],
+        [127, 72, 68, 68, 56],
+        [56, 68, 68, 68, 32],
+        [56, 68, 68, 72, 127],
+        [56, 84, 84, 84, 24],
+        [8, 126, 9, 1, 2],
+        [12, 82, 82, 82, 62],
+        [127, 8, 4, 4, 120],
+        [0, 68, 125, 64, 0],
+        [32, 64, 68, 61, 0],
+        [127, 16, 40, 68, 0],
+        [0, 65, 127, 64, 0],
+        [124, 4, 24, 4, 120],
+        [124, 8, 4, 4, 120],
+        [56, 68, 68, 68, 56],
+        [124, 20, 20, 20, 8],
+        [8, 20, 20, 24, 124],
+        [124, 8, 4, 4, 8],
+        [72, 84, 84, 84, 32],
+        [4, 63, 68, 64, 32],
+        [60, 64, 64, 32, 124],
+        [28, 32, 64, 32, 28],
+        [60, 64, 48, 64, 60],
+        [68, 40, 16, 40, 68],
+        [12, 80, 80, 80, 60],
+        [68, 100, 84, 76, 68],
+    ];
+    const DIGITS: [[u8; 5]; 10] = [
+        [62, 81, 73, 69, 62],
+        [0, 66, 127, 64, 0],
+        [66, 97, 81, 73, 70],
+        [33, 65, 69, 75, 49],
+        [24, 20, 18, 127, 16],
+        [39, 69, 69, 69, 57],
+        [60, 74, 73, 73, 48],
+        [1, 113, 9, 5, 3],
+        [54, 73, 73, 73, 54],
+        [6, 73, 73, 41, 30],
+    ];
+    /// Every other letter of a path is a question mark.
+    fn dots_of(letter: char) -> [u8; 5] {
+        let of = |first: char| letter as usize - first as usize;
+        match letter {
+            'A'..='Z' => LETTERS[of('A')],
+            'a'..='z' => SMALL_LETTERS[of('a')],
+            '0'..='9' => DIGITS[of('0')],
+            ' ' => [0; 5],
+            '-' => [8, 8, 8, 8, 8],
+            '.' => [0, 96, 96, 0, 0],
+            '/' => [32, 16, 8, 4, 2],
+            ':' => [0, 54, 54, 0, 0],
+            '_' => [64, 64, 64, 64, 64],
+            _ => [2, 1, 81, 9, 6],
+        }
+    }
     pub type Dot = (u16, u16, u16);
-    pub fn draw(reason: Failure) -> Vec<Dot> {
+    /// The failure, and under it `lines`: each goes on in the next row, as far as there is room.
+    pub fn draw(reason: Failure, lines: &[String]) -> Vec<Dot> {
+        let mut rows = vec![
+            ("LIMINAL XIU".chars().collect::<Vec<_>>(), 22, 2),
+            (reason.text().chars().collect(), 60, 3),
+            ("CLICK TO CLOSE".chars().collect(), 206, 2),
+        ];
+        let (top, apart, room) = LINES;
+        let letters: Vec<Vec<char>> = lines.iter().map(|line| line.chars().collect()).collect();
+        let parts = letters.iter().flat_map(|line| line.chunks(COLUMNS));
+        for (i, part) in parts.take(room).enumerate() {
+            rows.push((part.to_vec(), top + i as u16 * apart, 2));
+        }
         let mut dots = Vec::new();
-        for (text, y, size) in [
-            ("LIMINAL XIU", 22, 2),
-            (reason.text(), 60, 3),
-            ("CLICK TO CLOSE", 112, 2),
-        ] {
+        for (text, y, size) in rows {
             let left = (W - text.len() as u16 * 6 * size) / 2;
-            for (i, letter) in text.bytes().enumerate() {
-                if letter == b' ' {
-                    continue;
-                }
-                for (col, bits) in LETTERS[usize::from(letter - b'A')].iter().enumerate() {
+            for (i, letter) in text.into_iter().enumerate() {
+                for (col, bits) in dots_of(letter).iter().enumerate() {
                     for row in 0..7 {
                         if bits & (1 << row) != 0 {
                             dots.push((left + (i * 6 + col) as u16 * size, y + row * size, size));
@@ -187,6 +253,35 @@ mod panel {
         dots
     }
     #[test]
+    fn a_notice_shows_the_place_and_the_file_of_a_failure() {
+        let none = draw(Failure::Fault, &[]);
+        let place = "crates/xiu-app/src/window.rs:1234".to_string();
+        let file = "/home/someone/.local/state/liminal-xiu/crash.txt".to_string();
+        let both = draw(Failure::Fault, &[place.clone(), file.clone()]);
+        let rows = |dots: &[Dot]| -> Vec<u16> {
+            let free = |y: &u16| dots.iter().any(|d| (*y..y + 14).contains(&d.1));
+            (0..5).map(|i| 98 + i * 18).filter(free).collect()
+        };
+        assert!(rows(&none).is_empty());
+        assert_eq!(rows(&both), [98, 116, 134], "the file takes two rows");
+        // Every letter of both is one that is drawn, and no two look alike.
+        let question = dots_of('?');
+        let mut seen = std::collections::HashMap::new();
+        for letter in place.chars().chain(file.chars()) {
+            assert_ne!(dots_of(letter), question, "{letter}");
+            let as_drawn = seen.entry(dots_of(letter)).or_insert(letter);
+            assert_eq!(*as_drawn, letter);
+        }
+        // A long path and strange letters stay inside.
+        let long = draw(Failure::Fault, &["\u{e4}W".repeat(500)]);
+        assert_eq!(rows(&long).len(), 5);
+        for dots in [both, long] {
+            assert!(dots.iter().all(|&(x, y, s)| x + s <= W && y + s <= H));
+            let (last, close) = (98 + 4 * 18 + 14, 206);
+            assert!(dots.iter().all(|&(_, y, _)| y < last || y >= close));
+        }
+    }
+    #[test]
     fn notices_name_the_failure_and_fit_the_surface() {
         for (reason, word) in [
             (Failure::Display, "DISPLAY"),
@@ -196,11 +291,11 @@ mod panel {
             (Failure::Fault, "FAULT"),
         ] {
             assert!(reason.text().contains(word));
-            let dots = draw(reason);
+            let dots = draw(reason, &[]);
             assert!(dots.iter().any(|&(_, y, s)| y == 60 && s == 3));
             assert!(dots.iter().all(|&(x, y, s)| x + s <= W && y + s <= H));
         }
-        assert_ne!(draw(Failure::Display), draw(Failure::Adapter));
+        assert_ne!(draw(Failure::Display, &[]), draw(Failure::Adapter, &[]));
     }
 }
 

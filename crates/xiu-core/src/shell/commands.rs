@@ -267,8 +267,8 @@ impl Shell {
         self.offers = Some(offers);
     }
 
-    /// The preferences screen shows them next. The window looks for them.
-    pub(crate) fn want_offers(&mut self) {
+    /// The settings or the page of a new tab show them next. The window looks for them.
+    pub fn want_offers(&mut self) {
         self.offers_wanted = true;
     }
 
@@ -628,6 +628,31 @@ impl Context for Shell {
         }
         to.is_some()
     }
+    fn new_tabs(&self) -> &str {
+        self.new_tabs.name()
+    }
+    fn set_new_tabs(&mut self, to: &str) -> bool {
+        let to = crate::controls::NewTabs::named(to);
+        if let Some(to) = to {
+            self.choose_new_tabs(to);
+        }
+        to.is_some()
+    }
+    fn recent(&self) -> Option<usize> {
+        self.recents.on().then(|| self.recents.list().len())
+    }
+    fn set_recent(&mut self, on: bool) {
+        self.keep_recents(on);
+    }
+    fn clear_recent(&mut self) {
+        self.clear_recents();
+    }
+    fn frames(&self) -> bool {
+        self.frames
+    }
+    fn set_frames(&mut self, on: bool) {
+        self.choose_frames(on);
+    }
     fn mystify(&self) -> bool {
         self.animation()
     }
@@ -802,6 +827,10 @@ mod tests {
                     }
                     "window.tabs" => "row",
                     "window.right-click" => "right-click",
+                    "window.new-tabs" => "new-tabs",
+                    "window.recent" => "recent",
+                    // Only a person switches it: a program in a tab could give a command.
+                    "window.ask-quit" => continue,
                     "profile.pick" | "profile.cycle" => "profile show",
                     "profile.done" | "profile.back" | "profile.save" | "profile.cancel"
                     | "profile.apply" => continue,
@@ -840,6 +869,7 @@ mod tests {
                 let name = match item.id {
                     "xiu.root" => "root",
                     "xiu.view.text" => "overlay",
+                    "xiu.view.frames" => "frames",
                     "xiu.help" => "help",
                     "xiu.sessions" => "preferences",
                     "xiu.sessions.new" => "new-tab",
@@ -869,6 +899,7 @@ mod tests {
             ("console".into(), Act),
             ("echo".into(), Query),
             ("exit".into(), Act),
+            ("frames".into(), Act),
             ("help".into(), Query),
             ("mystify".into(), Act),
             ("opacity".into(), Act),
@@ -881,6 +912,8 @@ mod tests {
             ("profile set".into(), Act),
             ("profile show".into(), Act),
             ("right-click".into(), Act),
+            ("recent".into(), Act),
+            ("new-tabs".into(), Act),
             ("root".into(), Act),
             ("row".into(), Act),
             ("scene".into(), Act),
@@ -1214,12 +1247,9 @@ mod tests {
         }
         enter(&mut shell, "help tab");
         assert!(
-            shell
-                .lines()
-                .last()
-                .unwrap()
-                .text
-                .starts_with("tab [list|<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]  ")
+            shell.lines().last().unwrap().text.starts_with(
+                "tab [list|<n>|next|prev|new [<url>]|close [<n>]|rename <n> <title>]  "
+            )
         );
         enter(&mut shell, "help open");
         assert!(
@@ -1242,7 +1272,6 @@ mod tests {
             &["tab", "9999999999999999999999999999"],
             &["tab", "next", "extra"],
             &["tab", "close", "1", "2"],
-            &["tab", "new"],
             &["tab", "rename", "1"],
             &["tab", "rename", "2", " "],
             &["tab", "rename", "1", "a\nb"],

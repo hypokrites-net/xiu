@@ -492,6 +492,12 @@ impl BoxTree {
         self.zoomed
     }
 
+    /// Whether `text-fit` can have scaled text: its fragments then hold copies of the styles
+    /// too, and a paint-only restyle needs a new layout.
+    pub fn fits_text(&self) -> bool {
+        self.boxes.iter().any(|b| b.style.text_fit.is_some())
+    }
+
     /// Scales each box's style by its effective zoom: its own `zoom` times its parent
     /// box's (anonymous, text and pseudo boxes take the parent's).
     fn apply_zoom(&mut self) {
@@ -701,10 +707,17 @@ impl BoxTree {
         // Resolve in box order so the shared substitution budget is deterministic.
         let mut letters = std::collections::BTreeMap::new();
         let Some(root) = self.root else { return };
-        let mut pending = vec![(root, 1)];
-        while let Some((id, depth)) = pending.pop() {
+        let mut float_colors = std::collections::HashMap::new();
+        let mut pending = vec![(root, 1, None)];
+        while let Some((id, depth, inherited)) = pending.pop() {
+            let color = float_colors.remove(&id).or(inherited);
+            let color = color.filter(|_| self.get(id).style.inherits_color);
+            if let Some(color) = color {
+                Arc::make_mut(&mut self.boxes[id.index()].style).color = color;
+                self.has_typography = true;
+            }
             let owner = self.get(id);
-            pending.extend(owner.children.iter().map(|&c| (c, depth + 1)));
+            pending.extend(owner.children.iter().map(|&c| (c, depth + 1, color)));
             let Some(node) = owner.node.or_else(|| self.details_slots.get(&id).copied()) else {
                 continue;
             };
@@ -750,6 +763,19 @@ impl BoxTree {
                 };
                 let b = self.get(child);
                 scan.push((parent, index + 1, d, inherits));
+                // CSS Pseudo 4 §2.1.3: a float is outside the line, but
+                // its in-flow inline parent inherits the line's color. This
+                // includes an inline wrapped as a block to place its floats.
+                // Pass the inherited color down in the existing tree walk.
+                if b.is_float()
+                    && !started
+                    && inherits
+                    && self.get(parent).style.display == Display::Inline
+                    && self.get(parent).style.inherits_color
+                    && let Some(line) = line.filter(|s| !s.inherits_color)
+                {
+                    float_colors.insert(child, line.color);
+                }
                 if b.is_float()
                     || (b.style.position.is_absolute() && !matches!(b.kind, BoxKind::Text(_) | BoxKind::LineBreak))
                 {
@@ -825,7 +851,7 @@ impl BoxTree {
                 letters.extend(pieces);
             }
         }
-        self.has_typography = !letters.is_empty() || !self.first_lines.is_empty();
+        self.has_typography |= !letters.is_empty() || !self.first_lines.is_empty();
         let mut resolve = styles.letter_resolver_with_details_content(doc, metrics);
         let mut moved = std::collections::HashMap::new();
         for (
@@ -1132,7 +1158,8 @@ struct SpaceState {
     /// The next letter begins a word, though it may follow punctuation.
     word_start: bool,
     left: Option<char>,
-    separator: Option<BoxId>,
+    /// Box and byte offset after width conversion, before any trailing controls.
+    separator: Option<(BoxId, usize)>,
     pending_break: bool,
 }
 
@@ -1146,6 +1173,78 @@ impl SpaceState {
             pending_break: false,
         }
     }
+
+    // CSS Text 3 §§4.1.1, 4.1.3. Resolve a collapsible segment break
+    // when its right context arrives, even across inline boxes. Default
+    // ignorables stay in the text for shaping and bidi, but cannot mask
+    // either neighbor. ZWSP itself explicitly removes a segment break.
+    fn collapse(&mut self, text: &str, boxes: &mut [LayoutBox]) -> String {
+        let mut current = String::new();
+        let mut local = None;
+        for c in text.chars() {
+            if ignores_for_break(c) {
+                // Only bidi formatting controls are transparent to ordinary
+                // space collapsing (§4.1.1). Keep a pending newline's
+                // location until we know its right context.
+                if !bidi_control(c) {
+                    self.after_space = false;
+                    if !self.pending_break {
+                        local = None;
+                        self.separator = None;
+                    }
+                }
+                current.push(c);
+                continue;
+            }
+            let whitespace = matches!(c, ' ' | '\t' | '\r' | '\n');
+            if whitespace && !self.after_space {
+                local = Some(current.len());
+                current.push(' ');
+                self.after_space = true;
+                self.pending_break = false;
+                self.separator = None;
+            }
+            self.pending_break |= c == '\n';
+            // After ZWSP the decision is already final, even if an atomic
+            // inline follows and there will be no right text neighbor.
+            if self.pending_break && removes_break(self.left, (!whitespace).then_some(c)) {
+                if let Some(at) = local.take() {
+                    // Only the intervening controls move, at most once each.
+                    current.remove(at);
+                } else {
+                    self.discard_separator(boxes);
+                }
+                self.pending_break = false;
+            }
+            if !whitespace {
+                local = None;
+                self.separator = None;
+                self.left = Some(c);
+                self.pending_break = false;
+                self.after_space = false;
+                current.push(c);
+            }
+        }
+        current
+    }
+
+    fn discard_separator(&mut self, boxes: &mut [LayoutBox]) {
+        if let Some((id, at)) = self.separator.take()
+            && let BoxKind::Text(t) = &mut boxes[id.index()].kind
+            && t.get(at..).is_some_and(|tail| tail.starts_with([' ', '\u{3000}']))
+        {
+            t.remove(at);
+        }
+    }
+}
+
+fn bidi_control(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn ignores_for_break(c: char) -> bool {
+    use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
+    !c.is_ascii() && c != '\u{200b}' && CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
 }
 
 enum Container {
@@ -1590,7 +1689,7 @@ impl Builder<'_> {
                 }
                 continue;
             }
-            let after = if frame.frameset.is_some() {
+            let after = if frame.frameset.is_some() || frame.style.content_visibility == ContentVisibility::Hidden {
                 None
             } else if matches!(frame.slot, Slot::Inside(_)) {
                 self.styles.details_content(frame.element).and_then(|c| c.after.clone())
@@ -1659,11 +1758,17 @@ impl Builder<'_> {
             Display::TableRowGroup,
             Display::Table,
         ] {
+            let wraps_row_content = wrapper == Display::TableCell && parent.display == Display::TableRow;
             let needs = |b: &LayoutBox| {
                 // Splitting an inline promotes its blocks into this sibling list.
                 // Only a block generated by a direct child (skipping display:contents)
                 // needs an anonymous cell.
-                b.missing_table_parent(parent.display) == Some(wrapper)
+                let improper_row_child = wraps_row_content
+                    && matches!(b.kind, BoxKind::Block)
+                    && b.style.display != Display::TableCell
+                    && !b.is_float()
+                    && !b.style.position.is_absolute();
+                (improper_row_child || b.missing_table_parent(parent.display) == Some(wrapper))
                     && (wrapper != Display::TableCell
                         || b.node.is_some_and(direct_child)
                         || (b.node.is_none() && b.style.content.is_some()))
@@ -1715,6 +1820,13 @@ impl Builder<'_> {
                     // Discard whitespace only between members of this run.
                     end += 1;
                 }
+                // CSS Tables 3 §2.2.1. Wrap consecutive non-cell children
+                // of a row together before supplying missing parents for
+                // any internal table parts they contain. The new parent
+                // is a cell, so this can re-enter fixup only once.
+                if wraps_row_content {
+                    parts = self.wrap_table_parts(parts, element, &style);
+                }
                 if parts.iter().any(|id| !self.boxes[id.index()].block_level) {
                     parts = self.wrap_inline_runs(parts, &style);
                 }
@@ -1747,6 +1859,21 @@ impl Builder<'_> {
         let entry_space = self.space;
         self.depth += 1;
         let mut generated_left = MAX_FRAGMENTS_PER_NODE;
+        // css-contain-2 §4: skipped contents, including generated children, make no boxes.
+        if style.content_visibility == ContentVisibility::Hidden {
+            return ChildFrame {
+                element,
+                style,
+                items,
+                frameset: None,
+                summary_only: false,
+                slot: Slot::None,
+                generated_left,
+                out,
+                entry_space,
+                next: None,
+            };
+        }
         self.marker(element, &style, &mut out);
         if !(style.display == Display::Grid && self.doc.is_html_element(element, "frameset"))
             && let Some(before) = self.styles.before(element).cloned()
@@ -1929,6 +2056,18 @@ impl Builder<'_> {
     }
 
     fn control_style(&mut self, node: NodeId, style: &mut Arc<ComputedValues>, editing: bool) {
+        if self.doc.is_html_element(node, "audio") {
+            let bar = Arc::make_mut(style);
+            if bar.display == Display::Inline {
+                bar.display = Display::InlineBlock;
+            }
+            if bar.align_content == Alignment::Normal || bar.align_content == Alignment::Stretch {
+                bar.align_content = Alignment::Center;
+            }
+            bar.white_space = WhiteSpace::Preserve;
+            bar.overflow_x = Overflow::Clip;
+            bar.overflow_y = Overflow::Clip;
+        }
         if editing {
             Arc::make_mut(style).text_overflow = lhtml_css::properties::TextOverflow::Clip;
         }
@@ -2016,14 +2155,21 @@ impl Builder<'_> {
             };
         }
         let mut text_style = style.clone();
-        // Control values are laid out in horizontal rows. Their bidi offsets
-        // already account for physical padding, so paint must not transpose
-        // them. Keep the author's writing mode on the outer control box.
-        if text_style.writing_mode != WritingMode::HorizontalTb {
+        // HTML §15.5.16 and CSS Writing Modes §3: textarea lines progress
+        // from block-start in the field's writing mode, including when the
+        // content box is empty and only end padding is visible. Single-line
+        // widgets still draw their values in horizontal rows.
+        if text_style.writing_mode != WritingMode::HorizontalTb && !self.doc.is_html_element(node, "textarea") {
             Arc::make_mut(&mut text_style).writing_mode = WritingMode::HorizontalTb;
         }
         if let Some(color) = content.color {
-            Arc::make_mut(&mut text_style).color = color;
+            // Only text fields and textareas supply a placeholder foreground.
+            // Other controls use this override for their own paint (e.g. a swatch).
+            Arc::make_mut(&mut text_style).color = if content.one_line || content.preserves_spaces {
+                self.styles.placeholder_color(node).unwrap_or(color)
+            } else {
+                color
+            };
         }
         if content.one_line
             && text_style.line_height != ComputedLineHeight::Normal
@@ -2139,6 +2285,26 @@ impl Builder<'_> {
         children
     }
 
+    // HTML §4.10.17: selectedcontent holds a copy of the selected option's
+    // children. When it alone supplies the button label, its inherited
+    // text style applies to the live value, never to the picker icon or
+    // to a button's surrounding text.
+    fn selected_label_style(&self, node: NodeId) -> Option<&Arc<ComputedValues>> {
+        let button = self.doc.children(node).find(|&n| self.doc.is_element(n))?;
+        if !self.doc.is_html_element(button, "button") {
+            return None;
+        }
+        let mut contents = self
+            .doc
+            .children(button)
+            .filter(|&n| self.doc.is_element(n) || self.doc.text(n).is_some_and(|s| !s.trim_ascii().is_empty()));
+        let label = contents.next()?;
+        if contents.next().is_some() || !self.doc.is_html_element(label, "selectedcontent") {
+            return None;
+        }
+        self.styles.get(label)
+    }
+
     fn base_select_children(
         &mut self,
         node: NodeId,
@@ -2157,7 +2323,8 @@ impl Builder<'_> {
             self.generated(node, before, items, &mut pieces_left, &mut children);
         }
         let start = children.len();
-        self.text(node, &content.text, style, &mut children, pieces_left);
+        let label = self.selected_label_style(node).unwrap_or(style).clone();
+        self.text(node, &content.text, &label, &mut children, pieces_left);
         pieces_left -= children.len() - start;
         for pseudo in [self.styles.after(node), self.styles.picker_icon(node)]
             .into_iter()
@@ -2181,7 +2348,8 @@ impl Builder<'_> {
 
         let image = style
             .list_style_image
-            .and_then(|(slot, density)| self.css_image(slot, density, style));
+            .as_ref()
+            .and_then(|(slots, density)| self.css_images(slots, *density, style));
         let disclosure = is_disclosure(style.list_style_type);
         let ordinal = if disclosure { 1 } else { self.list_ordinal(owner) };
         let ordinal = self.counters.list_item().unwrap_or(ordinal);
@@ -2405,16 +2573,16 @@ impl Builder<'_> {
             Content::Text(text) => text,
             Content::Items(items) => {
                 let mut start = 0;
-                for (at, slot, density) in self.styles.content_images(items) {
+                for (at, slots, density) in self.styles.content_images(items) {
                     self.generated_text(owner, &items[start..at], &style, &mut rendered);
-                    images.push((rendered.len(), slot, density));
+                    images.push((rendered.len(), slots, density));
                     start = at;
                 }
                 self.generated_text(owner, &items[start..], &style, &mut rendered);
                 &rendered
             }
-            Content::Image((slot, density)) => {
-                images.push((0, *slot, *density));
+            Content::Image((slots, density)) => {
+                images.push((0, slots.clone(), *density));
                 ""
             }
         };
@@ -2423,7 +2591,7 @@ impl Builder<'_> {
         let emit = |builder: &mut Self, out: &mut Vec<BoxId>, limit: usize| {
             let end = out.len() + limit;
             let mut start = 0;
-            for (at, slot, density) in images {
+            for (at, slots, density) in images {
                 if start < at {
                     builder.text(owner, &text[start..at], &style, out, end - out.len());
                 }
@@ -2431,7 +2599,7 @@ impl Builder<'_> {
                 if out.len() == end || builder.room() == 0 {
                     builder.truncated = true;
                     return;
-                } else if let Some(image) = builder.css_image(slot, density, &style) {
+                } else if let Some(image) = builder.css_images(&slots, density, &style) {
                     let mut inline = anonymous_style(&style);
                     inline.display = Display::Inline;
                     out.push(builder.push(LayoutBox {
@@ -2522,12 +2690,7 @@ impl Builder<'_> {
     /// text before the box. Only a space still pending at the end of the inline
     /// content is tracked, so an intervening atomic inline protects it.
     fn discard_before(&mut self) {
-        if let Some(id) = self.space.separator.take()
-            && let BoxKind::Text(t) = &mut self.boxes[id.index()].kind
-            && t.ends_with(' ')
-        {
-            t.pop();
-        }
+        self.space.discard_separator(&mut self.boxes);
     }
 
     /// The box's text, line breaks and atomic inlines in order, looking through
@@ -2694,42 +2857,20 @@ impl Builder<'_> {
         };
         let word_start = self.space.after_space || self.space.word_start;
         self.space.word_start = case::starts_word(text, word_start);
-        let ws = [' ', '\t', '\n', '\r'];
-        let collapse = style.white_space == WhiteSpace::Collapse;
-        let rest = if collapse { text.trim_start_matches(ws) } else { text };
-        let prefix = &text[..text.len() - rest.len()];
-        self.space.pending_break |= prefix.contains(['\n', '\r']);
-        let right = rest.chars().next();
-        let forced = style.white_space == WhiteSpace::PreserveBreaks
-            && text.trim_start_matches([' ', '\t']).starts_with(['\n', '\r']);
-        if forced || self.space.pending_break && removes_break(self.space.left, right) {
-            if let Some(id) = self.space.separator.take()
-                && let BoxKind::Text(t) = &mut self.boxes[id.index()].kind
-                && t.ends_with(' ')
-            {
-                t.pop();
-            }
-            self.space.after_space = true;
-        }
-        if right.is_some() {
-            let content = if collapse { rest.trim_end_matches(ws) } else { rest };
-            self.space.left = content.chars().next_back();
-            self.space.pending_break = rest[content.len()..].contains(['\n', '\r']);
-            self.space.separator = None;
-        }
         let transformed = case::transform_case(text, style, word_start);
         for piece in process_white_space(
             &transformed,
             style.white_space,
-            &mut self.space.after_space,
+            &mut self.space,
+            &mut self.boxes,
             limit,
             &mut self.truncated,
         ) {
             let kind = match piece {
                 Piece::Text(t) => {
-                    if collapses_spaces(style.white_space) && t.ends_with(' ') {
-                        self.space.separator = Some(BoxId(self.boxes.len() as u32));
-                    }
+                    let separator = collapses_spaces(style.white_space)
+                        && (self.space.after_space || self.space.pending_break)
+                        && t.trim_end_matches(ignores_for_break).ends_with(' ');
                     // Width conversion follows whitespace collapsing and case conversion.
                     let mut t = if style.text_transform.full_width || style.text_transform.full_size_kana {
                         t.chars()
@@ -2754,6 +2895,19 @@ impl Builder<'_> {
                         }
                         t.truncate(end);
                     }
+                    let spare = self.text_left - t.len();
+                    hyphenation::explicit_hyphens(&mut t, style, spare);
+                    if separator {
+                        let space = if style.text_transform.full_width {
+                            '\u{3000}'
+                        } else {
+                            ' '
+                        };
+                        self.space.separator = t
+                            .trim_end_matches(ignores_for_break)
+                            .strip_suffix(space)
+                            .map(|prefix| (BoxId(self.boxes.len() as u32), prefix.len()));
+                    }
                     self.has_auto_hyphens |= hyphenation::enabled(style);
                     self.text_left -= t.len();
                     BoxKind::Text(t)
@@ -2770,6 +2924,10 @@ impl Builder<'_> {
         }
     }
 
+    fn css_images(&self, slots: &[usize], density: f32, style: &ComputedValues) -> Option<ImageInfo> {
+        slots.iter().find_map(|&slot| self.css_image(slot, density, style))
+    }
+
     fn css_image(&self, slot: usize, density: f32, style: &ComputedValues) -> Option<ImageInfo> {
         let mut img = self.images.marker_image(slot)?.oriented(style);
         img.width /= density;
@@ -2778,8 +2936,8 @@ impl Builder<'_> {
     }
 
     fn replacement(&self, node: NodeId, style: &ComputedValues) -> Option<BoxKind> {
-        if let Some(lhtml_css::properties::Content::Image((slot, density))) = style.content
-            && let Some(image) = self.css_image(slot, density, style)
+        if let Some(lhtml_css::properties::Content::Image((slots, density))) = &style.content
+            && let Some(image) = self.css_images(slots, *density, style)
         {
             return Some(BoxKind::Replaced(ReplacedContent::Image(Some(image))));
         }
@@ -2830,6 +2988,15 @@ impl Builder<'_> {
     /// Image button alt text participates in normal flow. Without a label
     /// the widget still supplies its default submit caption.
     fn widget(&self, node: NodeId) -> Option<ControlContent> {
+        // HTML §15.4, embedded content: audio with controls represents
+        // the UA's playback interface, replacing its fallback children.
+        // Show the idle play control and elapsed time on our static surface.
+        if self.doc.is_html_element(node, "audio") && self.doc.attr(node, "controls").is_some() {
+            return Some(ControlContent {
+                text: "▶ 0:00".into(),
+                ..Default::default()
+            });
+        }
         if image_button_alt(self.doc, node).is_some() {
             return None;
         }
@@ -3414,8 +3581,19 @@ impl Builder<'_> {
         let Container::Block { after_space } = container else {
             // Keep the inline intact when its floats can follow its text.
             // Splitting it would let the parent's white-space reintroduce
-            // a break inside a nowrap span. Positioned and float-only
-            // wrappers still need their own geometry.
+            // a break inside a nowrap span. Positioned wrappers still
+            // need their own containing block geometry.
+            // CSS 2 §§9.2.1.1, 9.5, 10.1: floats alone cannot split
+            // a static inline. Size them against the enclosing block
+            // and leave the inline's own edges on the line.
+            if style.position == Position::Static
+                && style.writing_mode == WritingMode::HorizontalTb
+                && children.iter().all(|c| self.boxes[c.index()].is_float())
+            {
+                for child in &children {
+                    self.boxes[child.index()].block_level = false;
+                }
+            }
             let mut trailing = Vec::new();
             let inline_content = children.iter().any(|c| !self.boxes[c.index()].block_level);
             // CSS 2.2 §9.2.1.1: a relatively positioned inline splits like any other. Its offset
@@ -3869,16 +4047,17 @@ impl Builder<'_> {
             }
             Arc::new(style)
         });
-        // A split inline resumes after the intervening block. Only the
-        // first anonymous block has the parent's first formatted line.
+        // CSS Text 3 §8.1: a block interrupting the inline content also
+        // starts a new indentation group under each-line.
         if !items
-            && style.text_indent != (lhtml_css::values::ComputedLength::ZERO, false)
+            && !style.text_indent.each_line
+            && style.text_indent != lhtml_css::properties::TextIndent::INITIAL
             && out.iter().any(|id| {
                 let b = &self.boxes[id.index()];
                 !b.style.position.is_absolute() && !b.is_float() && !self.lineless(b)
             })
         {
-            Arc::make_mut(style).text_indent = (lhtml_css::values::ComputedLength::ZERO, false);
+            Arc::make_mut(style).text_indent = lhtml_css::properties::TextIndent::INITIAL;
         }
         let style = style.clone();
         out.push(self.push(LayoutBox {
@@ -3984,27 +4163,40 @@ enum Piece {
     Break,
 }
 
-// CSS Text segment break transformation, after removing adjacent spaces.
+// CSS Text 3 §4.1.3 leaves the choice between a space and no separator
+// to the UA. East Asian punctuation supplies its own spacing even next
+// to Latin text. Include U+3000 and the fullwidth tilde
+// (a symbol rather than punctuation in Unicode).
 pub(crate) fn removes_break(left: Option<char>, right: Option<char>) -> bool {
     use icu_properties::{
         CodePointMapData, CodePointSetData,
-        props::{EastAsianWidth as Width, EmojiPresentation, GeneralCategory, Script},
+        props::{EastAsianWidth as Width, EmojiPresentation, GeneralCategory, GeneralCategoryGroup, Script},
     };
+    if left == Some('\u{200b}') || right == Some('\u{200b}') {
+        return true;
+    }
+    let (Some(left), Some(right)) = (left, right) else {
+        return false;
+    };
+    let category = CodePointMapData::<GeneralCategory>::new();
     let east_asian = |c| {
         matches!(
             CodePointMapData::<Width>::new().get(c),
             Width::Wide | Width::Fullwidth | Width::Halfwidth
         ) && CodePointMapData::<Script>::new().get(c) != Script::Hangul
             // Halfwidth currency signs introduce amounts, not adjoining CJK text.
-            && CodePointMapData::<GeneralCategory>::new().get(c) != GeneralCategory::CurrencySymbol
-            // Wide emoji are pictures, not CJK text: the space between them stays
-            // (the break must render as it does after an emoji ending in a variation
-            // selector, which is not wide)
+            && category.get(c) != GeneralCategory::CurrencySymbol
+            // Wide emoji are pictures. Keep the space between them.
             && !CodePointSetData::new::<EmojiPresentation>().contains(c)
     };
-    left == Some('\u{200b}')
-        || right == Some('\u{200b}')
-        || left.is_some_and(east_asian) && right.is_some_and(east_asian)
+    let punctuation =
+        |c| matches!(c, '\u{3000}' | '\u{ff5e}') || GeneralCategoryGroup::Punctuation.contains(category.get(c));
+    match (east_asian(left), east_asian(right)) {
+        (true, true) => true,
+        (true, false) => punctuation(left),
+        (false, true) => punctuation(right),
+        (false, false) => false,
+    }
 }
 
 // Unicode <wide> decompositions in reverse and <narrow> in the forward direction.
@@ -4051,16 +4243,37 @@ fn full_size_kana(c: char) -> char {
         .unwrap_or(c)
 }
 
-/// CSS Text phase I, for one text node. `after_space` carries "the text so far ends in a
-/// collapsible space" across text nodes in one inline formatting context.
+/// CSS Text phase I, carrying the space state across one inline formatting context.
 fn process_white_space(
     text: &str,
     white_space: WhiteSpace,
-    after_space: &mut bool,
+    space: &mut SpaceState,
+    boxes: &mut [LayoutBox],
     limit: usize,
     truncated: &mut bool,
 ) -> Vec<Piece> {
     let mut pieces = Vec::new();
+    if limit == 0 || text.is_empty() {
+        *truncated |= !text.is_empty();
+        return pieces;
+    }
+    if white_space == WhiteSpace::Collapse {
+        let collapsed = space.collapse(text, boxes);
+        if !collapsed.is_empty() {
+            pieces.push(Piece::Text(collapsed));
+        }
+        return pieces;
+    }
+    let forced =
+        white_space == WhiteSpace::PreserveBreaks && text.trim_start_matches([' ', '\t']).starts_with(['\n', '\r']);
+    if forced || space.pending_break && removes_break(space.left, text.chars().next()) {
+        space.discard_separator(boxes);
+        space.after_space = true;
+    }
+    space.left = text.chars().next_back();
+    space.pending_break = false;
+    space.separator = None;
+    let after_space = &mut space.after_space;
     let mut current = String::new();
     let collapse = collapses_spaces(white_space);
     let keep_breaks = !matches!(white_space, WhiteSpace::Collapse | WhiteSpace::PreserveSpaces);
@@ -4076,12 +4289,31 @@ fn process_white_space(
             '\r' => ' ',
             other => other,
         };
+        // css-text-4 §3.1 `white-space-collapse: discard`: drop every white space
+        // character, including tabs, segment breaks and other space separators.
+        if white_space == WhiteSpace::Discard
+            && matches!(
+                c,
+                ' ' | '\t'
+                    | '\n'
+                    | '\u{c}'
+                    | '\u{1680}'
+                    | '\u{2000}'..='\u{2006}'
+                    | '\u{2008}'..='\u{200a}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{205f}'
+                    | '\u{3000}'
+            )
+        {
+            continue;
+        }
         match c {
             '\t' | '\n' if white_space == WhiteSpace::PreserveSpaces => {
                 current.push(' ');
                 *after_space = false;
             }
-            '\n' if keep_breaks => {
+            '\n' | '\u{2028}' | '\u{2029}' if keep_breaks => {
                 if collapse {
                     // spaces before a preserved break are removed
                     while current.ends_with(' ') {
@@ -4095,27 +4327,26 @@ fn process_white_space(
                         break;
                     }
                 }
-                pieces.push(Piece::Break);
+                // Unicode §5.8, UAX #9 P1: both separators force a line,
+                // but only PS ends the paragraph. Keep LS as a separate
+                // text box so bidi resolution can still see its WS class.
+                pieces.push(if c == '\u{2028}' {
+                    Piece::Text(c.to_string())
+                } else {
+                    Piece::Break
+                });
                 *after_space = true;
-            }
-            '\n' if collapse => {
-                while chars.next_if(|c| matches!(c, ' ' | '\t' | '\n' | '\r')).is_some() {}
-                let left = current.trim_end_matches(' ').chars().next_back();
-                if removes_break(left, chars.peek().copied()) {
-                    if current.ends_with(' ') {
-                        current.pop();
-                    }
-                    *after_space = true;
-                } else if !*after_space {
-                    current.push(' ');
-                    *after_space = true;
-                }
             }
             ' ' | '\t' if collapse => {
                 if !*after_space {
                     current.push(' ');
                     *after_space = true;
                 }
+            }
+            // CSS Text 3 §4.1.1: ignore bidi formatting characters for
+            // space adjacency, but leave them in the stream for UAX #9.
+            c if collapse && bidi_control(c) => {
+                current.push(c);
             }
             c => {
                 current.push(c);

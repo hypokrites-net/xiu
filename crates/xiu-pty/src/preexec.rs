@@ -2,7 +2,7 @@
 //! interface, so the order and the fallback are tested in this process with a fake, starting nothing. In the child only
 //! async-signal-safe calls run: the plan is built before the fork, and running it allocates nothing.
 //!
-//! 1. `setsid()`, then `TIOCSCTTY` on fd 0, so the pty is the shell's controlling terminal;
+//! 1. `setsid()`, then `TIOCSCTTY` on fd 0 (fd 2 where pipes carry the program's data), so the pty is the shell's controlling terminal;
 //! 2. SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGCHLD and SIGALRM back to their defaults (std already resets SIGPIPE and the
 //!    signal mask);
 //! 3. every descriptor above 2 **marked close-on-exec, never closed**: `close_range(3, ~0U, CLOSE_RANGE_CLOEXEC)`
@@ -23,8 +23,8 @@ pub const FD_SCAN_MAX: i32 = 1 << 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Setsid,
-    /// `TIOCSCTTY` on fd 0.
-    ControllingTerminal,
+    /// `TIOCSCTTY` on this descriptor.
+    ControllingTerminal(i32),
     ResetSignal(i32),
     /// Descriptors from 3 on marked close-on-exec: `close_range`, else `fcntl` up to `limit`.
     CloexecFrom3 {
@@ -33,9 +33,10 @@ pub enum Step {
 }
 
 /// The plan, built before the fork. `fd_limit` is the descriptor limit (`sysconf(_SC_OPEN_MAX)`); one it could not
-/// tell (-1, or nothing sensible) scans up to [`FD_SCAN_MAX`] rather than marking nothing.
-pub fn plan(fd_limit: i64) -> Vec<Step> {
-    let mut steps = vec![Step::Setsid, Step::ControllingTerminal];
+/// tell (-1, or nothing sensible) scans up to [`FD_SCAN_MAX`] rather than marking nothing. `terminal` is the standard
+/// descriptor that is the pty: 0, or 2 where the other two are pipes.
+pub fn plan(fd_limit: i64, terminal: i32) -> Vec<Step> {
+    let mut steps = vec![Step::Setsid, Step::ControllingTerminal(terminal)];
     steps.extend(RESET_SIGNALS.iter().map(|&s| Step::ResetSignal(s)));
     let limit = if fd_limit <= 3 {
         FD_SCAN_MAX
@@ -49,7 +50,7 @@ pub fn plan(fd_limit: i64) -> Vec<Step> {
 /// The calls the plan makes, each answering an errno on failure.
 pub trait Sys {
     fn setsid(&mut self) -> Result<(), i32>;
-    fn set_controlling_terminal(&mut self) -> Result<(), i32>;
+    fn set_controlling_terminal(&mut self, fd: i32) -> Result<(), i32>;
     fn default_signal(&mut self, sig: i32) -> Result<(), i32>;
     /// `close_range(first, u32::MAX, flags)`.
     fn close_range(&mut self, first: u32, flags: u32) -> Result<(), i32>;
@@ -69,7 +70,7 @@ pub fn run(steps: &[Step], sys: &mut dyn Sys) -> Result<(), i32> {
     for step in steps {
         match *step {
             Step::Setsid => sys.setsid()?,
-            Step::ControllingTerminal => sys.set_controlling_terminal()?,
+            Step::ControllingTerminal(fd) => sys.set_controlling_terminal(fd)?,
             Step::ResetSignal(s) => sys.default_signal(s)?,
             Step::CloexecFrom3 { limit } => {
                 if sys.close_range(3, CLOSE_RANGE_CLOEXEC).is_err() {
@@ -106,9 +107,9 @@ impl Sys for Libc {
             Ok(())
         }
     }
-    fn set_controlling_terminal(&mut self) -> Result<(), i32> {
-        // SAFETY: fd 0 is the pty's follower (std set it before running the plan); async-signal-safe.
-        if unsafe { libc::ioctl(0, libc::TIOCSCTTY, 0) } == -1 {
+    fn set_controlling_terminal(&mut self, fd: i32) -> Result<(), i32> {
+        // SAFETY: fd is the pty's follower (std set it before running the plan); async-signal-safe.
+        if unsafe { libc::ioctl(fd, libc::TIOCSCTTY, 0) } == -1 {
             Err(errno())
         } else {
             Ok(())
@@ -172,8 +173,8 @@ mod tests {
             self.calls.push("setsid".into());
             if self.fail_setsid { Err(1) } else { Ok(()) }
         }
-        fn set_controlling_terminal(&mut self) -> Result<(), i32> {
-            self.calls.push("tiocsctty 0".into());
+        fn set_controlling_terminal(&mut self, fd: i32) -> Result<(), i32> {
+            self.calls.push(format!("tiocsctty {fd}"));
             Ok(())
         }
         fn default_signal(&mut self, sig: i32) -> Result<(), i32> {
@@ -200,7 +201,10 @@ mod tests {
     #[test]
     fn the_session_first_then_the_terminal_then_the_signals_then_the_descriptors() {
         let mut f = Fake::default();
-        run(&plan(1024), &mut f).unwrap();
+        // Where the data has pipes, the terminal is the third.
+        run(&plan(1024, 2)[..2], &mut f).unwrap();
+        assert_eq!(std::mem::take(&mut f.calls), ["setsid", "tiocsctty 2"]);
+        run(&plan(1024, 0), &mut f).unwrap();
         assert_eq!(
             f.calls,
             [
@@ -225,7 +229,7 @@ mod tests {
             no_close_range: true,
             ..Default::default()
         };
-        run(&plan(16), &mut f).unwrap();
+        run(&plan(16, 0), &mut f).unwrap();
         let marked: Vec<&String> = f.calls.iter().filter(|c| c.starts_with("setfd")).collect();
         assert_eq!(marked, ["setfd 3 1", "setfd 9 1"]);
         assert!(f.calls.iter().all(|c| !c.starts_with("close ")));
@@ -237,19 +241,19 @@ mod tests {
             fail_setsid: true,
             ..Default::default()
         };
-        assert_eq!(run(&plan(16), &mut f), Err(1));
+        assert_eq!(run(&plan(16, 0), &mut f), Err(1));
         assert_eq!(f.calls, ["setsid"]);
     }
 
     #[test]
     fn the_scan_is_bounded_and_six_signals_are_reset() {
         assert_eq!(
-            plan(1 << 30).last(),
+            plan(1 << 30, 0).last(),
             Some(&Step::CloexecFrom3 { limit: FD_SCAN_MAX })
         );
         // a limit sysconf could not tell scans to the cap, never marks nothing
         assert_eq!(
-            plan(-1).last(),
+            plan(-1, 0).last(),
             Some(&Step::CloexecFrom3 { limit: FD_SCAN_MAX })
         );
         // HUP, INT, QUIT, TERM, CHLD, ALRM: SIGPIPE and the mask are std's

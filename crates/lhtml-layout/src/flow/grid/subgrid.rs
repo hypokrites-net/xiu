@@ -26,6 +26,11 @@ pub(super) struct Across<'a> {
     pub slot: Slot,
 }
 
+pub(super) struct ColumnBaselineProbe<'a> {
+    pub shared: &'a RowBaselines,
+    pub measured: &'a mut Vec<(BaselineGroup, f32)>,
+}
+
 impl ParentAxis<'_> {
     /// Whether it is the child's columns that lie along this axis. Those of an orthogonal child
     /// lie along its parent's rows.
@@ -199,6 +204,40 @@ impl Layout<'_> {
         baselines
     }
 
+    pub(super) fn column_baselines_within(
+        &self,
+        id: BoxId,
+        parent: ParentAxis<'_>,
+        slot: Slot,
+        insets: BaselineInsets,
+        groups: &RowBaselines,
+        measured: &[(BaselineGroup, f32)],
+    ) -> RowBaselines {
+        let reverse = parent.reversed_in(self.tree.get(id));
+        let start = slot.start.unwrap_or_default();
+        measured
+            .iter()
+            .filter_map(|&(key, _)| {
+                let line = key.line.checked_sub(start).filter(|&line| line <= slot.span)?;
+                let distance = groups.get(&key)?.distance - insets.at(line, key.reversed, slot.span);
+                let key = BaselineGroup {
+                    axis: BaselineAxis::Column,
+                    line: if reverse { slot.span - line } else { line },
+                    reversed: key.reversed ^ parent.axes.reversed(),
+                    orthogonal_row: false,
+                };
+                Some((
+                    key,
+                    SharedBaseline {
+                        distance,
+                        anchored: true,
+                        members: 1,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     /// What the items of a subgrid ask of the parent's tracks in `slot`, or nothing if the child
     /// is no subgrid in that axis. `width` is the extent across rows, if these are rows.
     pub(super) fn subgrid_contributions(
@@ -210,7 +249,7 @@ impl Layout<'_> {
         width: f32,
     ) -> Option<Vec<(Slot, f32, f32)>> {
         Some(if parent.subgridded_by(self.tree.get(id))? {
-            self.subgrid_column_contributions(id, slot, parent, across)
+            self.subgrid_column_contributions(id, slot, parent, across, None)
         } else {
             self.subgrid_row_contributions(id, slot, parent, across, width, Vec::new())
                 .row_contributions
@@ -223,6 +262,7 @@ impl Layout<'_> {
         slot: Slot,
         parent: ParentAxis<'_>,
         across: Option<Across<'_>>,
+        mut baseline: Option<ColumnBaselineProbe<'_>>,
     ) -> Vec<(Slot, f32, f32)> {
         let child = self.tree.get(id);
         let axes = GridAxes(child.style.writing_mode);
@@ -308,7 +348,7 @@ impl Layout<'_> {
                 inner.extend(unplaced(projected, item.col));
                 continue;
             }
-            let (min, max) = if lanes && !axes.vertical() {
+            let (mut min, mut max) = if lanes && !axes.vertical() {
                 self.lane_item_widths(item.id, height)
             } else {
                 let align = match self.tree.get(item.id).style.align_self {
@@ -317,6 +357,50 @@ impl Layout<'_> {
                 };
                 self.item_contributions(item.id, across, align, axes)
             };
+            // CSS Grid 2 §9 and §12.5: the descendants of a subgrid share
+            // baseline groups along the inherited tracks, even when those
+            // tracks are columns here and rows in the parent.
+            if let Some(probe) = &mut baseline {
+                let style = &self.tree.get(item.id).style;
+                let align = if style.justify_self == A::Auto {
+                    child.style.justify_items
+                } else {
+                    style.justify_self
+                };
+                if matches!(align, A::Baseline | A::LastBaseline)
+                    && !style.margin_top.is_auto()
+                    && !style.margin_bottom.is_auto()
+                    && !percentage_height(style)
+                    && self.budget.take(1, 0)
+                {
+                    let area = ContainingBlock {
+                        width: max,
+                        height: across.and_then(|a| a.axis.known_extent(a.slot)).or(height),
+                    };
+                    let fragment = self.grid_item(item.id, area, None, None, axes);
+                    if let Some((local, distance)) = item_baseline(
+                        &fragment,
+                        BaselineAxis::Column,
+                        align,
+                        item.col,
+                        direction == Direction::Rtl,
+                        axes,
+                    ) {
+                        let line = if reverse { slot.span - local.line } else { local.line };
+                        let last = local.reversed ^ parent.axes.reversed();
+                        let key = BaselineGroup::row(slot.range().start + line, last);
+                        let basis = parent_height.unwrap_or_default();
+                        let insets = parent.baseline_insets(self, id, gap, basis);
+                        let distance = distance + insets.at(line, last, slot.span);
+                        probe.measured.push((key, distance));
+                        if let Some(group) = probe.shared.get(&key) {
+                            let shim = (group.distance - distance).max(0.);
+                            min += shim;
+                            max += shim;
+                        }
+                    }
+                }
+            }
             inner.push((item.col, min, max));
         }
         let mut projected = Vec::new();
@@ -342,7 +426,7 @@ impl Layout<'_> {
         }
         let mut axis = across.axis.clone();
         let mut sizes: Vec<_> = self
-            .subgrid_column_contributions(id, slot, across.parent, None)
+            .subgrid_column_contributions(id, slot, across.parent, None, None)
             .into_iter()
             .map(|(slot, min, max)| (slot, min, min, max))
             .collect();

@@ -205,6 +205,12 @@ fn in_px(value: f32) -> String {
     out
 }
 
+// The cascade also stores inherited tokens such as word-space-transform in the custom map.
+// A CSS custom property needs a name after the two dashes.
+fn is_custom_property(name: &str) -> bool {
+    name.starts_with("--") && name.len() > 2
+}
+
 impl DocumentSession {
     /// The nearest element around that makes a box: one with `display: contents` makes none.
     fn box_parent(&self, node: NodeId) -> Option<NodeId> {
@@ -411,8 +417,8 @@ impl DocumentSession {
         let image = |index: usize| self.background_urls.get(index).cloned();
         let mut one = s.clone();
         for at in 0..=items.len() {
-            while let Some((_, index, density)) = images.next_if(|(before, ..)| *before == at) {
-                one.content = Some(Content::Image((index, density)));
+            while let Some((_, slots, density)) = images.next_if(|(before, ..)| *before == at) {
+                one.content = Some(Content::Image((slots, density)));
                 parts.push(one.text(L::Content, &Links { image: &image }));
             }
             if let Some(item) = items.get(at) {
@@ -432,13 +438,18 @@ impl DocumentSession {
                 shorthand(*id, &|id| s.text(id, &Links::NONE))
             }
             Named::Shorthand(id) => shorthand(*id, &|id| self.longhand_text(node, pseudo, s, id)),
+            Named::Custom(name) if !is_custom_property(name) => String::new(),
             Named::Custom(name) => s.custom.get(name).map(|value| custom(value)).unwrap_or_default(),
         }
     }
 
     /// The custom properties an element or a pseudo-element has, in the order of their names.
     fn custom_names(s: &ComputedValues) -> Vec<String> {
-        s.custom.keys().cloned().collect()
+        s.custom
+            .keys()
+            .filter(|name| is_custom_property(name))
+            .cloned()
+            .collect()
     }
 }
 

@@ -574,7 +574,13 @@ pub struct Painter {
     /// The moment the text is drawn at while it is switched on or off ([`crate::tube`]): its
     /// level, and where the circuits have the beam. None at rest, then the panel is drawn as ever.
     tube: Option<Moment>,
-    /// Made at the first switch.
+    /// The text goes off and is still the whole clear picture: drawn as at rest, though the overlay is hidden.
+    clear_yet: bool,
+    /// The room of the page as it was last drawn at rest.
+    page_room: Option<(u32, u32)>,
+    /// What the first switch needs, while it is made ready for it.
+    tube_ahead: Option<TubeAhead>,
+    /// Taken from there at the first switch, or made then.
     tube_pass: Option<TubePass>,
     /// The text's letters as shapes, made with it.
     shapes: Option<Shapes>,
@@ -630,7 +636,47 @@ pub struct Painter {
     direct: Option<[Text; 3]>,
 }
 
+/// The pass of the switch and what keeps the letters' shapes, made on a thread of their own: a graphics driver can take
+/// a tenth of a second for them the first time.
+struct TubeAhead(Option<std::thread::JoinHandle<(TubePass, Shapes)>>);
+
+impl TubeAhead {
+    fn start(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let device = device.clone();
+        let made = std::thread::Builder::new()
+            .name("tube".into())
+            .spawn(move || {
+                (
+                    TubePass::new(&device, format),
+                    Shapes::new(&device, format.is_srgb()),
+                )
+            });
+        Self(made.ok())
+    }
+
+    /// Waits for what is not done yet. None if it could not be made here.
+    fn take(mut self) -> Option<(TubePass, Shapes)> {
+        self.0.take()?.join().ok()
+    }
+}
+
+impl Drop for TubeAhead {
+    /// The graphics driver is not left while the thread is in it.
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl Painter {
+    /// Makes ready what the first switch of the text needs, beside the frames that are drawn meanwhile.
+    pub(crate) fn make_tube_ready(&mut self, device: &wgpu::Device) {
+        if self.tube_pass.is_none() && self.tube_ahead.is_none() {
+            self.tube_ahead = Some(TubeAhead::start(device, self.format));
+        }
+    }
+
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -656,6 +702,9 @@ impl Painter {
             pose: Pose::FLAT,
             refresh: true,
             tube: None,
+            clear_yet: false,
+            page_room: None,
+            tube_ahead: None,
             tube_pass: None,
             shapes: None,
             anisotropy: 1,
@@ -723,6 +772,23 @@ impl Painter {
     /// Level 1 is the clear picture, so it too is at rest: the panel as ever, pixel for pixel.
     pub fn set_tube(&mut self, moment: Option<Moment>) {
         self.tube = moment.filter(|moment| moment.level < 1.0);
+        self.clear_yet = moment.is_some() && self.tube.is_none();
+    }
+
+    /// Whether the text takes the whole place of a page, which is then not drawn. `overlay` is whether it is shown.
+    #[cfg(feature = "page")]
+    pub(crate) fn text_covers(&self, overlay: bool) -> bool {
+        self.clear_yet || (overlay && self.tube.is_none())
+    }
+
+    /// Before a page is drawn. While the text comes or goes over it, it stays as it was: the text may have letters of
+    /// another size, and the row of tabs has them, too.
+    #[cfg(feature = "page")]
+    pub(crate) fn place_page(&mut self, overlay: bool) {
+        if self.tube.is_none() && !self.text_covers(overlay) {
+            self.page_room = None;
+            self.page_room = Some(self.page_room());
+        }
     }
 
     /// The ground of the window from the next frame on: see-through as `glass` says, or solid.
@@ -749,6 +815,7 @@ impl Painter {
     pub(crate) fn set_tab_bars(&mut self, shown: bool) {
         if self.tab_bars != shown {
             self.tab_bars = shown;
+            self.page_room = None;
             self.painted = None;
         }
     }
@@ -758,6 +825,7 @@ impl Painter {
         let moved = self.row_at != at;
         if moved {
             self.row_at = at;
+            self.page_room = None;
             self.painted = None;
         }
         moved
@@ -788,6 +856,10 @@ impl Painter {
     /// the row of tabs.
     pub fn page_room(&self) -> (u32, u32) {
         use xiu_core::controls::RowAt;
+        let switched = self.tube.is_some() || self.clear_yet;
+        if let Some(room) = self.page_room.filter(|_| switched) {
+            return room;
+        }
         let strip = self.header_margins().top;
         match self.row_at {
             _ if !self.tab_bars => (strip, 0),
@@ -823,6 +895,7 @@ impl Painter {
             return;
         }
         self.scale = scale;
+        self.page_room = None;
         self.remeasure();
     }
 
@@ -1514,10 +1587,9 @@ impl Painter {
             size,
             scale: self.scale,
         };
-        let scheme = self
-            .scheme
-            .encode(&gpu, target, viewport, animation, chrome.overlay);
-        self.submit_frame(device, queue, target, prepared, scheme, chrome.overlay);
+        let dim = chrome.overlay || self.clear_yet;
+        let scheme = self.scheme.encode(&gpu, target, viewport, animation, dim);
+        self.submit_frame(device, queue, target, prepared, scheme, dim);
     }
 
     pub(crate) fn prepare_term(
@@ -1598,6 +1670,10 @@ impl Painter {
             self.recorded = RecordedFrame::default();
         }
         if self.tube.is_some() {
+            if let Some((pass, shapes)) = self.tube_ahead.take().and_then(TubeAhead::take) {
+                self.tube_pass.get_or_insert(pass);
+                self.shapes.get_or_insert(shapes);
+            }
             // The letters are kept as shapes too while the text is switched: every row is given
             // once at the start, and again when the atlas has put out a glyph one may show.
             let linear = self.format.is_srgb();
@@ -1722,6 +1798,12 @@ impl Painter {
     #[cfg(test)]
     pub(crate) fn tube_made(&self) -> bool {
         self.tube_pass.is_some()
+    }
+
+    /// Whether something made ready for a switch still waits for it.
+    #[cfg(test)]
+    pub(crate) fn tube_waits(&self) -> bool {
+        self.tube_ahead.is_some()
     }
 
     #[cfg(test)]

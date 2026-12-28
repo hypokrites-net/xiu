@@ -134,6 +134,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     pub(super) fn file_event(&mut self, event: &WindowEvent) -> bool {
+        if self.folder_file_event(event) {
+            return true;
+        }
         match event {
             WindowEvent::HoveredFile(path) => {
                 // A new gesture can arrive before the event loop goes idle.
@@ -187,8 +190,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     pub(super) fn flush_file_drop(&mut self, now: u64) -> bool {
+        let landed = self.land_outside(now);
         let Some(batch) = self.file_drop.batch.take() else {
-            return false;
+            return landed;
         };
         if let Some(path) = self.file_drop.page.take()
             && self.surfaces.owner().is_none()

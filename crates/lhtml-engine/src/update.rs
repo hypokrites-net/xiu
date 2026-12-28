@@ -56,6 +56,10 @@ pub(crate) fn connected(doc: &Document) -> Vec<bool> {
     connected[NodeId::DOCUMENT.index()] = true;
     for id in doc.shadow_including_descendants(NodeId::DOCUMENT) {
         connected[id.index()] = true;
+        // The walk visits a shadow root's children but skips the fragment itself.
+        if let Some(root) = doc.shadow_root(id) {
+            connected[root.index()] = true;
+        }
     }
     connected
 }
@@ -199,10 +203,32 @@ impl<T: TextSystem + Send> Engine<T> {
     /// Whether [`Engine::update`] can show this tree.
     pub fn check_update(&self, doc: &Document) -> Result<(), UpdateError> {
         let limits = self.tree_limits;
+        // TreeLimits covers the whole arena, including the document and detached subtrees.
+        if doc.len() > limits.max_nodes.max(1) {
+            return Err(UpdateError::TooLarge);
+        }
+        let mut bytes = 0;
+        for id in (0..doc.len()).filter_map(|index| doc.node_id(index)) {
+            bytes += match doc.data(id) {
+                NodeData::Text(text) | NodeData::Comment(text) => text.len(),
+                NodeData::ProcessingInstruction { target, data } => target.len() + data.len(),
+                NodeData::Element(element) => element
+                    .attrs
+                    .iter()
+                    .map(|attr| {
+                        let prefix = attr.name.prefix.as_ref().map_or(0, |p| p.len() + 1);
+                        prefix + attr.name.local.len() + attr.value.len()
+                    })
+                    .sum(),
+                _ => 0,
+            };
+            if bytes > limits.max_text_bytes {
+                return Err(UpdateError::TooLarge);
+            }
+        }
+        // Only nodes in the page contribute to its depth.
         let mut depths = vec![0u32; doc.len()];
-        let (mut nodes, mut bytes) = (0usize, 0usize);
         for id in doc.shadow_including_descendants(NodeId::DOCUMENT) {
-            nodes += 1;
             let around = doc.parent(id).and_then(|parent| match doc.data(parent) {
                 NodeData::DocumentFragment => doc.shadow_host(parent),
                 _ => Some(parent),
@@ -212,26 +238,14 @@ impl<T: TextSystem + Send> Engine<T> {
             if depth as usize > MAX_TREE_DEPTH + 1 {
                 return Err(UpdateError::TooDeep);
             }
-            bytes += match doc.data(id) {
-                NodeData::Text(text) | NodeData::Comment(text) => text.len(),
-                NodeData::Element(element) => element
-                    .attrs
-                    .iter()
-                    .map(|attr| attr.name.local.len() + attr.value.len())
-                    .sum(),
-                _ => 0,
-            };
-        }
-        if nodes > limits.max_nodes || bytes > limits.max_text_bytes {
-            return Err(UpdateError::TooLarge);
         }
         Ok(())
     }
 
     /// Shows `document`, a changed copy of the session's document, in the session. `changed` names every element whose
-    /// attributes or children differ and every text node whose text does; [`NodeId::DOCUMENT`] stands for the
-    /// document's own children. New resources come from `resolver`; those the session has are not asked for again,
-    /// except fonts and frame documents.
+    /// attributes or children differ and every text node whose text does. For changes to a shadow root's children,
+    /// name the root. For the document's own children, use [`NodeId::DOCUMENT`]. New resources come from `resolver`.
+    /// Those the session has are not asked for again, except fonts and frame documents.
     pub fn update(
         &mut self,
         session: &mut DocumentSession,

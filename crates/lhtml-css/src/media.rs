@@ -118,7 +118,7 @@ pub(crate) fn is_query(query: &[ComponentValue]) -> bool {
         && word(first, &["not", "only"])
     {
         rest = after;
-        if word(first, &["only"]) && !rest.first().is_some_and(Option::is_some) {
+        if !rest.first().is_some_and(Option::is_some) && (word(first, &["only"]) || rest.len() != 1) {
             return false;
         }
     }
@@ -132,6 +132,14 @@ pub(crate) fn is_query(query: &[ComponentValue]) -> bool {
             block || matches!(v, ComponentValue::Function { .. })
         })
         .collect();
+    // After a media type, "and not" takes exactly one condition.
+    if let [medium, join, negation, _] = rest {
+        return medium.is_some()
+            && !word(medium, &["and", "or", "not", "only", "layer"])
+            && word(join, &["and"])
+            && word(negation, &["not"])
+            && conditions[3];
+    }
     let joiners: Vec<&Option<String>> = rest
         .iter()
         .enumerate()
@@ -396,7 +404,7 @@ fn feature_matches(contents: &[ComponentValue], cx: &MediaContext) -> Truth {
             "height" => cx.height > 0.0,
             "resolution" => cx.device_pixel_ratio > 0.0,
             "aspect-ratio" => cx.width > 0.0 && cx.height > 0.0,
-            "color" => true,
+            "color" | "orientation" | "prefers-color-scheme" => true,
             "hover" => cx.input.hover,
             "any-hover" => cx.input.any_hover,
             "pointer" => cx.input.pointer != Pointer::None,
@@ -481,6 +489,17 @@ fn feature_matches(contents: &[ComponentValue], cx: &MediaContext) -> Truth {
                 _ => None,
             }
         }
-        tokens => range_matches(tokens, measurement),
+        tokens => {
+            // Media Queries 4 §3: the two delimiters in <= or >= must be adjacent.
+            for (i, value) in contents.iter().enumerate() {
+                if matches!(value.token(), Some(Token::Delim('<' | '>')))
+                    && contents.get(i + 1).is_some_and(|v| v.is_whitespace())
+                    && contents[i + 2..].iter().find(|v| !v.is_whitespace())?.token() == Some(&Token::Delim('='))
+                {
+                    return None;
+                }
+            }
+            range_matches(tokens, measurement)
+        }
     }
 }

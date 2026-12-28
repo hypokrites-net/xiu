@@ -179,6 +179,30 @@ fn restored_ssh_addresses_must_pass_the_endpoint_grammar_before_display() {
 }
 
 #[test]
+fn a_telnet_profile_keeps_its_choices_and_never_a_password() {
+    let mut p = Profiles::default();
+    edit(&mut p, New("router", Some("telnet://router.test:2323")));
+    edit(
+        &mut p,
+        Set("router", "args", "--enter cr --echo off --text koi8-r"),
+    );
+    let kept = p.encode();
+    assert_eq!(Profiles::decode(&kept), Some(p.clone()));
+    for bad in ["-4", "--echo", "--echo loud", "--enter lf --enter cr"] {
+        let reason = p.apply(Set("router", "args", bad), &[]).unwrap_err();
+        assert!(reason.starts_with("Telnet accepts"), "{reason}");
+    }
+    let secret = concat!("telnet://ada:", "secret@router.test");
+    for edit in [Set("router", "url", secret), New("other", Some(secret))] {
+        let reason = p.apply(edit, &[]).unwrap_err();
+        assert!(reason.contains("no password") && !reason.contains("secret"));
+    }
+    // Nor from a kept file that somebody changed.
+    let changed = kept.replace("router.test:2323", "ada:secret@router.test");
+    assert!(changed != kept && Profiles::decode(&changed).is_none());
+}
+
+#[test]
 fn startup_arguments_cannot_override_the_resolver_or_supply_commands() {
     let mut p = Profiles::default();
     for (name, url) in [

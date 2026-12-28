@@ -121,11 +121,8 @@ impl SchemeLayer {
         name: &'static str,
     ) -> Result<Option<wgpu::CommandBuffer>, String> {
         if self.host.current() != Some(name) {
-            let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
-            let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            self.host.select(gpu, name);
-            self.validations.push(Box::pin(validation.pop()));
-            self.validations.push(Box::pin(internal.pop()));
+            let (_, checks) = checked(gpu.device, || self.host.select(gpu, name));
+            self.validations.extend(checks);
             if self.live {
                 self.host.pause();
             }
@@ -154,25 +151,45 @@ impl SchemeLayer {
         }
         // wgpu-core resolves scopes immediately. Discard a rejected encoder before it
         // can invalidate the console or be submitted.
-        let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        self.host.try_frame(gpu, viewport, Some(time))?;
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = colour_pass(
-                &mut encoder,
-                "background scheme",
-                target,
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-            );
-            self.host.draw(&mut pass);
-        }
-        let buffer = encoder.finish();
-        if let Some(error) = pollster::block_on(validation.pop()) {
-            return Err(error.to_string());
+        let (buffer, checks) = checked(gpu.device, || -> Result<_, String> {
+            self.host.try_frame(gpu, viewport, Some(time))?;
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = colour_pass(
+                    &mut encoder,
+                    "background scheme",
+                    target,
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                );
+                self.host.draw(&mut pass);
+            }
+            Ok(encoder.finish())
+        });
+        let buffer = buffer?;
+        for check in checks {
+            if let Some(error) = pollster::block_on(check) {
+                return Err(error.to_string());
+            }
         }
         self.last_frame = Some(time);
         Ok(Some(buffer))
     }
+}
+
+/// Does `work` of the plug-in and asks for each kind of error in it: one that nobody asks for costs the whole
+/// renderer ([`super::super::errors`]), and this one shall cost the plug-in alone.
+fn checked<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> (T, [Validation; 3]) {
+    // Scopes end in the opposite order, also when `work` panics.
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let done = work();
+    let checks: [Validation; 3] = [
+        Box::pin(validation.pop()),
+        Box::pin(internal.pop()),
+        Box::pin(memory.pop()),
+    ];
+    (done, checks)
 }
 
 #[cfg(test)]
@@ -254,7 +271,11 @@ mod tests {
             assert_ne!(FAILURE, 3, "step panic");
         }
 
-        fn prepare(&mut self, _: &Gpu<'_>) {}
+        fn prepare(&mut self, gpu: &Gpu<'_>) {
+            if FAILURE == 6 {
+                crate::errors::tests::wrong_call(gpu.device);
+            }
+        }
 
         fn frame_status(&self) -> Result<(), &'static str> {
             let output = if FAILURE == 4 { f64::NAN } else { 0.0 };
@@ -395,6 +416,35 @@ mod tests {
         };
         stops_once::<3>("panicked", stepped());
         stops_once::<4>("non-finite", stepped());
+    }
+
+    /// The renderer hears nothing of what the plug-in did wrong in its frame.
+    #[test]
+    fn scheme_error_costs_the_scheme_and_not_the_renderer() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let errors = crate::Errors::watch(&device);
+        let gpu = Gpu {
+            device: &device,
+            queue: &queue,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+        };
+        let (mut layer, target) = fixture::<6>(&gpu);
+        assert!(layer.select("fake"));
+        for t in [1.0, 2.0] {
+            assert!(!render(&mut layer, &gpu, &target, Some(t)));
+            assert!(!layer.active());
+        }
+        assert_eq!(layer.take_notices().len(), 1);
+        assert_eq!(errors.take(), None);
+        // No device in tests runs out of memory or fails in itself: every kind has its scope, as the plug-in starts and
+        // in its frame.
+        let source: String = include_str!("scheme_layer.rs").split_whitespace().collect();
+        let (source, _) = source.split_once("#[cfg(test)]modtests{").unwrap();
+        for kind in ["OutOfMemory", "Internal", "Validation"] {
+            let scope = format!("=device.push_error_scope(wgpu::ErrorFilter::{kind});");
+            assert_eq!(source.matches(&scope).count(), 1, "{kind}");
+        }
+        assert_eq!(source.matches("=checked(gpu.device,||").count(), 2);
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub(crate) mod scroll;
 pub(crate) mod shutdown;
 mod ssh;
 mod start;
+pub(crate) mod telnet;
 #[cfg(test)]
 pub(super) mod tests;
 mod viewer;
@@ -38,6 +39,20 @@ pub(crate) enum HostKind {
     Local,
     Wsl,
     Ssh,
+    /// The SSH client on the way to another computer's files. Its terminal is only for its questions.
+    Sftp,
+    Telnet,
+}
+
+impl HostKind {
+    /// Another computer: what it names, as a file or a folder, is not here.
+    pub(crate) fn elsewhere(self) -> bool {
+        matches!(self, Self::Ssh | Self::Sftp | Self::Telnet)
+    }
+
+    fn asks_with_ssh(self) -> bool {
+        matches!(self, Self::Ssh | Self::Sftp)
+    }
 }
 
 pub(crate) struct Program<'a> {
@@ -70,6 +85,9 @@ impl<'a> Program<'a> {
                 self.starter
                     .start_program(program, Some(tab), size, folder, &self.args)
             }
+            None if self.host == HostKind::Sftp => {
+                self.starter.start_data(Some(tab), size, folder, &self.args)
+            }
             None => self.starter.start(Some(tab), size, folder, &self.args),
         }
     }
@@ -80,6 +98,8 @@ pub(crate) struct TabState {
     pub term: Term,
     pub(crate) scroll: scroll::Scroll,
     pub(crate) history_epoch: u64,
+    /// The program printed something since the window last asked.
+    pub(crate) printed: bool,
     epoch: Instant,
 }
 
@@ -105,6 +125,7 @@ impl Feed for TabState {
             self.term.advance_at(now, &chunk[gated..]);
         }
         self.scroll.clamp(&self.term);
+        self.printed |= !chunk.is_empty();
         if !chunk.is_empty() && !self.term.alt_screen() && self.scroll.anchor.is_some() {
             self.scroll.new_output = true;
         }
@@ -228,6 +249,11 @@ pub(crate) struct Tab {
     viewer: viewer::Sink,
     // Read by input and chrome, sometimes with the terminal already locked.
     ssh: Option<ssh::Status>,
+    /// What the client brings from the other computer's files, until somebody takes it.
+    data: Option<xiu_pty::Data>,
+    telnet: Option<Arc<telnet::Link>>,
+    /// How far its connection was when the row was told last.
+    telnet_seen: Option<telnet::Phase>,
     // Session restart revokes consent but doesn't replace the native clipboard.
     pub(crate) last_copy: ClipboardHistory,
     poll_left_at: Option<u64>,
@@ -252,7 +278,8 @@ impl Tab {
         let grid = grid.into();
         let size = grid.size;
         let folder = preference.map_or("", |p| p.folder.as_str());
-        let started = program.start(id, size, folder)?;
+        let mut started = program.start(id, size, folder)?;
+        let data = started.spawned.take_data();
         let Program {
             starter,
             host,
@@ -277,11 +304,12 @@ impl Tab {
             term.keyboard_restore(p.layout);
         }
         let state = Arc::new(FairLock::new(TabState {
-            ssh: (host == HostKind::Ssh).then(|| ssh::Handshake::new(&args)),
+            ssh: ssh::Handshake::of(host, &args),
             term,
             epoch,
             scroll: scroll::Scroll::default(),
             history_epoch: 0,
+            printed: false,
         }));
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(EVENT_CAP)));
         let session = starter
@@ -323,7 +351,10 @@ impl Tab {
             silent_at: None,
             draw_faults: 0,
             viewer: viewer::Sink::local(host),
-            ssh: (host == HostKind::Ssh).then_some(ssh::Status::Verifying),
+            ssh: host.asks_with_ssh().then_some(ssh::Status::Verifying),
+            data,
+            telnet: started.telnet,
+            telnet_seen: None,
             last_copy: ClipboardHistory::default(),
             poll_left_at: None,
         })
@@ -340,10 +371,33 @@ impl Tab {
 
     pub(crate) fn accepts_input(&self) -> bool {
         !self.failed
+            // Nothing that is typed waits for a server that is not there.
+            && self
+                .telnet
+                .as_ref()
+                .is_none_or(|link| link.phase() == telnet::Phase::Connected)
             && match self.ssh {
-                Some(status) => status == ssh::Status::Ready && self.life.phase() == Phase::Running,
+                // The client that brings files has a terminal only for what it asks.
+                Some(status) => {
+                    let takes = match self.for_files() {
+                        true => ssh::Status::Prompt,
+                        false => ssh::Status::Ready,
+                    };
+                    status == takes && self.life.phase() == Phase::Running
+                }
                 None => matches!(self.life.phase(), Phase::Running | Phase::Draining),
             }
+    }
+
+    /// Its client is on the way to another computer's files.
+    fn for_files(&self) -> bool {
+        self.viewer.host == HostKind::Sftp
+    }
+
+    /// The two pipes to another computer's files, once.
+    #[cfg(feature = "page")]
+    pub(crate) fn take_data(&mut self) -> Option<xiu_pty::Data> {
+        self.data.take()
     }
 
     pub(crate) fn launch_identity(&self) -> (Kind, &str, bool) {
@@ -431,6 +485,7 @@ impl Tab {
             }
         }
         self.sync_ssh();
+        self.sync_telnet();
         update
     }
 
@@ -481,7 +536,7 @@ impl Tab {
             Do::AskLeftBehind(names) => {
                 self.poll_left_at = Some(now.saturating_add(500));
                 if self.close.is_none() || self.window_question() {
-                    let mut menu = question::left_behind(&names);
+                    let mut menu = question::left_behind(&running::counted(&names));
                     let keep = |item: &&mut MenuItem| item.action == Action::KeepTab;
                     if self.id == CONSOLE
                         && let Some(keep) = menu.items.iter_mut().find(keep)
@@ -499,17 +554,23 @@ impl Tab {
                     .split_once('T')
                     .and_then(|(_, clock)| clock.split('.').next())
                     .unwrap_or("??:??:??");
-                let line = ended_line(how, at);
-                let hint = if self.id == CONSOLE {
-                    RESTART_HINT
-                } else {
-                    ENDED_HINT
+                let (line, hint) = match self.telnet_line() {
+                    Some(line) => (
+                        format!("{line} at {at}"),
+                        "Enter: connect again · Ctrl+Shift+W: close",
+                    ),
+                    None if self.id == CONSOLE => (ended_line(how, at), RESTART_HINT),
+                    None => (ended_line(how, at), ENDED_HINT),
                 };
                 self.state.with(|s| {
                     // Leave an unfinished escape string and the alternate screen. Restore text
                     // attributes, margins and ordinary wrapping before writing Xiu's last line.
-                    s.term
-                        .advance(b"\x18\x1b\\\x1b[?1049l\x1b[!p\x1b[?2026l\r\n");
+                    s.term.advance(b"\x18\x1b\\");
+                    // On the main screen it would move the cursor up into the text.
+                    if s.term.alt_screen() {
+                        s.term.advance(b"\x1b[?1049l");
+                    }
+                    s.term.advance(b"\x1b[!p\x1b[?2026l\r\n");
                     s.term
                         .advance(format!("\x1b[2;3m{line} · {hint}\x1b[0m").as_bytes());
                     s.term.keyboard_release();
@@ -585,17 +646,23 @@ impl Tab {
             args,
         } = program;
         let Started {
-            spawned,
+            mut spawned,
             kind,
             profile,
             program,
+            telnet,
         } = started;
+        let data = spawned.take_data();
+        // Before the terminal asks for its output, with which the connection begins.
+        if let (Some(link), Some(before)) = (&telnet, &self.telnet) {
+            link.follows(before);
+        }
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(EVENT_CAP)));
         // Registration can fail after the new reader has already started. Give it separate
         // state so such a reader can never touch the ended screen. On success transfer the
         // old screen, archive it (ED 2), and home (RIS), before the reader's first chunk.
         let state = Arc::new(FairLock::new(TabState {
-            ssh: (host == HostKind::Ssh).then(|| ssh::Handshake::new(&args)),
+            ssh: ssh::Handshake::of(host, &args),
             term: Term::new(Config {
                 cols: 2,
                 rows: 1,
@@ -604,6 +671,7 @@ impl Tab {
             epoch: self.state.with(|s| s.epoch),
             scroll: scroll::Scroll::default(),
             history_epoch: 0,
+            printed: false,
         }));
         let session = state.with(|s| {
             let session = starter
@@ -637,7 +705,10 @@ impl Tab {
         self.program = program;
         self.named = named.is_some();
         self.viewer = viewer::Sink::local(host);
-        self.ssh = (host == HostKind::Ssh).then_some(ssh::Status::Verifying);
+        self.ssh = host.asks_with_ssh().then_some(ssh::Status::Verifying);
+        self.data = data;
+        self.telnet = telnet;
+        self.telnet_seen = None;
         self.title.clear();
         self.io = io::TabIo::new(grid);
         self.failed = false;

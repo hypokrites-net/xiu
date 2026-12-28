@@ -242,6 +242,9 @@ pub(super) fn parse_contents(
                 '&' => source.push_str("&amp;"),
                 '<' => source.push_str("&lt;"),
                 '"' => source.push_str("&quot;"),
+                '\t' => source.push_str("&#9;"),
+                '\n' => source.push_str("&#10;"),
+                '\r' => source.push_str("&#13;"),
                 ch => source.push(ch),
             }
         }
@@ -483,7 +486,7 @@ impl<'a> Reader<'a> {
             .descendants(NodeId::DOCUMENT)
             .filter(|&id| self.doc.is_html_element(id, "base"))
             .find_map(|id| self.doc.attr(id, "href"))
-            && let Ok(base) = self.doc.url().join(href.trim())
+            && let Ok(base) = self.doc.url().join(href)
             && !matches!(base.scheme(), "data" | "javascript")
         {
             self.doc.set_base_url(base);

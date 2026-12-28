@@ -16,10 +16,12 @@ unicode-width.workspace = true
 unicode-segmentation.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# Win32_System_Diagnostics_Debug: no window of the system's about a drive without a disc (found.rs)
 # Win32_System_Time: the local offset for the logs' stamps (stamp.rs)
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Time"] }
+# Win32_NetworkManagement_WNet: the system's own list of shares and its own sign-in for one (shares.rs)
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_WNet", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Registry", "Win32_System_Time"] }
 
-# the local offset for the logs' stamps on Unix (localtime_r's tm_gmtoff; stamp.rs): winit, wgpu and arboard use libc
-# too
+# the local offset for the logs' stamps on Unix (localtime_r's tm_gmtoff; stamp.rs), and how full a drive is
+# (found.rs): winit, wgpu and arboard use libc too
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

@@ -1,6 +1,6 @@
 //! Vertical block flow and its contributions to physical box sizing.
 
-use lhtml_css::properties::{Float, TextAlign};
+use lhtml_css::properties::{Float, TextAlign, VerticalAlign};
 use lhtml_css::transform::{TransformFunction, TransformOrigin};
 
 use super::*;
@@ -9,7 +9,7 @@ use crate::fragment::{LineFragment, TextFragment};
 
 pub(crate) enum InlineSize {
     Shrink(f32),
-    Fill(Direction),
+    Fill(Direction, Option<f32>),
     Legend(Direction),
     Item {
         margin_basis: f32,
@@ -79,8 +79,7 @@ fn ignored_column(item: &Fragment) -> bool {
 }
 
 impl ClampPoints {
-    /// [`ClampPoints::visit`] along the columns of `parent`. Margins never collapse there, so each
-    /// frame counts its own as part of its end edge. `room` is the width of a box whose columns
+    /// [`ClampPoints::visit`] along the columns of `parent`. `room` is the width of a box whose columns
     /// already stand from its right, and `basis` that of percentages.
     fn visit_columns(
         &mut self,
@@ -142,6 +141,48 @@ fn block_reversed(mode: WritingMode) -> bool {
     matches!(mode, WritingMode::VerticalRl | WritingMode::SidewaysRl)
 }
 
+fn column_margins(edges: Edges, reversed: bool) -> CollapsedBlockMargins {
+    let (start, end) = if reversed {
+        (edges.right, edges.left)
+    } else {
+        (edges.left, edges.right)
+    };
+    CollapsedBlockMargins {
+        start: CollapsedMargin::new(start),
+        end: CollapsedMargin::new(end),
+        collapsed_through: false,
+    }
+}
+
+// CSS 2 §10.3.3 and Writing Modes §7.2. Auto margins take positive
+// space first. A deficit goes to the inline-end margin so the box
+// starts at the initial scroll position even when both margins are auto.
+fn distribute_inline_space(
+    style: &ComputedValues,
+    direction: Direction,
+    legend: bool,
+    free: f32,
+    margin: &mut Edges,
+) -> f32 {
+    let free = if legend { free.max(0.) } else { free };
+    let fraction = match (style.margin_top.is_auto(), style.margin_bottom.is_auto()) {
+        _ if free < 0. => f32::from(direction == Direction::Rtl),
+        (true, true) => 0.5,
+        (true, false) => 1.,
+        (false, true) => 0.,
+        (false, false) => match (legend, style.text_align) {
+            (true, TextAlign::Left) => 0.,
+            (true, TextAlign::Center) => 0.5,
+            (true, TextAlign::Right) => 1.,
+            _ => f32::from(direction == Direction::Rtl),
+        },
+    };
+    let before = free * fraction;
+    margin.top += before;
+    margin.bottom += free - before;
+    before
+}
+
 // CSS 2.2 §9.5.1. A later float cannot start before an earlier one.
 // Keep the visible edges on each side in decreasing block-end order.
 // A new edge hides any shorter ones behind it, so each edge is pushed
@@ -150,14 +191,171 @@ fn block_reversed(mode: WritingMode) -> bool {
 struct ColumnFloats {
     sides: [Vec<Exclusion>; 2],
     cursor: f32,
+    last: Option<OpenColumn>,
 }
 
 struct Exclusion {
     end: f32,
     occupied: f32,
+    index: usize,
+}
+
+// CSS 2.2 §9.5.1, rules 6 and 8. A float following a run of
+// inlines can rise to the last line that still has room. Measure
+// the remaining space once, even for many consecutive floats.
+struct OpenColumn {
+    index: usize,
+    start: f32,
+    free: f32,
+    align: f32,
+}
+
+impl OpenColumn {
+    fn new(b: &BoxFragment, index: usize, reversed: bool) -> Option<Self> {
+        if b.kind != FragmentKind::AnonymousBlock {
+            return None;
+        }
+        let Fragment::Line(line) = b.children.last()? else {
+            return None;
+        };
+        if line.forced_break {
+            return None;
+        }
+        let start = if reversed {
+            b.content.width - line.rect.right()
+        } else {
+            line.rect.x
+        };
+        let rtl = line.direction == Direction::Rtl;
+        let align = match b.style.last_line_alignment() {
+            TextAlign::Center => 0.5,
+            TextAlign::Right => 1.,
+            TextAlign::End if !rtl => 1.,
+            TextAlign::Start | TextAlign::Justify if rtl => 1.,
+            _ => 0.,
+        };
+        let mut low = line.rect.height;
+        let mut high = 0_f32;
+        let mut trailing = true;
+        for child in line.children.iter().rev() {
+            let (mut a, mut z, text) = match child {
+                Fragment::Box(item) if item.style.position.is_absolute() => continue,
+                // A sideways run has its advance along its unrotated x
+                // axis. An upright text fragment still has logical axes.
+                Fragment::Box(item) => {
+                    if item.kind == FragmentKind::AnonymousBlock
+                        && let [Fragment::Text(t)] = item.children.as_slice()
+                    {
+                        (item.content.y, item.content.y + item.content.width, Some(t))
+                    } else {
+                        trailing &= item.kind == FragmentKind::Inline;
+                        (item.margin_box().y, item.margin_box().bottom(), None)
+                    }
+                }
+                Fragment::Text(t) => (t.rect.x, t.rect.right(), Some(t)),
+                Fragment::Line(_) => continue,
+            };
+            // CSS Text 3 §4.1.2. The source still includes collapsed
+            // spaces at line end, but alignment excludes their advances.
+            if let Some(t) = text {
+                if trailing && crate::box_tree::collapses_spaces(t.style.white_space) {
+                    let end = t.text.trim_end_matches(' ').len();
+                    if end == 0 {
+                        continue;
+                    }
+                    if end < t.text.len() {
+                        let trim: f32 = t
+                            .glyphs
+                            .iter()
+                            .filter(|g| g.cluster as usize >= end)
+                            .map(|g| g.advance)
+                            .sum();
+                        if rtl ^ (b.style.writing_mode == WritingMode::SidewaysLr) {
+                            a += trim;
+                        } else {
+                            z -= trim;
+                        }
+                    }
+                }
+                trailing = false;
+            }
+            low = low.min(a);
+            high = high.max(z);
+        }
+        let align = if b.style.writing_mode == WritingMode::SidewaysLr {
+            1. - align
+        } else {
+            align
+        };
+        let free = match align {
+            0. => line.rect.height - high,
+            1. => low,
+            _ => 2. * low.min(line.rect.height - high),
+        };
+        Some(Self {
+            index,
+            start: b.content.x + start,
+            free,
+            align,
+        })
+    }
+
+    fn shorten(&mut self, children: &mut [Fragment], size: Rect, bottom: bool) {
+        if size.width <= 0. {
+            return;
+        }
+        let Fragment::Box(b) = &mut children[self.index] else {
+            return;
+        };
+        if let Some(Fragment::Line(line)) = Arc::make_mut(&mut b.children).last_mut() {
+            self.free -= size.height;
+            line.rect.y += (f32::from(!bottom) - self.align) * size.height;
+            line.rect.height -= size.height;
+        }
+    }
 }
 
 impl ColumnFloats {
+    fn expire(&mut self, start: f32) {
+        for edges in &mut self.sides {
+            while edges.last().is_some_and(|edge| edge.end <= start) {
+                edges.pop();
+            }
+        }
+    }
+
+    // Writing Modes 4 §§6.2, 7. The inline formatter sees logical
+    // left/right exclusions. Supply the two exposed edges at the
+    // start of the anonymous block, without rescanning earlier siblings.
+    fn line_context(
+        &mut self,
+        children: &[Fragment],
+        start: f32,
+        mode: WritingMode,
+        height: f32,
+    ) -> crate::float::Floats {
+        self.expire(start);
+        let mut floats = crate::float::Floats::default();
+        for edge in self.sides.iter().filter_map(|s| s.last()) {
+            if let Fragment::Box(b) = &children[edge.index] {
+                let mut logical = b.clone();
+                transpose_box(&mut logical);
+                if block_reversed(mode) {
+                    std::mem::swap(&mut logical.margin.top, &mut logical.margin.bottom);
+                }
+                if mode == WritingMode::SidewaysLr {
+                    logical.content.x = height - logical.content.right();
+                    std::mem::swap(&mut logical.margin.left, &mut logical.margin.right);
+                    std::mem::swap(&mut logical.padding.left, &mut logical.padding.right);
+                    std::mem::swap(&mut logical.border.left, &mut logical.border.right);
+                }
+                logical.content.y -= start;
+                floats.record(&logical);
+            }
+        }
+        floats
+    }
+
     fn clearance(&self, clear: Clear) -> f32 {
         let end = |side: usize| self.sides[side].first().map_or(0., |edge| edge.end);
         match clear {
@@ -168,16 +366,30 @@ impl ColumnFloats {
         }
     }
 
-    fn place(&mut self, f: &mut BoxFragment, mode: WritingMode, height: f32, advance: f32) -> f32 {
+    fn place(
+        &mut self,
+        f: &mut BoxFragment,
+        mode: WritingMode,
+        height: f32,
+        advance: f32,
+        children: &mut [Fragment],
+    ) -> f32 {
         let size = f.margin_box();
         let side = usize::from(f.style.float == Float::Right);
-        self.cursor = self.cursor.max(advance).max(self.clearance(f.style.clear));
+        let bottom = (side == 1) ^ (mode == WritingMode::SidewaysLr);
+        let floor = self.cursor.max(self.clearance(f.style.clear));
+        self.cursor = if let Some(line) = &mut self.last
+            && line.start >= floor
+            && size.height <= line.free
+        {
+            line.shorten(children, size, bottom);
+            line.start
+        } else {
+            self.last = None;
+            floor.max(advance)
+        };
         loop {
-            for edges in &mut self.sides {
-                while edges.last().is_some_and(|edge| edge.end <= self.cursor) {
-                    edges.pop();
-                }
-            }
+            self.expire(self.cursor);
             let occupied = self
                 .sides
                 .each_ref()
@@ -192,7 +404,6 @@ impl ColumnFloats {
                 // Writing Modes 4 §6.2: float sides are line-relative in
                 // the containing block. Only sideways-lr has line-left below.
                 let extent = occupied[side] + size.height;
-                let bottom = (side == 1) ^ (mode == WritingMode::SidewaysLr);
                 f.content.y += if bottom { height - extent } else { occupied[side] };
                 let end = self.cursor + size.width;
                 if end > self.cursor && size.height >= 0. {
@@ -200,7 +411,11 @@ impl ColumnFloats {
                     while edges.last().is_some_and(|edge| edge.end <= end) {
                         edges.pop();
                     }
-                    edges.push(Exclusion { end, occupied: extent });
+                    edges.push(Exclusion {
+                        end,
+                        occupied: extent,
+                        index: children.len(),
+                    });
                 }
                 return self.cursor;
             }
@@ -259,8 +474,10 @@ impl GridAxes {
             if self.reversed() {
                 std::mem::swap(&mut s.margin_top, &mut s.margin_bottom);
             }
+            s.aspect_ratio = s.aspect_ratio.filter(|r| r.ratio.is_finite() && r.ratio > 0.);
             if let Some(ratio) = &mut s.aspect_ratio {
-                ratio.ratio = ratio.ratio.recip();
+                // Even a positive finite ratio can overflow when the axes swap.
+                ratio.ratio = ratio.ratio.recip().min(f32::MAX);
             }
         }
         style
@@ -280,16 +497,16 @@ impl GridAxes {
     }
 
     pub fn place(self, fragment: &mut BoxFragment, width: f32) {
+        if !self.vertical() {
+            return;
+        }
         if self.reversed() {
             fragment.content.y = width - fragment.content.bottom();
             for edges in [&mut fragment.margin, &mut fragment.border, &mut fragment.padding] {
                 std::mem::swap(&mut edges.top, &mut edges.bottom);
             }
         }
-        fragment.content = transpose(fragment.content);
-        fragment.margin = transpose_edges(fragment.margin);
-        fragment.border = transpose_edges(fragment.border);
-        fragment.padding = transpose_edges(fragment.padding);
+        transpose_box(fragment);
     }
 }
 
@@ -381,7 +598,7 @@ fn transpose(rect: Rect) -> Rect {
     Rect::new(rect.y, rect.x, rect.height, rect.width)
 }
 
-fn transpose_edges(e: Edges) -> Edges {
+pub(crate) fn transpose_edges(e: Edges) -> Edges {
     Edges {
         top: e.left,
         right: e.bottom,
@@ -400,12 +617,25 @@ pub(super) fn transpose_box(b: &mut BoxFragment) {
 pub(crate) fn column_baseline(line: &LineFragment, alphabetic: bool) -> f32 {
     if alphabetic {
         for child in &line.children {
-            if let Fragment::Box(run) = child
-                && run.node.is_none()
-                && let [TransformFunction::Matrix(matrix)] = run.style.transform.as_slice()
-                && let [Fragment::Text(text)] = run.children.as_slice()
+            let Fragment::Box(b) = child else { continue };
+            // CSS Align 3 §9.1: an atomic inline can supply the line's
+            // alphabetic baseline even when there is no direct text run.
+            let baseline = if b.node.is_none()
+                && let [TransformFunction::Matrix(matrix)] = b.style.transform.as_slice()
+                && let [Fragment::Text(text)] = b.children.as_slice()
             {
-                return line.rect.x + matrix[0][3] as f32 + matrix[0][1] as f32 * text.baseline;
+                line.rect.x + matrix[0][3] as f32 + matrix[0][1] as f32 * text.baseline
+            } else if b.kind == FragmentKind::InlineBlock
+                && b.style.vertical_align == VerticalAlign::Baseline
+                && !b.style.overflow_x.clips()
+                && let Some(x) = crate::inline::column_baseline(b, false, true)
+            {
+                line.rect.x + b.content.x + x
+            } else {
+                continue;
+            };
+            if baseline.is_finite() {
+                return baseline;
             }
         }
     }
@@ -508,15 +738,43 @@ impl Layout<'_> {
             sizes
         } else if b.children.iter().all(|&c| self.tree.get(c).block_level) {
             let mut widest = (0_f32, 0_f32);
+            let mut floats = 0_f32;
+            // Flexbox §§9.9.1–2. In a vertical row the inline axis
+            // runs along the items. A column needs only the widest one.
+            let row = uses_flex_layout(&b.style) && b.style.flex_direction.row();
+            let mut gap = 0.;
             for &child in &b.children {
-                let style = &self.tree.get(child).style;
+                let child_box = self.tree.get(child);
+                let style = &child_box.style;
                 if style.position.is_absolute() {
                     continue;
                 }
                 let spans = columns && style.column_span == lhtml_css::properties::ColumnSpan::All;
+                let is_float = child_box.is_float();
+                // CSS 2 §10.3.5 and Writing Modes 3 §7.1: for preferred
+                // inline size, consecutive floats can share a column.
+                // Minimum sizing can put each float in its own column.
+                if !is_float || style.clear != Clear::None {
+                    floats = 0.;
+                }
                 let (min, max) = self.vertical_intrinsic_inline(child);
+                if row {
+                    if style.visibility != lhtml_css::properties::Visibility::Collapse {
+                        if b.style.used_flex_wrap() == lhtml_css::properties::FlexWrap::Nowrap {
+                            widest.0 += gap + min;
+                        } else {
+                            widest.0 = widest.0.max(min);
+                        }
+                        widest.1 += gap + max;
+                        gap = flex::axis_gaps(&b.style, None, None).0;
+                    }
+                    continue;
+                }
+                if is_float {
+                    floats += max;
+                }
                 let size = if spans { &mut spanned } else { &mut widest };
-                *size = (size.0.max(min), size.1.max(max));
+                *size = (size.0.max(min), size.1.max(max).max(floats));
             }
             widest
         } else {
@@ -536,10 +794,36 @@ impl Layout<'_> {
     }
 
     pub(crate) fn vertical_box(&mut self, id: BoxId, cb: ContainingBlock, sizing: InlineSize) -> BoxFragment {
+        self.vertical_block(id, cb, sizing, false, cb.width).0
+    }
+
+    fn vertical_block(
+        &mut self,
+        id: BoxId,
+        cb: ContainingBlock,
+        sizing: InlineSize,
+        adjoining: bool,
+        fallback: f32,
+    ) -> (BoxFragment, CollapsedBlockMargins) {
         let tree = self.tree;
         let b = tree.get(id);
         let style = &b.style;
         let grid = vertical_grid(b);
+        // Writing Modes 4 §§7.2, 8. On an explicitly vertical page
+        // the initial containing block already shares the root's axes.
+        // Fill its inline dimension and start at its block-start edge.
+        // Leave changes of principal writing mode to body propagation.
+        let page = tree.root() == Some(id)
+            && matches!(sizing, InlineSize::Shrink(_))
+            && !b.is_float()
+            && tree
+                .body()
+                .is_none_or(|body| tree.get(body).style.writing_mode == style.writing_mode);
+        let sizing = if page {
+            InlineSize::Fill(GridAxes(style.writing_mode).direction(style.direction), Some(cb.width))
+        } else {
+            sizing
+        };
         let use_ratio = grid || matches!(sizing, InlineSize::Item { .. });
         let inline_basis = cb.height.unwrap_or(self.viewport_height);
         let (percent_basis, block_basis, forced_width, forced_height) = match sizing {
@@ -550,6 +834,7 @@ impl Layout<'_> {
                 height,
             } => (margin_basis, block_basis, width, height),
             InlineSize::Shrink(margin_basis) => (margin_basis, Some(cb.width), None, None),
+            InlineSize::Fill(_, block_basis) => (inline_basis, block_basis, None, None),
             _ => (inline_basis, Some(cb.width), None, None),
         };
         let (mut padding, border) = match sizing {
@@ -565,7 +850,15 @@ impl Layout<'_> {
             InlineSize::Positioned { available, .. } => available,
             _ => inline_basis - inline_edges - margin.vertical(),
         };
-        let (specified, mut min, mut max) = self.vertical_inline_limits(id, cb.height, inline_edges, available);
+        // Writing Modes 4 §7.3.1. An orthogonal flow with indefinite
+        // available inline size uses the initial containing block in
+        // that axis, including for percentage inline sizes and limits.
+        let basis = if matches!(sizing, InlineSize::Shrink(_)) {
+            Some(inline_basis)
+        } else {
+            cb.height
+        };
+        let (specified, mut min, mut max) = self.vertical_inline_limits(id, basis, inline_edges, available);
         let subgridded = self.subgridded_sizes(id);
         if subgridded.1 {
             (min, max) = (0., f32::INFINITY);
@@ -583,7 +876,7 @@ impl Layout<'_> {
                 .unwrap_or_else(|| {
                     if matches!(
                         sizing,
-                        InlineSize::Fill(_)
+                        InlineSize::Fill(..)
                             | InlineSize::Positioned {
                                 stretch_inline: true,
                                 ..
@@ -596,6 +889,11 @@ impl Layout<'_> {
                             ComputedLengthOrAuto::Intrinsic(keyword) => {
                                 self.vertical_inline_keyword(id, keyword, available)
                             }
+                            ComputedLengthOrAuto::FitContent(limit) => {
+                                let room = resolve_size(ComputedLengthOrAuto::Length(limit), basis)
+                                    .map_or(available, |size| size - inline_edges - margin.vertical());
+                                self.vertical_inline_keyword(id, IntrinsicWidth::FitContent, room)
+                            }
                             _ => self.vertical_inline_keyword(id, IntrinsicWidth::FitContent, available),
                         }
                     }
@@ -603,23 +901,9 @@ impl Layout<'_> {
             min,
             max,
         );
-        if let InlineSize::Fill(direction) | InlineSize::Legend(direction) = sizing {
-            let free = (available - height).max(0.);
-            let top_auto = style.margin_top.is_auto();
-            let bottom_auto = style.margin_bottom.is_auto();
-            let fraction = match (top_auto, bottom_auto) {
-                (true, true) => 0.5,
-                (true, false) => 1.,
-                (false, true) => 0.,
-                (false, false) => match (&sizing, style.text_align) {
-                    (InlineSize::Legend(_), TextAlign::Left) => 0.,
-                    (InlineSize::Legend(_), TextAlign::Center) => 0.5,
-                    (InlineSize::Legend(_), TextAlign::Right) => 1.,
-                    _ => f32::from(direction == Direction::Rtl),
-                },
-            };
-            margin.top += free * fraction;
-            margin.bottom += free * (1. - fraction);
+        if let InlineSize::Fill(direction, _) | InlineSize::Legend(direction) = sizing {
+            let legend = matches!(sizing, InlineSize::Legend(_));
+            distribute_inline_space(style, direction, legend, available - height, &mut margin);
         }
 
         let specified_width = specified_width
@@ -688,32 +972,88 @@ impl Layout<'_> {
         let axes = GridAxes(style.writing_mode);
         let spanning = self.spanning;
         // Floats, items and positioned boxes keep their spanners too.
-        let in_flow = matches!(sizing, InlineSize::Fill(_) | InlineSize::Legend(_));
+        let in_flow = matches!(sizing, InlineSize::Fill(..) | InlineSize::Legend(_));
         if !in_flow || independent(style) || columns::holds_spanners(style) {
             self.spanning = None;
         }
-        let (mut children, natural) = if grid {
+        let start_padding = if reversed { padding.right } else { padding.left };
+        let collapse_start = adjoining && start_border + start_padding == 0.;
+        let (flow, float_end) = if grid {
             let flow = self.grid_in_axes(id, b, content_cb, axes, (padding, border));
-            (flow.children, flow.content_height)
+            (flow, 0.)
         } else {
             let lay = |layout: &mut Self| {
                 if multicol::is_multicol(style) {
-                    layout.vertical_multicol(id, content_cb, legend, max.max(min) - reserve)
+                    let (children, content_height) =
+                        layout.vertical_multicol(id, content_cb, legend, max.max(min) - reserve);
+                    (
+                        Flow {
+                            children,
+                            content_height,
+                            margins: Default::default(),
+                            flex_baselines: [None; 2],
+                        },
+                        0.,
+                    )
                 } else {
-                    layout.vertical_contents(id, content_cb, legend)
+                    // Writing Modes 4 §7.3.1. Only the immediate parent's
+                    // maximum and a scroll container's content constraint
+                    // limit the fallback. Earlier siblings consume none of it.
+                    let limit = max.max(min);
+                    let descendants = if style.is_scroll_container() {
+                        fallback.min(content_width.unwrap_or(limit))
+                    } else {
+                        fallback
+                    };
+                    layout.vertical_flow(id, content_cb, legend, collapse_start, descendants, fallback.min(limit))
                 }
             };
             if auto_clamp(style) {
                 let limit = clamp(specified_width.unwrap_or(f32::INFINITY), min, max) - reserve;
-                self.auto_clamped(id, limit, lay, |(items, _), points| {
-                    points.visit_columns(items, style, &mut Vec::new(), None, content_width.unwrap_or(0.));
+                self.auto_clamped(id, limit, lay, |(flow, _), points| {
+                    points.visit_columns(
+                        &flow.children,
+                        style,
+                        &mut Vec::new(),
+                        None,
+                        content_width.unwrap_or(0.),
+                    );
                 })
             } else {
                 lay(self)
             }
         };
         self.spanning = spanning;
+        // Writing Modes 4 §7 and CSS 2.2 §8.3.1. Adjoining margins
+        // collapse along the block axis. An unseparated first margin
+        // escapes at block-start, the last only through an auto block
+        // size. Keep the signed extrema until the entire chain is known.
+        let mut margins = column_margins(margin, reversed);
+        if collapse_start {
+            margins.start.adjoin(flow.margins.start);
+        }
+        let end_edges = if reversed {
+            padding.left + border.left
+        } else {
+            padding.right + border.right
+        };
+        let mut natural = flow.content_height;
+        if adjoining && end_edges == 0. && specified_width.is_none() {
+            if min <= 0. || natural.min(max) >= min {
+                margins.end.adjoin(flow.margins.end);
+            }
+        } else {
+            natural += flow.margins.end.solve();
+        }
+        let natural = natural.max(float_end);
         let width = content_width.unwrap_or_else(|| (clamp(natural + reserve, min, max) - reserve).max(0.));
+        margins.collapsed_through = adjoining
+            && flow.margins.collapsed_through
+            && block_edges == 0.
+            && min == 0.
+            && specified_width.unwrap_or(0.) == 0.
+            && width == 0.;
+        let mut children = flow.children;
         if grid {
             for child in &mut children {
                 if let Fragment::Box(fragment) = child {
@@ -752,7 +1092,6 @@ impl Layout<'_> {
             scrollable_overflow: None,
             scroll_offset: (0., 0.),
             scroll_origin: (0., 0.),
-            scroll_thumb: None,
             border_gap: None,
             flex_baselines: [None; 2],
         };
@@ -776,7 +1115,13 @@ impl Layout<'_> {
             Arc::make_mut(&mut fragment.children).insert(0, Fragment::Box(l));
         }
         wrap_fieldset_content(&mut fragment);
-        fragment
+        // The outer block placement starts from the right for RTL.
+        // Align the page with its block direction instead.
+        if page && reversed != (style.direction == Direction::Rtl) {
+            let spare = cb.width - fragment.margin_box().width;
+            fragment.content.x += if reversed { spare } else { -spare };
+        }
+        (fragment, margins)
     }
 
     /// The columns of a block container, or its blocks side by side, by their distance from the
@@ -788,6 +1133,22 @@ impl Layout<'_> {
         cb: ContainingBlock,
         legend: Option<BoxId>,
     ) -> (Vec<Fragment>, f32) {
+        let (flow, floats) = self.vertical_flow(id, cb, legend, false, 0., 0.);
+        (
+            flow.children,
+            (flow.content_height + flow.margins.end.solve()).max(floats),
+        )
+    }
+
+    fn vertical_flow(
+        &mut self,
+        id: BoxId,
+        cb: ContainingBlock,
+        legend: Option<BoxId>,
+        collapse_start: bool,
+        fallback: f32,
+        available: f32,
+    ) -> (Flow, f32) {
         let b = self.tree.get(id);
         // Lines count toward the clamp of this box or of an ancestor in the same flow.
         let mut inherited = self.block_clamp.filter(|c| c.target == id);
@@ -805,7 +1166,15 @@ impl Layout<'_> {
                 .or(inherited);
             let last = clamp.and_then(|_| b.children.iter().rposition(|&c| has_clamp_content(self.tree, c)));
             let mut children = Vec::new();
-            let mut advance = 0.;
+            let mut placement = Placement {
+                collapses_with_parent_start: collapse_start,
+                start: Default::default(),
+                current: Default::default(),
+                current_has_clearance: false,
+                position: 0.,
+                parent_margin: 0.,
+                first_local_float: 0,
+            };
             let mut floats = ColumnFloats::default();
             let reversed = block_reversed(b.style.writing_mode);
             for (index, &child) in b.children.iter().enumerate() {
@@ -820,6 +1189,7 @@ impl Layout<'_> {
                     break;
                 }
                 let next = self.tree.get(child);
+                let advance = placement.position + placement.current.solve();
                 if next.style.position.is_absolute() {
                     children.push(Fragment::Box(self.placeholder(child, advance, 0.)));
                     continue;
@@ -829,7 +1199,16 @@ impl Layout<'_> {
                     .filter(|_| next.style.column_span == lhtml_css::properties::ColumnSpan::All && !next.is_float());
                 let around = spanning.unwrap_or(cb);
                 let physical_cb = ContainingBlock {
-                    width: around.height.unwrap_or(0.),
+                    // Writing Modes 4 §7.3.1: carry the page width through
+                    // parallel auto widths. Only an orthogonal child can use
+                    // that fallback. A definite zero remains zero.
+                    width: around
+                        .height
+                        .unwrap_or(if next.style.writing_mode == WritingMode::HorizontalTb {
+                            available
+                        } else {
+                            0.
+                        }),
                     height: Some(around.width),
                 };
                 let saved = self.block_clamp.take();
@@ -840,13 +1219,63 @@ impl Layout<'_> {
                         follows: state.follows || last > Some(index),
                         ..state
                     });
+                let mut collapsed = None;
                 let mut f = if !next.is_float() && flow_box(self.tree, next) {
                     let sizing = if next.style.display == Display::Table {
                         InlineSize::Legend(b.style.direction)
                     } else {
-                        InlineSize::Fill(b.style.direction)
+                        // CSS Sizing 3 §5.2.1. A cyclic block-axis
+                        // percentage resolves as auto. Preserve an
+                        // indefinite basis instead of making it zero.
+                        InlineSize::Fill(
+                            GridAxes(b.style.writing_mode).direction(b.style.direction),
+                            around.height,
+                        )
                     };
-                    self.vertical_box(child, physical_cb, sizing)
+                    let shared = joins(&b.style, &next.style);
+                    let outer = matches!(next.kind, BoxKind::AnonymousBlock).then(|| {
+                        std::mem::replace(
+                            &mut self.floats,
+                            floats.line_context(&children, advance, b.style.writing_mode, cb.width),
+                        )
+                    });
+                    let (fragment, margins) = self.vertical_block(child, physical_cb, sizing, shared, fallback);
+                    if let Some(outer) = outer {
+                        self.floats = outer;
+                    }
+                    if shared {
+                        collapsed = Some(margins);
+                    }
+                    fragment
+                } else if !next.is_float()
+                    && uses_flex_layout(&next.style)
+                    && next.style.writing_mode != WritingMode::HorizontalTb
+                {
+                    // Writing Modes 4 §7.2. The parent's used inline
+                    // size is available even after shrink-to-fit. Leave
+                    // the child's block extent content-sized instead of
+                    // filling the still indefinite physical width.
+                    let t = &next.style;
+                    let height = t.height.is_auto().then(|| {
+                        let (p, e) = self.table_edges(child, around.width);
+                        let edges = p.vertical() + e.vertical();
+                        let available = around.width - edges - margins_auto_zero(t, around.width).vertical();
+                        let (_, min, max) = self.vertical_inline_limits(child, Some(around.width), edges, available);
+                        super::clamp(available.max(0.), min, max)
+                    });
+                    let mut fragment = self.sized_atomic_with_margin_basis(
+                        child,
+                        physical_cb,
+                        None,
+                        height,
+                        HeightBasis::Normal,
+                        around.width,
+                    );
+                    fragment.kind = FragmentKind::Block;
+                    let free = around.width - fragment.margin_box().height;
+                    let direction = GridAxes(b.style.writing_mode).direction(b.style.direction);
+                    fragment.content.y += distribute_inline_space(t, direction, false, free, &mut fragment.margin);
+                    fragment
                 } else if next.is_float() || next.style.writing_mode == WritingMode::HorizontalTb {
                     // Floats shrink to fit. Their percentage edges, like
                     // those of orthogonal blocks, use the parent's inline size.
@@ -887,21 +1316,25 @@ impl Layout<'_> {
                     fragment
                 };
                 let nested = std::mem::replace(&mut self.block_clamp, saved);
-                let start = if reversed { f.margin.right } else { f.margin.left };
-                let bounds = f.border_box();
-                let offset = if next.is_float() {
-                    floats.place(&mut f, b.style.writing_mode, cb.width, advance)
+                let margins = collapsed.unwrap_or_else(|| column_margins(f.margin, reversed));
+                f.content.x -= f.border_box().x;
+                if next.is_float() {
+                    let offset = floats.place(&mut f, b.style.writing_mode, cb.width, advance, &mut children);
+                    f.content.x += offset + margins.start.solve();
                 } else {
                     let clear = if spanning.is_some() {
                         Clear::Both
                     } else {
                         next.style.clear
                     };
-                    let offset = advance.max(floats.clearance(clear));
-                    advance = offset + f.margin.horizontal() + bounds.width;
-                    offset
-                };
-                f.content.x += offset + start - bounds.x;
+                    // Placement works in logical coordinates. The children
+                    // stay local to their box, including in a reversed flow.
+                    placement.clear_to(floats.clearance(clear), margins.start);
+                    transpose_box(&mut f);
+                    placement.place_block(&mut f, margins);
+                    transpose_box(&mut f);
+                    floats.last = OpenColumn::new(&f, children.len(), reversed);
+                }
                 let f = Fragment::Box(f);
                 if let Some(state) = &mut clamp {
                     let before = state.remaining;
@@ -918,13 +1351,15 @@ impl Layout<'_> {
             if inherited.is_some() {
                 self.block_clamp = clamp;
             }
-            (children, advance.max(floats.clearance(Clear::Both)))
+            (placement.finish(children), floats.clearance(Clear::Both))
         } else {
-            let saved_floats = std::mem::take(&mut self.floats);
+            let saved_floats = (!matches!(b.kind, BoxKind::AnonymousBlock)).then(|| std::mem::take(&mut self.floats));
             let saved_axis = std::mem::replace(&mut self.vertical_line, true);
             let mut lines = self.inline_content(id, cb);
             self.vertical_line = saved_axis;
-            self.floats = saved_floats;
+            if let Some(outer) = saved_floats {
+                self.floats = outer;
+            }
             if let Some(state) = &mut inherited {
                 self.clamp_columns(&mut lines, state, cb.width, &b.style);
                 self.block_clamp = inherited;
@@ -949,7 +1384,15 @@ impl Layout<'_> {
                     Fragment::Line(column)
                 })
                 .collect();
-            (lines, width)
+            (
+                Flow {
+                    children: lines,
+                    content_height: width,
+                    margins: Default::default(),
+                    flex_baselines: [None; 2],
+                },
+                0.,
+            )
         }
     }
 
@@ -993,9 +1436,19 @@ impl Layout<'_> {
                     transpose_box(&mut b);
                     if sideways_left {
                         b.content.y = line.rect.height - b.content.bottom();
+                        // Undo the inline axis reversal in inline_box_edges.
+                        // Atomic boxes already carry physical top and bottom.
+                        if b.kind == FragmentKind::Inline {
+                            for edge in [&mut b.margin, &mut b.border, &mut b.padding] {
+                                std::mem::swap(&mut edge.top, &mut edge.bottom);
+                            }
+                        }
                     }
                     if reversed {
-                        let bounds = b.border_box();
+                        // CSS Writing Modes 3 §7.1: reflect the inline item's
+                        // position in the line, keeping its physical margins
+                        // on their specified sides of the border box.
+                        let bounds = b.margin_box();
                         b.content.x += line.rect.width - bounds.right() - bounds.x;
                     }
                     Fragment::Box(b)
@@ -1081,7 +1534,6 @@ fn sideways_run(mut t: TextFragment, column: Rect, reversed: bool, sideways_left
         scrollable_overflow: None,
         scroll_offset: (0., 0.),
         scroll_origin: (0., 0.),
-        scroll_thumb: None,
         border_gap: None,
         flex_baselines: [None; 2],
     }

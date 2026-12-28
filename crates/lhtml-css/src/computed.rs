@@ -109,6 +109,17 @@ const KINDS: &[(LonghandId, Kind)] = {
         (L::OverflowY, Word(|s| word(s.overflow_y))),
         (L::OverflowClipMargin, Own(overflow_clip_margin)),
         (L::ScrollbarWidth, Word(|s| word(s.scrollbar_width))),
+        (
+            L::ScrollbarColor,
+            Own(|s, out| match s.scrollbar_color {
+                None => out.push_str("auto"),
+                Some([thumb, track]) => {
+                    color(s.resolve_color(thumb), out);
+                    out.push(' ');
+                    color(s.resolve_color(track), out);
+                }
+            }),
+        ),
         (L::ScrollMarkerGroup, Word(|s| word(s.scroll_marker_group))),
         (L::BreakBefore, Word(|s| word(s.break_before))),
         (L::BreakAfter, Word(|s| word(s.break_after))),
@@ -297,6 +308,7 @@ const KINDS: &[(LonghandId, Kind)] = {
             Word(|s| if s.caption_bottom { "bottom" } else { "top" }),
         ),
         (L::BorderSpacing, Own(border_spacing)),
+        (L::ColorScheme, Own(color_scheme)),
         (L::TextFillColor, Color(|s| s.text_fill_color)),
         (L::Color, Color(|s| crate::values::Color::Rgba(s.color))),
         (L::BackgroundColor, Color(|s| s.background_color)),
@@ -304,8 +316,11 @@ const KINDS: &[(LonghandId, Kind)] = {
         (L::TextShadow, Shadows(|s| &s.text_shadow, false)),
         (
             L::ListStyleImage,
-            Images(|s, links, out| match s.list_style_image {
-                Some((index, _)) => image(index, links, out),
+            Images(|s, links, out| match &s.list_style_image {
+                Some((slots, _)) => match slots.first() {
+                    Some(&index) => image(index, links, out),
+                    None => out.push_str("none"),
+                },
                 None => out.push_str("none"),
             }),
         ),
@@ -343,6 +358,10 @@ const KINDS: &[(LonghandId, Kind)] = {
                     })
                 })
             }),
+        ),
+        (
+            L::BackgroundBlendMode,
+            Own(|s, out| layers(&s.background_blend_mode, out, |v, out| out.push_str(word(*v)))),
         ),
         (L::Transform, Own(|s, out| matrix(s.transform_only(0., 0.), out))),
         (
@@ -554,9 +573,12 @@ const KINDS: &[(LonghandId, Kind)] = {
         (
             L::TextIndent,
             Own(|s, out| {
-                length(s.text_indent.0, out);
-                if s.text_indent.1 {
+                length(s.text_indent.amount, out);
+                if s.text_indent.hanging {
                     out.push_str(" hanging");
+                }
+                if s.text_indent.each_line {
+                    out.push_str(" each-line");
                 }
             }),
         ),
@@ -575,6 +597,24 @@ const KINDS: &[(LonghandId, Kind)] = {
             Word(|s| if s.text_wrap_mode { "wrap" } else { "nowrap" }),
         ),
         (L::TextWrapStyle, Word(|_| "auto")),
+        (
+            L::TextFit,
+            Own(|s, out| {
+                let Some(fit) = s.text_fit else {
+                    return out.push_str("none");
+                };
+                out.push_str(if fit.grow { "grow" } else { "shrink" });
+                // The first of the words is what leaving them out means.
+                if fit.lines != FitLines::Consistent {
+                    write!(out, " {}", word(fit.lines)).unwrap();
+                }
+                if let Some(limit) = fit.limit {
+                    out.push(' ');
+                    number(f64::from(limit) * 100., out);
+                    out.push('%');
+                }
+            }),
+        ),
         (L::WhiteSpaceCollapse, Word(|s| word(s.white_space))),
         (
             L::WhiteSpaceTrim,
@@ -619,6 +659,28 @@ const KINDS: &[(LonghandId, Kind)] = {
             L::HyphenateCharacter,
             TextOr(|s| s.hyphenate_character.as_deref(), "auto"),
         ),
+        (
+            L::HyphenateLimitChars,
+            Own(|s, out| {
+                let limits = s.hyphenate_limit_chars;
+                let count = if limits[1] != limits[2] {
+                    3
+                } else if limits[1].is_some() {
+                    2
+                } else {
+                    1
+                };
+                for (i, value) in limits[..count].iter().enumerate() {
+                    if i != 0 {
+                        out.push(' ');
+                    }
+                    match value {
+                        None => out.push_str("auto"),
+                        Some(n) => write!(out, "{n}").unwrap(),
+                    }
+                }
+            }),
+        ),
         (L::Visibility, Word(|s| word(s.visibility))),
         (L::ListStyleType, Word(|s| s.list_style_type.name())),
         (L::ListStylePosition, Word(|s| word(s.list_style_position))),
@@ -636,7 +698,7 @@ const KINDS: &[(LonghandId, Kind)] = {
             }),
         ),
         (L::Clip, Own(clip)),
-        (L::MixBlendMode, Word(|_| "normal")),
+        (L::MixBlendMode, Word(|s| word(s.mix_blend_mode))),
         (L::Filter, Own(|s, out| filters(&s.filter, out))),
         (L::Opacity, Number(|s| s.opacity)),
         (L::Zoom, Number(|s| s.zoom)),
@@ -645,7 +707,20 @@ const KINDS: &[(LonghandId, Kind)] = {
             L::AnimationName,
             List(
                 |s, out| {
+                    let reserved = [
+                        "none",
+                        "default",
+                        "initial",
+                        "inherit",
+                        "unset",
+                        "revert",
+                        "revert-layer",
+                        "revert-rule",
+                    ];
                     listed(&s.animation_name, out, |name, out| match name {
+                        Some(name) if reserved.iter().any(|word| name.eq_ignore_ascii_case(word)) => {
+                            write_string(out, name)
+                        }
                         Some(name) => write_ident(out, name),
                         None => out.push_str("none"),
                     })
@@ -1001,7 +1076,7 @@ fn settled(values: &[ComponentValue], case: bool, colors: bool) -> Vec<Component
                     let value = value.compute(&LengthContext {
                         font_metrics: &metrics,
                         font_size: 0.,
-                        root_font_size: 0.,
+                        root_font: Some(crate::values::RootFont::fallback(0.)),
                         line_height: crate::values::LineUnit::Px(0.),
                         viewport_width: 0.,
                         viewport_height: 0.,
@@ -1258,6 +1333,12 @@ fn image_layers(images: &BackgroundLayers, links: &Links<'_>, out: &mut String) 
     layers(images, out, |layer, out| {
         let gradient = match layer {
             Some(BackgroundSource::Image(index, _)) => return image(*index, links, out),
+            Some(BackgroundSource::Fallbacks { slots, .. }) => {
+                if let Some(&index) = slots.first() {
+                    return image(index, links, out);
+                }
+                return out.push_str("none");
+            }
             Some(BackgroundSource::Gradient(gradient)) => &gradient.written,
             Some(BackgroundSource::ContextGradient(value)) => value,
             None => return out.push_str("none"),
@@ -1440,6 +1521,25 @@ fn border_spacing(s: &Style, out: &mut String) {
     both(s.border_spacing.map(ComputedLength::Px), out);
 }
 
+fn color_scheme(s: &Style, out: &mut String) {
+    let cs = s.color_scheme;
+    if !cs.light && !cs.dark {
+        out.push_str("normal");
+        return;
+    }
+    if cs.light {
+        out.push_str("light");
+        if cs.dark {
+            out.push_str(" dark");
+        }
+    } else if cs.dark {
+        out.push_str("dark");
+    }
+    if cs.only {
+        out.push_str(" only");
+    }
+}
+
 fn font_family(family: &FontFamily, out: &mut String) {
     match family {
         FontFamily::Generic(generic) => out.push_str(match generic {
@@ -1578,7 +1678,12 @@ fn content_items(s: &Style, links: &Links<'_>, out: &mut String) {
     let items = match &s.content {
         None => return out.push_str("normal"),
         Some(Content::Text(text)) => return write_string(out, text),
-        Some(Content::Image((index, _))) => return image(*index, links, out),
+        Some(Content::Image((slots, _))) => {
+            return match slots.first() {
+                Some(&index) => image(index, links, out),
+                None => out.push_str("none"),
+            };
+        }
         Some(Content::Items(items)) => items,
     };
     for (index, item) in items.iter().enumerate() {
@@ -1650,6 +1755,7 @@ fn underline_position(s: &Style) -> &'static str {
 fn text_transform(s: &Style) -> Vec<&'static str> {
     let v = s.text_transform;
     chosen([
+        (v.case == TextCase::MathAuto, "math-auto"),
         (v.case == TextCase::Capitalize, "capitalize"),
         (v.case == TextCase::Uppercase, "uppercase"),
         (v.case == TextCase::Lowercase, "lowercase"),
@@ -2058,6 +2164,13 @@ fn joined(id: ShorthandId, get: &dyn Fn(LonghandId) -> String, said: bool) -> St
                 _ => String::new(),
             }
         }
+        S::TextAlign => match (v[0], v[1]) {
+            ("justify", "justify") => "justify-all".into(),
+            ("match-parent", "match-parent") => "match-parent".into(),
+            ("match-parent", _) => String::new(),
+            (all, "auto") => all.into(),
+            _ => String::new(),
+        },
         S::TextWrap => differing(&["wrap", "auto"], "wrap"),
         S::WhiteSpace => {
             if v[2] != "none" {
@@ -2209,6 +2322,8 @@ fn joined(id: ShorthandId, get: &dyn Fn(LonghandId) -> String, said: bool) -> St
                     (name, "none"),
                 ];
                 // A name that is also a word of another part comes after that part.
+                let keyword = name.to_ascii_lowercase();
+                let name = keyword.as_str();
                 let taken = |part: usize| match part {
                     1 => EASING_WORDS.contains(&name),
                     3 => name == "infinite",
@@ -2378,12 +2493,10 @@ fn commas(value: &str) -> Vec<&str> {
 fn grid_lines(v: &[&str]) -> String {
     // A name stands for both edges, anything else leaves the other `auto`.
     let implied = |start: &str| {
-        let name = !start.starts_with(|c: char| c.is_ascii_digit())
-            && !start.starts_with("span")
-            && !start.contains([' ', '('])
-            && !start
-                .strip_prefix('-')
-                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        let name = matches!(
+            parse_component_values(start).as_slice(),
+            [ComponentValue::Token(Token::Ident(_))]
+        );
         if name { start.to_owned() } else { "auto".to_owned() }
     };
     let mut count = v.len();

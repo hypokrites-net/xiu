@@ -2,7 +2,7 @@
 [package]
 name = "lhtml-css"
 description = "The page renderer's CSS: syntax, selectors, the cascade, the UA style sheet and computed values"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 edition = "2024"
 rust-version = "1.89"
 license.workspace = true

@@ -65,8 +65,19 @@ fn can_host_shadow_tree(element: &Element) -> bool {
         "section",
         "span",
     ];
+    /// The names with a hyphen that HTML's "valid custom element name" leaves out.
+    const RESERVED: &[&str] = &[
+        "annotation-xml",
+        "color-profile",
+        "font-face",
+        "font-face-src",
+        "font-face-uri",
+        "font-face-format",
+        "font-face-name",
+        "missing-glyph",
+    ];
     let name = element.name.local.as_str();
-    element.name.ns == Namespace::Html && (HOSTS.contains(&name) || name.contains('-'))
+    element.name.ns == Namespace::Html && (HOSTS.contains(&name) || (name.contains('-') && !RESERVED.contains(&name)))
 }
 
 /// One document: every node in an arena, the document node first, with what the parser
@@ -330,16 +341,21 @@ impl Document {
         self.children(NodeId::DOCUMENT).find(|&c| self.is_element(c))
     }
 
-    /// The `head` element: the document element's first child that is an HTML `head`.
+    /// The document element if it is an HTML `html` element (HTML's "the html element").
+    fn html_root(&self) -> Option<NodeId> {
+        self.document_element().filter(|&id| self.is_html_element(id, "html"))
+    }
+
+    /// The `head` element: the `html` element's first child that is an HTML `head`.
     pub fn head(&self) -> Option<NodeId> {
-        let html = self.document_element()?;
+        let html = self.html_root()?;
         self.children(html).find(|&c| self.is_html_element(c, "head"))
     }
 
-    /// The body element: the document element's first child that is an HTML `body` or
+    /// The body element: the `html` element's first child that is an HTML `body` or
     /// `frameset` (HTML's "the body element").
     pub fn body(&self) -> Option<NodeId> {
-        let html = self.document_element()?;
+        let html = self.html_root()?;
         self.children(html)
             .find(|&c| self.is_html_element(c, "body") || self.is_html_element(c, "frameset"))
     }
@@ -404,7 +420,20 @@ impl Document {
             }
         }
         for template in templates {
+            let (before, after) = (self.prev_sibling(template), self.next_sibling(template));
             self.detach(template);
+            // The parser put the template in the host, where it kept apart what is one text.
+            if let (Some(before), Some(after)) = (before, after)
+                && let (Some(start), Some(end)) = (self.text(before), self.text(after))
+            {
+                let joined = [start, end].concat();
+                self.set_text(before, joined);
+                self.detach(after);
+            }
+            // The contents are the shadow root's now.
+            if let Some(contents) = self.element_mut(template).and_then(|e| e.template_contents.take()) {
+                self.content_hosts.remove(&contents);
+            }
         }
         self.shadow.roots = roots;
         self.refresh_shadow_trees();
@@ -588,7 +617,13 @@ impl Document {
         {
             return false;
         }
-        let reference = reference.filter(|&r| r != child && self.nodes[r.index()].parent == Some(parent));
+        // Before itself is before what follows it.
+        let reference = if reference == Some(child) {
+            self.next_sibling(child)
+        } else {
+            reference
+        };
+        let reference = reference.filter(|&r| self.nodes[r.index()].parent == Some(parent));
         self.detach(child);
         let (prev, next) = match reference {
             Some(r) => (self.nodes[r.index()].prev_sibling, Some(r)),
@@ -638,6 +673,9 @@ impl Document {
     /// Moves every child of `from` to the end of `to`'s children, in order (the tree
     /// builder's adoption agency and `template` handling).
     pub fn move_children(&mut self, from: NodeId, to: NodeId) {
+        if from == to {
+            return;
+        }
         while let Some(child) = self.nodes[from.index()].first_child {
             if !self.append_child(to, child) {
                 // `to` is inside `from`: leave the rest where it is rather than make a cycle
@@ -650,6 +688,7 @@ impl Document {
     /// (the tree builder's "insert a character").
     pub fn append_text(&mut self, parent: NodeId, text: &str) {
         if let Some(last) = self.nodes[parent.index()].last_child
+            && !self.is_cdata_section(last)
             && let NodeData::Text(existing) = &mut self.nodes[last.index()].data
         {
             existing.push_str(text);
@@ -667,6 +706,7 @@ impl Document {
             return;
         };
         if let Some(prev) = self.nodes[reference.index()].prev_sibling
+            && !self.is_cdata_section(prev)
             && let NodeData::Text(existing) = &mut self.nodes[prev.index()].data
         {
             existing.push_str(text);

@@ -201,27 +201,6 @@ impl PresentationalHints for HtmlPresentationalHints {
                 _ => {}
             }
         }
-        // §15.5.15, §15.5.16: a text field's `size` and a textarea's `cols`.
-        let positive = |name: &str, default: f32| {
-            e.attr(name)
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|v| *v > 0)
-                .map_or(default, |v| v.min(10_000) as f32)
-        };
-        let length = |value: f32, unit: LengthUnit| {
-            LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Length(Length { value, unit }))
-        };
-        if local == "input" && is_text_field(e.attr("type")) {
-            let columns = positive("size", 0.);
-            let columns = if columns == 0. {
-                number_columns(e).unwrap_or(20.)
-            } else {
-                columns
-            };
-            out.push(D::Width(length(columns, LengthUnit::Ch)));
-        } else if local == "textarea" {
-            out.push(D::Width(length(positive("cols", 20.), LengthUnit::Ch)));
-        }
         if matches!(local, "img" | "embed" | "object" | "iframe" | "video") {
             let margin = |attr: &str| {
                 e.attr(attr)
@@ -257,8 +236,11 @@ fn legacy_pixels(input: &str) -> Option<Length> {
     // Check the sign after parsing since negative zero is still zero.
     let sign = usize::from(input.starts_with(['+', '-']));
     let digits = input[sign..].bytes().take_while(u8::is_ascii_digit).count();
-    let value = input[..sign + digits].parse::<i32>().ok()?;
-    (value >= 0).then(|| Length::px(value.min(10_000) as f32))
+    if digits == 0 {
+        return None;
+    }
+    let value = input[sign..sign + digits].parse::<u32>().unwrap_or(u32::MAX);
+    (value == 0 || !input.starts_with('-')).then(|| Length::px(value.min(10_000) as f32))
 }
 
 /// Flat rules get their thickness from the two borders. Inset rules use an
@@ -279,6 +261,12 @@ fn svg_hints(e: &Element, out: &mut Vec<PropertyDeclaration>) {
             });
             out.extend(declarations.into_iter().flatten());
         }
+    }
+    // what `currentColor` is inside a picture
+    if let Some(value) = e.attr("color") {
+        let value = crate::syntax::parse_component_values(value);
+        let color = crate::properties::parse_declaration("color", &value, lhtml_dom::QuirksMode::NoQuirks);
+        out.extend(color.into_iter().flatten());
     }
     let transform = match e.name.local.as_str() {
         "linearGradient" | "radialGradient" => "gradientTransform",
@@ -394,6 +382,27 @@ fn border_hints(width: Length, style: BorderStyle, out: &mut Vec<PropertyDeclara
         D::BorderBottomStyle(style),
         D::BorderLeftStyle(style),
     ]);
+}
+
+/// HTML §15.5. The character count gives a text control its intrinsic
+/// width. Keep CSS width automatic so flex and grid can still stretch it.
+pub(crate) fn text_control_width(e: &Element) -> Option<Length> {
+    let attr = match e.name.local.as_str() {
+        "input" if is_text_field(e.attr("type")) => "size",
+        "textarea" => "cols",
+        _ => return None,
+    };
+    let value = e
+        .attr(attr)
+        .and_then(legacy_pixels)
+        .map(|length| length.value)
+        .filter(|v| *v > 0.)
+        .or_else(|| if attr == "size" { number_columns(e) } else { None })
+        .unwrap_or(20.);
+    Some(Length {
+        value,
+        unit: LengthUnit::Ch,
+    })
 }
 
 /// Reserve enough columns for either bound at the precision of the step grid.
@@ -590,8 +599,11 @@ pub fn parse_legacy_font_size(input: &str) -> Option<FontSize> {
         '-' => (-1, &input[1..]),
         _ => (0, input),
     };
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    let value: i64 = digits.parse().ok()?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let value = rest[..digits].parse().unwrap_or(i64::MAX);
     let size = match sign {
         1 => 3i64.saturating_add(value),
         -1 => 3i64.saturating_sub(value),

@@ -122,17 +122,19 @@ fn a_users_installation_on_the_disk_has_a_shortcut_that_windows_reads() {
     let folders = Folders {
         programs: programs.shown().unwrap(),
         menu: menu.shown().unwrap(),
+        desktop: String::new(),
     };
     let mut registry = FakeRegistry::default();
     let mut user = User {
         folders: folders.clone(),
         programs: &mut programs,
         menu: &mut menu,
+        desktop: None,
         registry: &mut registry,
         own: None,
     };
-    user.install(&package("1.0.0.2")).unwrap();
-    user.upgrade(&package("1.0.0.4")).unwrap();
+    user.install(&package("1.2.0.2")).unwrap();
+    user.upgrade(&package("1.2.0.4")).unwrap();
     let file = root.join("menu").join(LINK);
     let before = std::fs::read(&file).unwrap();
 

@@ -5,7 +5,11 @@ use std::fmt::Write;
 use crate::syntax::{BlockKind, ComponentValue, Token};
 
 fn escape(out: &mut String, ch: char) {
-    write!(out, "\\{:x} ", u32::from(ch)).unwrap();
+    if ch == '\0' {
+        out.push('\u{fffd}');
+    } else {
+        write!(out, "\\{:x} ", u32::from(ch)).unwrap();
+    }
 }
 
 /// CSSOM's "serialize an identifier".
@@ -43,7 +47,13 @@ pub fn write_string(out: &mut String, text: &str) {
     out.push('"');
 }
 
-fn write_token(out: &mut String, token: &Token) {
+fn write_token(out: &mut String, token: &Token, raw: bool) {
+    let number = |out: &mut String, value: f64, integer: bool| {
+        write!(out, "{value}").unwrap();
+        if raw && !integer && value.fract() == 0. {
+            out.push_str(".0");
+        }
+    };
     match token {
         Token::Ident(name) => write_ident(out, name),
         Token::Function(name) => {
@@ -77,10 +87,15 @@ fn write_token(out: &mut String, token: &Token) {
                 out.push('\n');
             }
         }
-        Token::Number { value, .. } => write!(out, "{value}").unwrap(),
+        Token::Number { value, integer, signed } => {
+            if raw && *signed && value.is_sign_positive() {
+                out.push('+');
+            }
+            number(out, *value, *integer);
+        }
         Token::Percentage(value) => write!(out, "{value}%").unwrap(),
-        Token::Dimension { value, unit, .. } => {
-            write!(out, "{value}").unwrap();
+        Token::Dimension { value, unit, integer } => {
+            number(out, *value, *integer);
             // `1e3` would be read as a number
             let mut rest = unit.chars();
             match rest.next() {
@@ -111,6 +126,9 @@ fn write_token(out: &mut String, token: &Token) {
 
 /// Whether two neighbours would be read as one token without a comment between them.
 fn joins(before: &ComponentValue, after: &ComponentValue) -> bool {
+    if before.token() == Some(&Token::Delim('/')) {
+        return after.token() == Some(&Token::Delim('*'));
+    }
     let name = matches!(
         before,
         ComponentValue::Token(
@@ -160,9 +178,9 @@ pub fn write_values(out: &mut String, values: &[ComponentValue], raw: bool) {
         }
         match value {
             ComponentValue::Token(Token::Comma) if !raw => out.push_str(", "),
-            ComponentValue::Token(token) => write_token(out, token),
+            ComponentValue::Token(token) => write_token(out, token, raw),
             ComponentValue::Function { name, args } => {
-                write_token(out, &Token::Function(name.clone()));
+                write_token(out, &Token::Function(name.clone()), raw);
                 write_values(out, args, raw);
                 out.push(')');
             }

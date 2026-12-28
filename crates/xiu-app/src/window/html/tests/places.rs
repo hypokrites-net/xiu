@@ -29,7 +29,9 @@ fn led(x: &mut Xiu<()>, left: f64, top: f64) -> Option<String> {
 
 fn scroll(x: &mut Xiu<()>, lines: f32) {
     x.widget_pointer.point = Some(seen(x, 5., 5.));
-    assert!(x.html_wheel(MouseScrollDelta::LineDelta(0., -lines)));
+    let far = -40. * f64::from(lines) * x.pointer.layout().scale;
+    let far = PhysicalPosition::new(0., far);
+    assert!(x.html_wheel(MouseScrollDelta::PixelDelta(far)));
     assert_eq!(origin(x), [0., 40. * lines]);
 }
 
@@ -130,7 +132,8 @@ fn controls_of_a_fixed_bar_are_found_where_they_are_seen() {
     let node = |name: &str| regions(&x).iter().find(|r| r.name == name).unwrap().node;
     let (bar, page) = (node("Bar"), node("Page"));
     x.html_send(Command::Activate(bar));
-    assert_eq!((on(&x), origin(&x)), (vec!["Bar".into()], [0., 120.]));
+    assert_eq!(on(&x), ["Bar"]);
+    assert!((origin(&x)[1] - 120.).abs() < 0.01);
     x.html_send(Command::Activate(page));
     assert_eq!(on(&x), ["Bar", "Page"]);
 }
@@ -226,7 +229,8 @@ fn the_focus_on_a_box_that_hangs_out_of_the_window_does_not_scroll() {
     let mut x = window(&tmp, html, 1.);
     scroll(&mut x, 3.);
     press(&mut x, "Tab");
-    assert_eq!((focused(&x).as_str(), origin(&x)), ("Low", [0., 120.]));
+    assert_eq!(focused(&x), "Low");
+    assert!((origin(&x)[1] - 120.).abs() < 0.01);
 }
 
 #[test]
@@ -344,7 +348,7 @@ fn open(x: &mut Xiu<()>, path: &std::path::Path, reduced_motion: bool) {
     finish(x);
 }
 
-fn prefer(x: &mut Xiu<()>, reduced_motion: bool) {
+pub(super) fn prefer(x: &mut Xiu<()>, reduced_motion: bool) {
     let events = WakeSender::new((), |_, _: UserEvent| true);
     let wanted = VisualPreferences {
         reduced_motion,
@@ -354,7 +358,7 @@ fn prefer(x: &mut Xiu<()>, reduced_motion: bool) {
 }
 
 /// One turn of the window's loop: whether it draws, and when it wakes for the page.
-fn turn(x: &mut Xiu<()>, now: u64, seen: bool) -> (bool, Option<u64>) {
+pub(super) fn turn(x: &mut Xiu<()>, now: u64, seen: bool) -> (bool, Option<u64>) {
     let mut deadline = None;
     (x.move_html(now, seen, &mut deadline), deadline)
 }

@@ -11,14 +11,15 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use crate::os::graphics;
 use xiu_pty::session::Session;
-use xiu_render::{Ground, Ink, RowBlock, RowItem, RowLook, Shown};
+use xiu_render::{Card, CardId, Ground, Ink, RowBlock, RowItem, RowLook, Shown};
 
 /// The names of the programs in the tabs are looked for this often, in milliseconds, and nothing more often.
 const SECOND: u64 = 1000;
-/// The bars of the load: one for each of its last looks.
+/// The bars of a load: one for each of its last looks.
 const BARS: usize = 16;
-/// A share of the processors that cannot pass 100 is at its limit from here.
+/// A share of the processors or of the graphics card, which cannot pass 100, is at its limit from here.
 const NEARLY_ALL: f64 = 95.;
 
 /// Local time, to the minute.
@@ -77,6 +78,8 @@ pub(crate) trait Machine: Send {
     fn counters(&mut self) -> Option<Counters>;
     /// The system's own load over 1, 5 and 15 minutes, where it keeps one.
     fn averages(&mut self) -> Option<[f64; 3]>;
+    /// What the graphics card `card` did, and no other. None where the system does not say it.
+    fn graphics(&mut self, card: &CardId) -> Option<graphics::Reading>;
     /// The name of the program that runs in a tab now.
     fn program(&mut self, tab: &Watch) -> Option<String>;
 }
@@ -126,6 +129,8 @@ pub(crate) struct Block {
     pub plugin: &'static str,
     pub ground: Ground,
     pub items: Vec<Item>,
+    /// What it says in words when the pointer rests on it; empty when it has nothing to add.
+    pub hint: String,
 }
 
 /// A plug-in of the row: one block at its right.
@@ -136,12 +141,18 @@ pub(crate) trait Plugin: Send {
     fn every(&self) -> u64;
     /// Looks at the machine at `now`, in milliseconds on the window's clock, and says what it shows.
     fn look(&mut self, machine: &mut dyn Machine, now: u64) -> Block;
+    /// The graphics card that draws the window now. Whether that changes what the plug-in shows, so that it looks
+    /// again at once.
+    fn drawn_by(&mut self, _: Option<&Arc<Card>>) -> bool {
+        false
+    }
 }
 
 /// Every plug-in that this Xiu has, in the order of a row that was never set. One line here is all that a new
 /// one needs.
-const PLUGINS: [fn() -> Box<dyn Plugin>; 4] = [
+const PLUGINS: [fn() -> Box<dyn Plugin>; 5] = [
     || Box::<Load>::default(),
+    || Box::<Gpu>::default(),
     || Box::new(Date),
     || Box::new(Time),
     || Box::new(Host),
@@ -156,13 +167,44 @@ pub(crate) fn names() -> Vec<&'static str> {
 pub(crate) const COLOURS: [(&str, RowLook); 2] =
     [("classic", RowLook::Classic), ("vivid", RowLook::Vivid)];
 
+/// The shares that the last looks measured, in percent, the oldest first.
+#[derive(Default)]
+struct Samples(VecDeque<u8>);
+
+impl Samples {
+    fn push(&mut self, share: f64) {
+        if self.0.len() == BARS {
+            self.0.pop_front();
+        }
+        self.0.push_back((share * 100.).round() as u8);
+    }
+
+    /// Bars in the colours of their heights, for as many looks as there can be. None before the first.
+    fn bars(&self, ink: Ink, rank: u8) -> Option<Item> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let quiet = std::iter::repeat_n(0, BARS - self.0.len());
+        let bars = quiet
+            .chain(self.0.iter().copied())
+            .map(|percent| (percent, Ink::heat(percent.into(), NEARLY_ALL)))
+            .collect();
+        Some(Item {
+            show: Show::Bars(bars),
+            ink,
+            bold: false,
+            rank,
+        })
+    }
+}
+
 /// The load: bars for the share of the processors that was busy between its last looks, that share now, and three
 /// numbers. Those are the system's own where it keeps them (Linux). Elsewhere they are the number of busy
 /// processors, averaged here over 1, 5 and 15 minutes as a system does it, from the first look on.
 #[derive(Default)]
 struct Load {
     last: Option<(Counters, u64)>,
-    samples: VecDeque<u8>,
+    samples: Samples,
     share: Option<f64>,
     own: Option<[f64; 3]>,
 }
@@ -209,10 +251,7 @@ impl Plugin for Load {
             && let Some(share) = share(before, read)
         {
             self.share = Some(share);
-            if self.samples.len() == BARS {
-                self.samples.pop_front();
-            }
-            self.samples.push_back((share * 100.).round() as u8);
+            self.samples.push(share);
             let busy = share * f64::from(read.processors);
             self.own = Some(averaged(self.own, busy, now.saturating_sub(at)));
         }
@@ -226,33 +265,95 @@ impl Plugin for Load {
             (None, Some(load), _) => Ink::heat(load[0] / processors * 100., NEARLY_ALL),
             (None, None, share) => Ink::heat(share.unwrap_or(0.) * 100., NEARLY_ALL),
         };
-        let mut items = Vec::new();
-        if !self.samples.is_empty() {
-            let quiet = std::iter::repeat_n(0, BARS - self.samples.len());
-            let bars = quiet
-                .chain(self.samples.iter().copied())
-                .map(|percent| (percent, Ink::heat(percent.into(), NEARLY_ALL)))
-                .collect();
-            items.push(Item {
-                show: Show::Bars(bars),
-                ink: heat,
-                bold: false,
-                rank: 1,
-            });
-        }
+        let mut items = Vec::from_iter(self.samples.bars(heat, 3));
+        let mut hint = String::new();
         if let Some(share) = self.share {
             let text = format!("{:.1}%", share * 100.);
-            items.push(Item::text(text, heat, false, 2));
+            hint = format!("Processors  ·  {text} busy");
+            items.insert(0, Item::text("CPU".into(), Ink::Quiet, false, 4));
+            items.push(Item::text(text, heat, false, 4));
         }
         if let Some([one, five, fifteen]) = system.or(self.own) {
             let text = format!("{one:.2} {five:.2} {fifteen:.2}");
-            items.push(Item::text(text, heat, false, 0));
+            items.push(Item::text(text, heat, false, 2));
         }
         Block {
             plugin: Self::NAME,
             ground: Ground::Well,
             items,
+            hint,
         }
+    }
+}
+
+/// The load of the graphics card that draws Xiu, as [`Load`] shows that of the processors: bars and the share now. It
+/// gives way before anything of the load. Without a figure it shows nothing, and the hint of the load says so.
+#[derive(Default)]
+struct Gpu {
+    card: Option<Arc<Card>>,
+    last: Option<graphics::Reading>,
+    samples: Samples,
+}
+
+impl Gpu {
+    const NAME: &'static str = "gpu";
+    /// For the hint of the load.
+    const NO_FIGURE: &'static str = "The load of the graphics card is not known here";
+}
+
+impl Plugin for Gpu {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn every(&self) -> u64 {
+        5 * SECOND
+    }
+
+    /// What was measured on one card says nothing of another.
+    fn drawn_by(&mut self, card: Option<&Arc<Card>>) -> bool {
+        let other = self.card.as_ref() != card;
+        if other {
+            *self = Self {
+                card: card.cloned(),
+                ..Self::default()
+            };
+        }
+        other
+    }
+
+    fn look(&mut self, machine: &mut dyn Machine, _: u64) -> Block {
+        let mut block = Block {
+            plugin: Self::NAME,
+            ground: Ground::Card,
+            items: Vec::new(),
+            hint: String::new(),
+        };
+        let card = self.card.clone();
+        let read = card.and_then(|card| Some((machine.graphics(&card.id)?, card)));
+        let Some((read, card)) = read else {
+            // Bars from before a gap would stand beside those from after it as if there was none.
+            (self.last, self.samples) = Default::default();
+            block.hint = Self::NO_FIGURE.into();
+            return block;
+        };
+        let load = graphics::load(self.last.as_ref(), &read);
+        self.last = Some(read);
+        let Some((share, own)) = load else {
+            return block;
+        };
+        self.samples.push(share);
+        let heat = Ink::heat(share * 100., NEARLY_ALL);
+        let text = format!("{:.1}%", share * 100.);
+        block.hint = format!("{}  ·  {text} busy", card.name);
+        if let Some(own) = own {
+            block.hint += &format!("  ·  {:.1}% by Xiu", own * 100.);
+        }
+        let name = Item::text("GPU".into(), Ink::Quiet, false, 1);
+        block.items.push(name);
+        block.items.extend(self.samples.bars(heat, 0));
+        block.items.push(Item::text(text, heat, false, 1));
+        block
     }
 }
 
@@ -279,7 +380,8 @@ impl Plugin for Date {
         Block {
             plugin: Self::NAME,
             ground: Ground::Slab,
-            items: vec![Item::text(text, Ink::Quiet, false, 3)],
+            items: vec![Item::text(text, Ink::Quiet, false, 5)],
+            hint: String::new(),
         }
     }
 }
@@ -305,7 +407,8 @@ impl Plugin for Time {
         Block {
             plugin: Self::NAME,
             ground: Ground::Slab,
-            items: vec![Item::text(text, Ink::Bright, true, 4)],
+            items: vec![Item::text(text, Ink::Bright, true, 6)],
+            hint: String::new(),
         }
     }
 }
@@ -314,13 +417,14 @@ struct Host;
 
 impl Host {
     pub(crate) const NAME: &'static str = "host";
-    const RANK: u8 = 5;
+    const RANK: u8 = 7;
 
     fn block(name: &str, ground: Ground) -> Block {
         Block {
             plugin: Self::NAME,
             ground,
             items: vec![Item::text(name.into(), Ink::Bright, true, Self::RANK)],
+            hint: String::new(),
         }
     }
 }
@@ -348,9 +452,18 @@ pub(crate) fn short_host(name: &str) -> &str {
     name.split('.').next().unwrap_or(name)
 }
 
-/// Of an `ssh://` address the part that names the other computer, `user@host` or `host`, and the host alone.
+/// Of the address of another computer the part that names it, `user@host` or `host`, and the host alone.
 pub(crate) fn remote_names(url: &str) -> Option<(&str, &str)> {
-    let rest = url.strip_prefix("ssh://")?;
+    let mut far = [
+        "ssh://",
+        "sftp://",
+        "sshfs://",
+        "ftp://",
+        "telnet://",
+        "smb://",
+    ]
+    .iter();
+    let rest = far.find_map(|scheme| url.strip_prefix(scheme))?;
     let rest = rest.split(['/', '?', '#']).next()?;
     let at = rest.rfind('@').map_or(0, |at| at + 1);
     let host = &rest[at..];
@@ -399,7 +512,8 @@ pub(crate) struct Facts {
 
 impl Facts {
     /// What of this the row shows: the programs, and of the blocks what the row has room for. The room is laid
-    /// out as the row itself does it, so what gives way here gives way there.
+    /// out as the row itself does it, so what gives way here gives way there. A hint is no part of it: it is seldom
+    /// on the screen, and takes its words from the last look whenever it is drawn.
     fn shown(&self, wanted: &Wanted) -> Facts {
         let mut blocks = match wanted.room {
             Some(_) => placed(&self.blocks, &wanted.plugins, wanted.remote.as_deref()),
@@ -419,6 +533,7 @@ impl Facts {
             .collect();
         let floor = xiu_render::right_floor(&drawn, wanted.room.unwrap_or(0));
         for block in &mut blocks {
+            block.hint.clear();
             block
                 .items
                 .retain(|item| floor.is_some_and(|floor| item.rank >= floor));
@@ -441,6 +556,8 @@ pub(crate) struct Wanted {
     pub room: Option<u32>,
     /// The other computer's name, while the selected tab's address gives one.
     pub remote: Option<String>,
+    /// The graphics card that draws the window, where the graphics library names it.
+    pub card: Option<Arc<Card>>,
     /// Whether the row is on the screen at all.
     pub seen: bool,
 }
@@ -460,6 +577,7 @@ struct Due {
 /// The looks and when each is due again.
 pub(crate) struct Looker {
     plugins: Vec<Due>,
+    card: Option<Arc<Card>>,
     programs: Vec<(u64, Option<String>)>,
     programs_at: u64,
 }
@@ -469,6 +587,7 @@ impl Looker {
     pub(crate) fn new(plugins: &[String]) -> Self {
         let mut looker = Self {
             plugins: Vec::new(),
+            card: None,
             programs: Vec::new(),
             programs_at: 0,
         };
@@ -493,6 +612,16 @@ impl Looker {
                 self.plugins.push(due);
             }
         }
+        self.tell_card();
+    }
+
+    /// A plug-in that shows something of the card that draws the window looks at once when that is another one.
+    fn tell_card(&mut self) {
+        for due in &mut self.plugins {
+            if due.plugin.drawn_by(self.card.as_ref()) {
+                due.at = 0;
+            }
+        }
     }
 
     /// Every look that is due at `now`. Returns when the next one is.
@@ -515,12 +644,20 @@ impl Looker {
     }
 
     fn facts(&self) -> Facts {
+        let blocks = self.plugins.iter().filter_map(|d| d.block.clone());
+        let mut blocks: Vec<Block> = blocks.collect();
+        // A block that shows nothing cannot be pointed at: the load beside it says why.
+        let no_figure = |b: &Block| b.plugin == Gpu::NAME && b.hint == Gpu::NO_FIGURE;
+        if blocks.iter().any(no_figure)
+            && let Some(load) = blocks.iter_mut().find(|b| b.plugin == Load::NAME)
+        {
+            if !load.hint.is_empty() {
+                load.hint += "  ·  ";
+            }
+            load.hint += Gpu::NO_FIGURE;
+        }
         Facts {
-            blocks: self
-                .plugins
-                .iter()
-                .filter_map(|d| d.block.clone())
-                .collect(),
+            blocks,
             programs: self.programs.clone(),
         }
     }
@@ -534,6 +671,10 @@ impl Looker {
         wanted: &Wanted,
         shown: &mut Facts,
     ) -> (Facts, bool, u64) {
+        if self.card != wanted.card {
+            self.card.clone_from(&wanted.card);
+            self.tell_card();
+        }
         let next = self.step(now, machine, &wanted.tabs);
         let facts = self.facts();
         let view = facts.shown(wanted);
@@ -571,6 +712,9 @@ fn work(shared: &Shared, mut machine: Box<dyn Machine>, now: impl Fn() -> u64, w
     let mut looker = Looker::new(&[]);
     let mut plugins = Vec::new();
     let mut shown = Facts::default();
+    // To open the counters of a card takes the system half a second the first time. The rest of the row does not wait
+    // for that: the first round is without the card, and the next follows at once.
+    let mut with_card = false;
     let mut state = shared.lock();
     loop {
         // No look while the row is not on the screen or shows nothing of this.
@@ -580,8 +724,11 @@ fn work(shared: &Shared, mut machine: Box<dyn Machine>, now: impl Fn() -> u64, w
         if state.stop {
             return;
         }
-        let wanted = state.wanted.clone();
+        let mut wanted = state.wanted.clone();
         state.news = false;
+        if !std::mem::replace(&mut with_card, true) {
+            state.news = wanted.card.take().is_some();
+        }
         drop(state);
         if wanted.plugins != plugins {
             plugins.clone_from(&wanted.plugins);
@@ -605,6 +752,7 @@ fn work(shared: &Shared, mut machine: Box<dyn Machine>, now: impl Fn() -> u64, w
 pub(crate) struct Row {
     look: RowLook,
     plugins: Vec<String>,
+    card: Option<Arc<Card>>,
     facts: Arc<Facts>,
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -615,6 +763,7 @@ impl Default for Row {
         Self {
             look: RowLook::default(),
             plugins: names().into_iter().map(String::from).collect(),
+            card: None,
             facts: Arc::default(),
             shared: Arc::default(),
             thread: None,
@@ -656,6 +805,11 @@ impl Row {
         }
     }
 
+    /// The graphics card of the renderer that the window has now.
+    pub(crate) fn drawn_by(&mut self, card: Option<Card>) {
+        self.card = card.map(Arc::new);
+    }
+
     /// Takes what the looks found, and tells the thread what the row shows now: the tabs in it, the cells that
     /// they leave to the right side, and the other computer's name while the selected tab is there.
     pub(crate) fn sync(
@@ -670,6 +824,7 @@ impl Row {
             tabs,
             room,
             remote: remote.map(str::to_owned),
+            card: self.card.clone(),
             seen,
         };
         let mut state = self.shared.lock();
@@ -736,8 +891,8 @@ pub(crate) fn foreground_program(
 /// terminal. So: a program that goes to another computer, if one is there, since that is what must not be missed;
 /// else the last that is not a shell, since a shell waits for what it started; else the last shell, since a shell
 /// started in a shell is the one that listens. What a program starts for itself (`parent` tells who started whom)
-/// is not what the person started, however new it is, and neither is Windows' own console host. Processes whose
-/// name could not be read are passed over.
+/// is not what the person started, however new it is, and neither are Windows' own console host and the helpers that
+/// a shell keeps ready. Processes whose name could not be read are passed over.
 #[cfg(any(windows, test))]
 pub(crate) fn job_program(
     running: &[xiu_pty::Proc],
@@ -761,7 +916,8 @@ pub(crate) fn job_program(
     };
     let last = |shell: bool| {
         let own = |p: &&xiu_pty::Proc| {
-            !p.name.is_empty() && is_shell(&p.name) == shell && !host(&p.name) && !below(p.pid)
+            let named = !p.name.is_empty() && !p.idle_helper && !host(&p.name);
+            named && is_shell(&p.name) == shell && !below(p.pid)
         };
         running.iter().rfind(own).map(|p| p.name.as_str())
     };
@@ -836,7 +992,10 @@ pub(crate) fn proc_loadavg(text: &str) -> Option<[f64; 3]> {
 }
 
 /// This machine.
-pub(crate) struct System;
+#[derive(Default)]
+pub(crate) struct System {
+    graphics: graphics::Reader,
+}
 
 impl Machine for System {
     fn clock(&mut self) -> Clock {
@@ -897,6 +1056,10 @@ impl Machine for System {
     #[cfg(not(target_os = "linux"))]
     fn averages(&mut self) -> Option<[f64; 3]> {
         None
+    }
+
+    fn graphics(&mut self, card: &CardId) -> Option<graphics::Reading> {
+        self.graphics.read(card)
     }
 
     fn program(&mut self, tab: &Watch) -> Option<String> {

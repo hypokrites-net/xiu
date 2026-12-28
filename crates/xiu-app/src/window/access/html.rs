@@ -25,7 +25,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let s = f64::from(v.device_pixel_ratio);
         let top = f64::from(self.page_room().0);
         let [x, y] = page.origin().unwrap_or_default();
-        let mut root = Node::new(Role::Page, "Local HTML page");
+        let name = match (page.site(), page.own()) {
+            (Some(_), true) => "Page not shown",
+            (Some(_), false) => "Web page",
+            (None, true) => "New tab",
+            (None, false) => "Local HTML page",
+        };
+        let mut root = Node::new(Role::Page, name);
         root.area = Some((
             (0., top),
             (f64::from(v.width) * s, top + f64::from(v.height) * s),

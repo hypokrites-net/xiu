@@ -4,10 +4,11 @@
 //!
 //! - Recognising a format from the bytes ([`sniff`]: the WHATWG MIME Sniffing standard's
 //!   image patterns), since a server's or a file's stated type is often wrong.
-//! - Intrinsic sizes read from the header without decoding ([`intrinsic_size`]): layout
+//! - Intrinsic sizes read without drawing pixels ([`intrinsic_size`]): layout
 //!   needs an image's size long before anything draws it.
 //! - Decoding to straight-alpha RGBA8 behind the [`ImageDecoder`] trait, with
-//!   [`BuiltinDecoder`] behind it, under a pixel limit.
+//!   [`BuiltinDecoder`] behind it, under a pixel limit. [`BuiltinDecoder::decode_at`]
+//!   can also use an [`outside`] decoder for other formats.
 //!
 //! # What it must not do
 //!
@@ -16,10 +17,11 @@
 //!   where it goes; Xiu draws it.
 //! - Execute active content or animate images.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod gif;
 mod jpeg;
+pub mod outside;
 pub mod svg;
 
 use std::fmt;
@@ -35,6 +37,7 @@ pub enum ImageFormat {
     Bmp,
     Ico,
     Avif,
+    Heic,
     Svg,
 }
 
@@ -48,6 +51,7 @@ impl ImageFormat {
             ImageFormat::Bmp => "image/bmp",
             ImageFormat::Ico => "image/x-icon",
             ImageFormat::Avif => "image/avif",
+            ImageFormat::Heic => "image/heic",
             ImageFormat::Svg => "image/svg+xml",
         }
     }
@@ -63,6 +67,7 @@ impl ImageFormat {
             "image/bmp" | "image/x-bmp" => ImageFormat::Bmp,
             "image/x-icon" | "image/vnd.microsoft.icon" => ImageFormat::Ico,
             "image/avif" => ImageFormat::Avif,
+            "image/heic" | "image/heif" | "image/heic-sequence" | "image/heif-sequence" => ImageFormat::Heic,
             "image/svg+xml" => ImageFormat::Svg,
             _ => return None,
         })
@@ -70,7 +75,7 @@ impl ImageFormat {
 }
 
 /// The format the bytes are, by the WHATWG MIME Sniffing standard's image type pattern
-/// table (section 6.1), with AVIF by its `ftyp` brand and SVG by its root element.
+/// table (section 6.1), with AVIF and HEIF by their `ftyp` brands and SVG by its root element.
 pub fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(ImageFormat::Png);
@@ -87,11 +92,14 @@ pub fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"BM") {
         return Some(ImageFormat::Bmp);
     }
+    // A 256-byte ftyp box would otherwise look like an ICO header.
+    if bytes.get(4..8) == Some(b"ftyp")
+        && let Some(format) = ftyp(bytes)
+    {
+        return Some(format);
+    }
     if bytes.starts_with(b"\x00\x00\x01\x00") || bytes.starts_with(b"\x00\x00\x02\x00") {
         return Some(ImageFormat::Ico);
-    }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis") {
-        return Some(ImageFormat::Avif);
     }
     let head = &bytes[..bytes.len().min(8192)];
     let text = String::from_utf8_lossy(head);
@@ -103,6 +111,33 @@ pub fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
         return Some(ImageFormat::Svg);
     }
     None
+}
+
+fn ftyp(bytes: &[u8]) -> Option<ImageFormat> {
+    // The box size includes its header. A short prefix can still identify the major brand.
+    let (start, end) = match be32(bytes, 0)? {
+        0 => (8, bytes.len()),
+        1 => (
+            16,
+            usize::try_from(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?)).ok()?,
+        ),
+        size => (8, size as usize),
+    };
+    let brands = bytes.get(start..end.min(bytes.len()))?;
+    let mut heif = false;
+    for (index, brand) in brands.as_chunks::<4>().0.iter().enumerate() {
+        if index == 1 {
+            continue; // minor version, not a compatible brand
+        }
+        match brand {
+            // AVIF files often also declare the generic HEIF brand mif1.
+            b"avif" | b"avis" | b"MA1A" | b"MA1B" => return Some(ImageFormat::Avif),
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs" | b"mif1" | b"msf1"
+            | b"mif2" | b"heif" => heif = true,
+            _ => {}
+        }
+    }
+    heif.then_some(ImageFormat::Heic)
 }
 
 /// An image's natural size in image pixels.
@@ -138,9 +173,27 @@ fn le24(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from(s[0]) | (u32::from(s[1]) << 8) | (u32::from(s[2]) << 16))
 }
 
-/// The natural size the header states, without decoding (PNG, GIF, JPEG, WebP, BMP).
+/// Layout needs a natural size before it can request pixels. Ask a system decoder
+/// for first-frame metadata when we have no header reader for the format.
 pub fn intrinsic_size(bytes: &[u8]) -> Option<IntrinsicSize> {
-    let (width, height) = match sniff(bytes)? {
+    let format = sniff(bytes)?;
+    match format {
+        ImageFormat::Ico | ImageFormat::Avif | ImageFormat::Heic => outside::system().intrinsic_size(format, bytes),
+        // A VP8X canvas with EXIF may be rotated by the decoder. Keep the
+        // header size when there is no system reader for this WebP.
+        ImageFormat::Webp
+            if bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|flags| flags & 8 != 0) =>
+        {
+            outside::system()
+                .intrinsic_size(format, bytes)
+                .or_else(|| header_size(format, bytes))
+        }
+        _ => header_size(format, bytes),
+    }
+}
+
+fn header_size(format: ImageFormat, bytes: &[u8]) -> Option<IntrinsicSize> {
+    let (width, height) = match format {
         // IHDR is the first chunk
         ImageFormat::Png => (be32(bytes, 16)?, be32(bytes, 20)?),
         // the logical screen descriptor
@@ -156,7 +209,7 @@ pub fn intrinsic_size(bytes: &[u8]) -> Option<IntrinsicSize> {
             let size = svg::natural_size(bytes, None).ok()?;
             (size.width?.round() as u32, size.height?.round() as u32)
         }
-        ImageFormat::Ico | ImageFormat::Avif => return None,
+        ImageFormat::Ico | ImageFormat::Avif | ImageFormat::Heic => return None,
     };
     (width > 0 && height > 0).then_some(IntrinsicSize { width, height })
 }
@@ -356,6 +409,18 @@ impl Default for BuiltinDecoder {
 impl BuiltinDecoder {
     /// Resolve SVG at the descriptor viewport. Bitmap formats retain their stored pixels.
     pub fn decode_at(&self, bytes: &[u8], width: u32, height: u32, url: &str) -> Result<DecodedImage, DecodeError> {
+        self.decode_at_with(bytes, width, height, url, outside::system)
+    }
+
+    /// Supply a registry lazily so even discovery is skipped for built-in formats.
+    pub fn decode_at_with<'a>(
+        &self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        url: &str,
+        registry: impl FnOnce() -> &'a outside::Registry,
+    ) -> Result<DecodedImage, DecodeError> {
         if sniff(bytes) == Some(ImageFormat::Svg) {
             // An inline SVG drawn past its viewport: `width` x `height` is the whole raster.
             let fragment = url.split_once('#').map(|(_, s)| s);
@@ -377,7 +442,12 @@ impl BuiltinDecoder {
                 }
             })
         } else {
-            self.decode(bytes)
+            match self.decode(bytes) {
+                Err(DecodeError::Unsupported(format)) => registry()
+                    .decode(format, bytes, IntrinsicSize { width, height }, self.max_pixels)
+                    .ok_or(DecodeError::Unsupported(format)),
+                result => result,
+            }
         }
     }
 }
@@ -387,7 +457,7 @@ impl ImageDecoder for BuiltinDecoder {
         if format == ImageFormat::Svg {
             return svg::render(bytes, None, None, [0; 4], self.max_pixels);
         }
-        if let Some(size) = intrinsic_size(bytes)
+        if let Some(size) = header_size(format, bytes)
             && u64::from(size.width) * u64::from(size.height) > self.max_pixels
         {
             return Err(DecodeError::TooLarge {

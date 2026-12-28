@@ -310,8 +310,7 @@ impl ComputedValues {
         // Required shaping (rlig) is never disabled.
         if self.letter_spacing != 0.
             || self.text_justify == "inter-character"
-                && (matches!(self.text_align, TextAlign::Justify | TextAlign::JustifyAll)
-                    || self.text_align_last == Some(TextAlign::Justify))
+                && (self.text_align == TextAlign::Justify || self.text_align_last == Some(TextAlign::Justify))
         {
             for tag in [b"liga", b"clig", b"dlig", b"hlig"] {
                 set(tag, 0);
@@ -594,13 +593,11 @@ impl FontRules {
                 self.palettes.insert(key.clone(), palette.clone());
             }
         }
-        self.aliases.extend(
-            other
-                .aliases
-                .iter()
-                .take(4096 - self.aliases.len())
-                .map(|(k, v)| (k.clone(), v.clone())),
-        );
+        for (key, alias) in &other.aliases {
+            if self.aliases.len() < 4096 || self.aliases.contains_key(key) {
+                self.aliases.insert(key.clone(), alias.clone());
+            }
+        }
         self.descriptors
             .extend(other.descriptors.iter().take(256 - self.descriptors.len()).cloned());
     }

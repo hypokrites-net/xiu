@@ -1,7 +1,9 @@
+use super::paged::Place;
 use super::*;
 use crate::page::loading::Request;
 use std::path::{Path, PathBuf};
 use xiu_core::menu::Action;
+use xiu_core::recent::{FileKind, Recent};
 
 pub(in crate::window) fn is_page(path: &Path) -> bool {
     path.extension()
@@ -12,6 +14,10 @@ pub(in crate::window) fn is_page(path: &Path) -> bool {
                 .any(|e| ext.eq_ignore_ascii_case(e))
         })
 }
+
+/// When the page of a new tab cannot be shown.
+pub(super) const NO_PICKER: &str =
+    "The page of this tab stopped. Go to λ and come back to try again.";
 
 fn name(path: &Path) -> String {
     path.file_name()
@@ -28,11 +34,23 @@ fn name(path: &Path) -> String {
 pub(super) struct Question {
     path: PathBuf,
     paste: Option<file_drop::Batch>,
+    address: Option<String>,
 }
 
 impl Html {
     pub(in crate::window) fn open_first(&mut self, page: Option<PathBuf>) {
         self.startup = page;
+        self.writer.prepare();
+    }
+
+    /// Where the page of a new tab finds places. Without it only what the window has itself stands there.
+    pub(in crate::window) fn look_in(&mut self, sources: xiu_core::found::Sources) {
+        self.finder.sources = Some(sources);
+    }
+
+    /// Whether the window is to open with a page from a file.
+    pub(in crate::window) fn is_asked(&self) -> bool {
+        self.startup.is_some()
     }
 
     pub(in crate::window) fn forget_question(&mut self) {
@@ -42,13 +60,29 @@ impl Html {
 
 impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     pub(in crate::window) fn ask_html(&mut self, path: PathBuf, paste: Option<file_drop::Batch>) {
+        self.ask_page(Question {
+            path,
+            paste,
+            address: None,
+        });
+    }
+
+    pub(in crate::window) fn ask_page_address(&mut self, path: PathBuf, url: &str) {
+        self.ask_page(Question {
+            path,
+            paste: None,
+            address: Some(url.into()),
+        });
+    }
+
+    fn ask_page(&mut self, question: Question) {
         let mut items = vec![MenuItem::new(
             "html.decline",
             "Cancel",
             Scope::Window,
             Action::Cancel,
         )];
-        let focus = if paste.is_some() {
+        let focus = if question.paste.is_some() {
             items.push(MenuItem::new(
                 "html.paste",
                 "Paste path",
@@ -67,11 +101,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         ));
         self.surfaces.menu = Some(Menu::new(
             Identity::Reserved(menu::Reserved::Notice),
-            vec!["Open local HTML page?".into(), name(&path)],
+            vec!["Open local HTML page?".into(), name(&question.path)],
             items,
             focus,
         ));
-        self.html.question = Some(Box::new(Question { path, paste }));
+        self.html.question = Some(Box::new(question));
         self.widget_pointer.layout = None;
         self.cancel_html_press();
         self.cancel_composition();
@@ -93,9 +127,18 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             if outcome != MenuOutcome::Stay {
                 self.surfaces.menu = None;
                 self.widget_pointer.layout = None;
+                let aside = self.html.asks_aside.take();
+                if outcome != MenuOutcome::Activate(Action::OpenLink)
+                    && aside.is_some()
+                    && self.surfaces.picker() == aside
+                {
+                    self.leave_picker();
+                }
                 if let Some(q) = self.html.question.take() {
                     match outcome {
-                        MenuOutcome::Activate(Action::OpenLink) => self.open_html(q.path),
+                        MenuOutcome::Activate(Action::OpenLink) => {
+                            self.open_page(q.path, q.address)
+                        }
                         MenuOutcome::Activate(Action::Paste) => {
                             if let Some(batch) = q.paste {
                                 // The text may have been hidden under the question.
@@ -128,7 +171,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             item.spoken.shortcut = Some(shortcut);
             menu.items.insert(menu.items.len() - 1, item);
         };
-        if self.html.source.is_some() {
+        let file = self.page_of_file();
+        if file {
             add(
                 "html.reload",
                 "Reload page",
@@ -136,7 +180,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 Action::ReloadPage,
             );
         }
-        if self.html.source.is_some() || self.html.pending.is_some() {
+        if file || self.html.pending.is_some() {
             add(
                 "html.close",
                 "Close page",
@@ -147,8 +191,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         menu
     }
 
+    /// Whether the page is a document that can be loaded again. The pages of Xiu's own are not.
+    fn page_of_file(&self) -> bool {
+        self.html.source.is_some() && self.html.picker.is_none() && self.folder_tab().is_none()
+    }
+
     pub(super) fn page_shortcut(&mut self, stroke: &Stroke, ctx: KeyContext) -> bool {
-        if (self.html.source.is_none() && self.html.pending.is_none())
+        let file = self.page_of_file();
+        if (!file && self.html.pending.is_none())
             || !stroke.pressed
             || !self.focused
             || ctx.exclusive
@@ -164,7 +214,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let chord = stroke.mods == (ModifiersState::CONTROL | ModifiersState::SHIFT);
         let action = if chord && stroke.shortcut_letter("h", "KeyH") {
             Action::ClosePage
-        } else if chord && stroke.shortcut_letter("r", "KeyR") && self.html.source.is_some() {
+        } else if chord && stroke.shortcut_letter("r", "KeyR") && file {
             Action::ReloadPage
         } else if self.html.pending.is_some()
             && stroke.logical == "Escape"
@@ -182,7 +232,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         true
     }
 
-    fn page_action(&mut self, action: Action) {
+    pub(super) fn page_action(&mut self, action: Action) {
         match action {
             Action::ReloadPage => {
                 let request = self
@@ -195,7 +245,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     self.load_html(request);
                 }
             }
-            Action::ClosePage => self.end_html(),
+            Action::ClosePage => self.close_page(),
             Action::Cancel => {
                 self.html.pending = None;
                 self.surfaces.page_notice = None;
@@ -215,39 +265,70 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     pub(in crate::window) fn start_html(&mut self) {
+        self.sync_html();
         if let Some(path) = self.html.startup.take() {
-            self.open_html(path);
+            match path.to_str().filter(|path| path.starts_with("https://")) {
+                Some(address) => self.start_site(address),
+                None => self.load_html(Request::file(path)),
+            }
         }
     }
 
+    /// Somebody chose the page.
     pub(in crate::window) fn open_html(&mut self, path: PathBuf) {
+        self.open_page(path, None);
+    }
+
+    fn open_page(&mut self, path: PathBuf, address: Option<String>) {
         self.load_html(Request::file(path));
+        self.html.by_hand = Some(match address {
+            Some(url) => Recent::File(url, FileKind::Page),
+            None => Recent::Page(self.html.path.clone()),
+        });
+    }
+
+    /// The part of the window that a page has now.
+    pub(in crate::window) fn page_viewport(&self) -> lhtml_engine::Viewport {
+        let layout = self.pointer.layout();
+        let (w, h) = layout.size;
+        let (top, bottom) = self.page_room();
+        let height = h.saturating_sub(top + bottom);
+        let mut viewport = crate::page::viewport(960., 540., 1.);
+        if w > 0 && height > 0 {
+            let scale = layout.scale as f32;
+            viewport = crate::page::viewport(w as f32 / scale, height as f32 / scale, scale);
+        }
+        viewport.reduced_motion = !self.motion_allowed(self.visuals.visual_preferences());
+        viewport
     }
 
     pub(super) fn load_html(&mut self, mut request: Request) {
         self.html.pending = None;
         self.surfaces.page_notice = None;
-        let path = match request.path() {
-            Ok(path) => path,
-            Err(why) => {
+        let site = request.address().map(|url| {
+            let host = url.host_str().unwrap_or_default();
+            (url.to_string(), host.to_owned())
+        });
+        let (path, name) = match (site, request.path()) {
+            (Some(site), _) => site,
+            (None, Ok(path)) => {
+                // Another window may start in another folder.
+                let whole = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+                (whole.to_string_lossy().into_owned(), name(&path))
+            }
+            (None, Err(why)) => {
                 self.surfaces.page_notice = Some(why);
                 return;
             }
         };
-        let layout = self.pointer.layout();
-        let (w, h) = layout.size;
-        let (top, bottom) = self.page_room();
-        let height = h.saturating_sub(top + bottom);
-        if w > 0 && height > 0 {
-            let scale = layout.scale as f32;
-            request.viewport =
-                crate::page::viewport(w as f32 / scale, height as f32 / scale, scale);
-        }
-        request.viewport.reduced_motion = !self.motion_allowed(self.visuals.visual_preferences());
+        self.html.place = self.page_place();
+        self.html.path = path;
+        self.html.by_hand = None;
+        request.viewport = self.page_viewport();
         self.html.generation += 1;
         request.generation = self.html.generation;
         let now = self.started.elapsed().as_millis() as u64;
-        self.html.pending = Some(Box::new(self.html.loader.start(request, name(&path), now)));
+        self.html.pending = Some(Box::new(self.html.loader.start(request, name, now)));
         self.html_redraw();
     }
 
@@ -280,12 +361,21 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 return true;
             }
             match result {
+                Ok(source) if self.html.place != Place::Window => {
+                    let title = source.lock().ok().and_then(|page| page.title());
+                    self.surfaces.page_notice = None;
+                    self.surfaces.message = None;
+                    self.show_in_tab(source, title, pending.name.clone());
+                    self.follow_overlay();
+                    self.update_title();
+                }
                 Ok(source) => {
+                    self.html.drawn = self.renderer.is_some();
                     if let Some(renderer) = &mut self.renderer {
                         on_renderer(renderer, &mut self.renderer_fault, |renderer| {
                             renderer.set_page(Some(source.clone()));
                         });
-                        if self.renderer_fault {
+                        if self.renderer_fault.is_some() {
                             self.surfaces.page_notice =
                                 Some("Cannot display the HTML page.".into());
                             return true;
@@ -293,9 +383,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     }
                     self.reset_page_input();
                     let title = source.lock().ok().and_then(|page| page.title());
+                    let site = site::of(&source);
                     self.html.source = Some(source);
-                    self.surfaces.page_name = Some(title.unwrap_or_else(|| pending.name.clone()));
-                    self.surfaces.page_notice = None;
+                    self.surfaces.page_name = Some(match &site {
+                        Some(site) => site::named(site, title.as_deref()),
+                        None => title.unwrap_or_else(|| pending.name.clone()),
+                    });
+                    self.surfaces.page_notice = site.and_then(|site| site::left_out(site.left_out));
                     self.surfaces.message = None;
                     if let Some(shell) = &mut self.shell {
                         shell.set_overlay(false);
@@ -341,7 +435,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         changed
     }
 
-    fn reset_page_input(&mut self) {
+    pub(super) fn reset_page_input(&mut self) {
+        self.let_go_of_bar();
         self.html.mouse = None;
         self.html.touch = None;
         self.html.active = false;
@@ -357,11 +452,33 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     pub(super) fn stopped_html(&mut self) {
-        self.end_html();
-        self.surfaces.page_notice = Some("The HTML page stopped.".into());
+        let stopped = match self.html.of {
+            Some(id) if self.surfaces.picker().or(self.folder_tab()) == Some(id) => {
+                self.html.folders.unwritten();
+                self.html.source = None;
+                self.html.picker = None;
+                self.html.broken = Some(id);
+                self.show_source();
+                NO_PICKER
+            }
+            Some(id) => {
+                self.retire(id);
+                "The HTML page stopped."
+            }
+            None => {
+                self.end_html();
+                "The HTML page stopped."
+            }
+        };
+        self.surfaces.page_notice = Some(stopped.into());
     }
 
     pub(in crate::window) fn end_html(&mut self) {
+        if self.html.of.is_some() {
+            self.drop_tab_page();
+            return;
+        }
+        self.html.drawn = false;
         let loading = self.html.pending.take().is_some();
         self.surfaces.page_notice = None;
         self.surfaces.page_name = None;

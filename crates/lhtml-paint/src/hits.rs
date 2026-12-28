@@ -63,17 +63,42 @@ struct Polygon {
 }
 
 impl Polygon {
+    fn edges(points: &[Point]) -> impl Iterator<Item = (&Point, &Point)> {
+        points.last().into_iter().chain(points).zip(points)
+    }
+
+    /// A non-finite path covers nothing. Reject collinear vertices before the winding
+    /// test, where opposite crossings of the same line can round differently.
+    fn can_cover(points: &[Point]) -> bool {
+        if points.len() < 3 || points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+            return false;
+        }
+        // Use the edges themselves so that a short edge is not lost when measured
+        // from a distant first vertex.
+        let mut directions = Self::edges(points)
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| (f64::from(b.x) - f64::from(a.x), f64::from(b.y) - f64::from(a.y)));
+        let Some((dx, dy)) = directions.next() else {
+            return false;
+        };
+        directions.any(|(x, y)| dx * y != dy * x)
+    }
+
     /// Whether the point is inside by the fill rule: which way, and how often, the edges to its
     /// left go past it.
     fn holds(&self, (x, y): (f32, f32)) -> bool {
         let (x, y) = (f64::from(x), f64::from(y));
-        let last = self.points.last().copied().unwrap_or_default();
-        let before = std::iter::once(&last).chain(&self.points);
         let mut winding = 0;
-        for (a, b) in before.zip(&self.points) {
+        for (a, b) in Self::edges(&self.points) {
             let [x0, y0, x1, y1] = [a.x, a.y, b.x, b.y].map(f64::from);
-            if (y0 <= y) != (y1 <= y) && x0 + (y - y0) / (y1 - y0) * (x1 - x0) <= x {
-                winding += if y1 > y0 { 1 } else { -1 };
+            if (y0 <= y) != (y1 <= y) {
+                // Compare the crossing without division so reversing the edge preserves ties.
+                let side = (x0 - x) * (y1 - y) - (x1 - x) * (y0 - y);
+                if y1 > y0 && side <= 0. {
+                    winding += 1;
+                } else if y1 < y0 && side >= 0. {
+                    winding -= 1;
+                }
             }
         }
         match self.rule {
@@ -183,15 +208,17 @@ impl Hits {
         if self.spots.is_empty() || !(at.0.is_finite() && at.1.is_finite()) {
             return None;
         }
-        let mut points: Vec<Option<(f32, f32)>> = Vec::with_capacity(self.places.len());
+        // Keep the precision of the inverse matrices until testing each place's geometry.
+        let point = |(x, y): (f64, f64)| (x as f32, y as f32);
+        let mut points: Vec<Option<(f64, f64)>> = Vec::with_capacity(self.places.len());
         for place in &self.places {
             let outer = match place.how {
-                How::Canvas => Some(at),
+                How::Canvas => Some((f64::from(at.0), f64::from(at.1))),
                 _ => points[place.around as usize],
             };
             points.push(
                 outer
-                    .filter(|&p| self.clips[place.clip as usize].holds(p))
+                    .filter(|&p| self.clips[place.clip as usize].holds(point(p)))
                     .map(|p| self.back(place, p, scroll)),
             );
         }
@@ -199,10 +226,10 @@ impl Hits {
         let mut shown: Vec<bool> = Vec::with_capacity(self.polygons.len());
         for polygon in &self.polygons {
             let around = polygon.around.is_none_or(|p| shown[p as usize]);
-            shown.push(around && points[polygon.place as usize].is_some_and(|p| polygon.holds(p)));
+            shown.push(around && points[polygon.place as usize].is_some_and(|p| polygon.holds(point(p))));
         }
         self.spots.iter().enumerate().rev().find_map(|(index, spot)| {
-            let p = points[spot.place as usize]?;
+            let p = point(points[spot.place as usize]?);
             if spot.polygon.is_some_and(|p| !shown[p as usize]) {
                 return None;
             }
@@ -227,13 +254,20 @@ impl Hits {
     }
 
     /// The scroll containers that a wheel over `under` moves, outermost first: those of its
-    /// containing blocks, and the box itself.
+    /// containing blocks, and the box itself. Returns an empty chain if the spot no longer
+    /// matches the node or the frame chain is broken.
     pub fn scrollers(&self, under: &Under) -> Vec<NodeId> {
-        let spot = &self.spots[under.index];
+        let Some(spot) = self.spots.get(under.index).filter(|s| s.node == under.node) else {
+            return Vec::new();
+        };
         let own = self.scrollers.iter().position(|&(n, _)| n == spot.node);
         let mut next = own.or(spot.scroller.map(|s| s as usize));
         let mut chain = Vec::new();
         while let Some(index) = next {
+            // A chain longer than the frame list must have visited a frame twice.
+            if index >= self.scrollers.len() || chain.len() == self.scrollers.len() {
+                return Vec::new();
+            }
             let (node, around) = self.scrollers[index];
             chain.push(node);
             next = around;
@@ -247,14 +281,14 @@ impl Hits {
         self.box_spots().map(|spot| PaintedBox {
             node: spot.node,
             border: spot.rect,
-            seen: self.seen(spot, spot.rect, (0., 0.)),
+            seen: self.seen(spot, Affine::IDENTITY, (0., 0.)),
         })
     }
 
     /// The upright limits of where a node's first box is seen.
     pub fn first_box(&self, node: NodeId, scroll: (f32, f32)) -> Option<LayoutRect> {
         let spot = self.box_spots().find(|s| s.node == node)?;
-        Some(self.seen(spot, spot.rect, scroll))
+        Some(self.seen(spot, Affine::IDENTITY, scroll))
     }
 
     /// The same of a node's own texts, in the order they were painted.
@@ -264,22 +298,21 @@ impl Hits {
             .filter(move |s| s.node == node)
             .filter_map(move |spot| {
                 let Kind::Text { back } = &spot.kind else { return None };
-                let sheared = back
-                    .and_then(|b| b.inverse())
-                    .map_or(spot.rect, |m| m.bounds(spot.rect));
-                Some(self.seen(spot, sheared, scroll))
+                let shear = back.and_then(|b| b.inverse()).unwrap_or(Affine::IDENTITY);
+                Some(self.seen(spot, shear, scroll))
             })
     }
 
     /// A point where a node's first box was laid out, before what moves the box.
     pub fn local(&self, node: NodeId, at: (f32, f32), scroll: (f32, f32)) -> Option<(f32, f32)> {
         let spot = self.box_spots().find(|s| s.node == node)?;
-        Some(
-            self.around(spot.place)
-                .iter()
-                .rev()
-                .fold(at, |p, place| self.back(place, p, scroll)),
-        )
+        let at = (f64::from(at.0), f64::from(at.1));
+        let (x, y) = self
+            .around(spot.place)
+            .iter()
+            .rev()
+            .fold(at, |p, place| self.back(place, p, scroll));
+        Some((x as f32, y as f32))
     }
 
     fn box_spots(&self) -> impl Iterator<Item = &Spot> {
@@ -297,14 +330,25 @@ impl Hits {
         places
     }
 
-    fn seen(&self, spot: &Spot, r: LayoutRect, scroll: (f32, f32)) -> LayoutRect {
-        self.around(spot.place).into_iter().fold(r, |r, place| match place.how {
-            How::Moved(there, _) => there.bounds(r),
-            _ => {
-                let by = self.shift(place, scroll);
-                r.translate(by.0, by.1)
+    fn seen(&self, spot: &Spot, mut map: Affine, scroll: (f32, f32)) -> LayoutRect {
+        // Take the upright bounds once, after all the rotations and shears.
+        for place in self.around(spot.place) {
+            match place.how {
+                How::Moved(there, _) => map = there.then(&map),
+                _ => {
+                    let (dx, dy) = self.shift(place, scroll);
+                    map.0[4] += f64::from(dx);
+                    map.0[5] += f64::from(dy);
+                }
             }
-        })
+        }
+        // A translation preserves the size even if the two far edges round differently.
+        if map.0[..4] == Affine::IDENTITY.0[..4] {
+            let (x, y) = map.apply(spot.rect.x, spot.rect.y);
+            LayoutRect { x, y, ..spot.rect }
+        } else {
+            map.bounds(spot.rect)
+        }
     }
 
     /// How far a place moves on the drawing when the host scrolls it.
@@ -325,12 +369,12 @@ impl Hits {
         }
     }
 
-    fn back(&self, place: &Place, (x, y): (f32, f32), scroll: (f32, f32)) -> (f32, f32) {
+    fn back(&self, place: &Place, (x, y): (f64, f64), scroll: (f32, f32)) -> (f64, f64) {
         match place.how {
-            How::Moved(_, back) => back.apply(x, y),
+            How::Moved(_, Affine([a, b, c, d, e, f])) => (a * x + c * y + e, b * x + d * y + f),
             _ => {
                 let by = self.shift(place, scroll);
-                (x - by.0, y - by.1)
+                (x - f64::from(by.0), y - f64::from(by.1))
             }
         }
     }
@@ -390,6 +434,11 @@ impl Recorder {
 
     /// Goes inside a polygon. The answer goes to [`leave_polygon`](Self::leave_polygon).
     pub fn enter_polygon(&mut self, points: Vec<Point>, rule: FillRule) -> Option<u32> {
+        let points = if Polygon::can_cover(&points) {
+            points
+        } else {
+            Vec::new()
+        };
         self.hits.polygons.push(Polygon {
             points,
             rule,
@@ -428,7 +477,7 @@ impl Recorder {
             place: self.place,
             clip,
             polygon: self.polygon,
-            scroller: around.scroller.map(|s| s as u32),
+            scroller: around.scroller.and_then(|s| u32::try_from(s).ok()),
             kind,
         });
     }

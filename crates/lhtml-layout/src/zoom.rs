@@ -9,7 +9,7 @@ use lhtml_css::properties::{
     ComputedCornerRadius, ComputedLineHeight, GridTrack, ObjectViewBox, TrackBreadth, VerticalAlign,
 };
 use lhtml_css::transform::TransformFunction;
-use lhtml_css::values::{ComputedLength, ComputedLengthOrAuto, ComputedLengthOrNone, MAX_LENGTH};
+use lhtml_css::values::{ComputedLength, ComputedLengthOrAuto, ComputedLengthOrNone, clamp_length};
 
 /// A usable zoom factor: finite and positive, else 1.
 pub(crate) fn factor(zoom: f32) -> f32 {
@@ -17,7 +17,7 @@ pub(crate) fn factor(zoom: f32) -> f32 {
 }
 
 fn px(v: f32, z: f32) -> f32 {
-    (v * z).clamp(-MAX_LENGTH, MAX_LENGTH)
+    clamp_length(v * z)
 }
 
 fn length(l: ComputedLength, z: f32) -> ComputedLength {
@@ -60,9 +60,12 @@ fn corner(c: ComputedCornerRadius, z: f32) -> ComputedCornerRadius {
     ComputedCornerRadius(length(c.0, z), length(c.1, z))
 }
 
-/// Multiplies every absolute length of `s` by `z` (a factor other than 1).
+/// Multiplies every absolute length of `s` by the effective zoom.
 pub(crate) fn scale(s: &mut ComputedValues, z: f32) {
+    // Even finite, positive parent and child factors can multiply to infinity or zero.
+    let z = factor(z);
     s.contain_intrinsic_width = s.contain_intrinsic_width.map(|v| px(v, z));
+    s.text_control_width = s.text_control_width.map(|v| px(v, z));
     s.contain_intrinsic_height = s.contain_intrinsic_height.map(|v| px(v, z));
     for l in [
         &mut s.top,
@@ -192,6 +195,7 @@ pub(crate) fn scale(s: &mut ComputedValues, z: f32) {
 /// Scales a replaced element's natural size by `z`: zoom applies to natural dimensions too
 /// (an `<svg width="550">` in a zoomed section is 550 times the zoom wide).
 pub(crate) fn image(image: &mut crate::box_tree::ImageInfo, z: f32) {
+    let z = factor(z);
     image.width = px(image.width, z);
     image.height = px(image.height, z);
     if let Some(svg) = &mut image.svg {

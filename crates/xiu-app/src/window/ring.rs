@@ -62,6 +62,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             Some(Stop::Tab(id)) => self.use_bar(Bar::Select(id), &host),
             Some(Stop::CloseTab(id)) => self.use_bar(Bar::Close(id), &host),
             Some(Stop::NewTab) => self.use_bar(Bar::NewTab, &host),
+            Some(Stop::Plugin(_)) => {}
             None => {
                 if let Some(Stop::Tab(id) | Stop::CloseTab(id)) = self.pointer.focus.current() {
                     // The keys of the menu are those of the terminal's.

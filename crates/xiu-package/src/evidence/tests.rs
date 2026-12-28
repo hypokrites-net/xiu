@@ -8,7 +8,7 @@ use std::{
 
 const COMMIT: &str = "1111111111111111111111111111111111111111";
 const NEWER: &str = "2222222222222222222222222222222222222222";
-const BUILD: &str = "1.0.0.417";
+const BUILD: &str = "1.2.0.417";
 const TIME: &str = "2028-02-29T18:30:00Z";
 const PASS: &str = "running 1 test\ntest report::complete ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s";
 const PAGE: &str = "running 1 test\ntest page::page_set::frozen_page_set ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 641 filtered out; finished in 0.50s";
@@ -152,7 +152,7 @@ fn written_records_cover_all_kinds_and_both_manifests_without_mutation() {
     assert_eq!(snapshot(), before);
     assert!(!report.text.contains("fixture runner"));
 
-    fs::write(&windows, manifest_bytes(System::Windows, "1.0.0.418")).unwrap();
+    fs::write(&windows, manifest_bytes(System::Windows, "1.2.0.418")).unwrap();
     let report = command(&args).unwrap();
     assert!(!report.proven);
     assert!(
@@ -205,7 +205,7 @@ fn refusals_cover_bad_bytes_empty_truncated_foreign_and_unfinished_runs() {
         good.replace("test report::complete ... ok\n", ""),
         good.replace("xiu-evidence-exit 0", "xiu-evidence-exit 101"),
         good.replace("item tests", "item clippy"),
-        good.replace("1.0.0.417", "1.0.1.417"),
+        good.replace("1.2.0.417", "1.2.1.417"),
         good.replace("system linux-x86_64", "system other"),
         capture(
             System::Linux,

@@ -2,12 +2,19 @@
 use super::*;
 use std::path::{Path, PathBuf};
 use winit::event::MouseScrollDelta;
+use xiu_core::session_url::Launch;
 
 #[derive(Default)]
 pub(super) struct Html {}
 
 impl Html {
     pub(super) fn open_first(&mut self, _: Option<PathBuf>) {}
+
+    pub(super) fn look_in(&mut self, _: xiu_core::found::Sources) {}
+
+    pub(super) fn is_asked(&self) -> bool {
+        false
+    }
 }
 
 /// Without pages a file with such a name is a file like any other.
@@ -75,6 +82,39 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     pub(super) fn start_html(&mut self) {}
 
     pub(super) fn sync_html(&mut self) {}
+
+    pub(super) fn place_tab_page(&mut self) {}
+
+    pub(super) fn drop_page_under(&mut self) {}
+
+    pub(super) fn forget_tab_page(&mut self, _: u64) {}
+
+    pub(super) fn open_chosen(&mut self, _: &tabs::Launchers<'_>) -> bool {
+        false
+    }
+
+    /// A folder is shown by the system's own program.
+    pub(super) fn open_folder(&mut self, _: &Launch, _: &str, _: Option<u64>) -> bool {
+        false
+    }
+
+    pub(super) fn await_folder(&mut self, _: u64, _: &str) {}
+
+    pub(super) fn poll_folders(&mut self, _: u64, _: &mut Option<u64>) -> bool {
+        false
+    }
+
+    pub(super) fn folder_file_event(&mut self, _: &WindowEvent) -> bool {
+        false
+    }
+
+    pub(super) fn land_outside(&mut self, _: u64) -> bool {
+        false
+    }
+
+    pub(super) fn folder_cursor(&self) -> Option<winit::window::CursorIcon> {
+        None
+    }
 
     pub(super) fn end_html(&mut self) {}
 

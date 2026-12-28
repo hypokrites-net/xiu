@@ -171,7 +171,8 @@ impl Files for Disk {
     fn set_aside(&mut self, path: &str) -> io::Result<String> {
         let folder = self.aside.as_ref().ok_or(io::ErrorKind::Unsupported)?;
         let to = folder.join(format!(
-            "liminal-xiu-uninstalled-{}.exe",
+            "{}-uninstalled-{}.exe",
+            crate::product::ID,
             std::process::id()
         ));
         if fs::symlink_metadata(&to).is_ok() {

@@ -2,7 +2,7 @@
 //! `transform`, `translate`, `rotate` and `scale` about `transform-origin`, against the
 //! box `transform-box` names (css-transforms-1 §8), as one matrix in the element's parent's
 //! user space. The `transform` attribute is part of the cascade (`lhtml_css::hints`).
-use crate::loading::{SvgStyleRule, nested_viewport, svg_style_value, view_map};
+use crate::loading::{SvgRules, nested_viewport, view_map};
 use lhtml_css::StyleMap;
 use lhtml_css::properties::Display;
 use lhtml_css::transform::TransformBox;
@@ -25,8 +25,7 @@ pub(crate) struct SvgTransforms<'a> {
     doc: &'a Document,
     root: NodeId,
     styles: &'a StyleMap,
-    states: &'a lhtml_css::ElementStates,
-    sheet: &'a [SvgStyleRule],
+    sheet: &'a SvgRules<'a>,
     /// The user size of the root's viewport.
     size: [f32; 2],
     /// The first element of each `id`.
@@ -62,15 +61,13 @@ impl<'a> SvgTransforms<'a> {
         doc: &'a Document,
         root: NodeId,
         styles: &'a StyleMap,
-        states: &'a lhtml_css::ElementStates,
-        sheet: &'a [SvgStyleRule],
+        sheet: &'a SvgRules<'a>,
         size: [f32; 2],
     ) -> Self {
         Self {
             doc,
             root,
             styles,
-            states,
             sheet,
             size: view_map(doc, root, size).1,
             ids: OnceCell::new(),
@@ -163,7 +160,7 @@ impl<'a> SvgTransforms<'a> {
                     .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
                     .map(|(_, v)| v)
             })
-            .or_else(|| svg_style_value(self.sheet, self.doc, node, key, Some(self.states)))
+            .or_else(|| self.sheet.value(node, key))
             .or_else(|| self.doc.attr(node, key))?;
         Some(value.trim().trim_end_matches("!important").trim())
     }

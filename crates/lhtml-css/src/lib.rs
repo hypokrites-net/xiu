@@ -51,6 +51,6 @@ pub use hints::{HtmlPresentationalHints, NoHints, PresentationalHints};
 pub use layers::SheetUse;
 pub use media::{ColorScheme, InputDevices, MediaContext, Pointer};
 pub use properties::{ComputedValues, Counter, CounterList, LonghandId, PropertyDeclaration, ShorthandId};
-pub use selectors::{ElementStates, FormStates, ScrollStates, StateUse};
+pub use selectors::{ElementStates, FormStates, ScrollStates, StateSubjects, StateUse};
 pub use stylesheet::{MAX_IMAGE_REFERENCES, MAX_IMPORT_REFERENCES, Origin, StyleSheet};
 pub use values::{Color, MAX_FONT_SIZE, MAX_LENGTH, Rgba, clamp_length};

@@ -651,7 +651,6 @@ impl<'a> Tokenizer<'a> {
         if end {
             if !tag.attrs.is_empty() {
                 self.error(ParseErrorCode::EndTagWithAttributes);
-                tag.attrs.clear();
             }
             if tag.self_closing {
                 self.error(ParseErrorCode::EndTagWithTrailingSolidus);

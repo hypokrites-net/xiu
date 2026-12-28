@@ -14,6 +14,8 @@ pub(crate) struct Started {
     /// The executable that was started, a path or a file name. Not the profile's display name.
     pub program: String,
     pub kind: Kind,
+    /// The connection of a telnet session, which has no program.
+    pub telnet: Option<std::sync::Arc<super::telnet::Link>>,
 }
 
 #[derive(Debug)]
@@ -96,6 +98,17 @@ pub(crate) trait Starter {
         Err(StartError::program(program, "not on this system"))
     }
 
+    /// As [`Self::start`], with pipes for the program's data beside its terminal ([`Spawned::take_data`]).
+    fn start_data(
+        &self,
+        tab: Option<u64>,
+        size: Size,
+        folder: &str,
+        args: &[String],
+    ) -> Result<Started, StartError> {
+        self.start(tab, size, folder, args)
+    }
+
     /// Start the session's workers separately: a thread can fail to start even after the
     /// operating system has successfully created the pty and its child.
     fn connect(
@@ -118,6 +131,8 @@ pub(crate) struct WslStarter;
 pub(crate) struct SshStarter;
 pub(super) const WSL: &str = "WSL";
 pub(super) const SSH: &str = "SSH";
+#[cfg(any(windows, target_os = "linux"))]
+const SFTP: &str = "SFTP";
 
 /// What the window knows when it starts and every tab needs. Tabs start on the window's thread.
 #[derive(Default)]
@@ -173,6 +188,8 @@ enum WindowsShell {
     PowerShell,
     Wsl,
     Ssh,
+    /// The SSH client as the way to another computer's files.
+    Sftp,
 }
 
 #[cfg(windows)]
@@ -183,6 +200,7 @@ impl WindowsShell {
             Self::PowerShell => (Profile::WindowsPowerShell, "Windows PowerShell"),
             Self::Wsl => (Profile::Wsl, WSL),
             Self::Ssh => (Profile::Ssh, SSH),
+            Self::Sftp => (Profile::Ssh, SFTP),
         }
     }
 }
@@ -204,7 +222,7 @@ fn windows_start(
     let program = resolve::program(profile, probe)
         .map_err(|_| StartError::io(name, io::ErrorKind::NotFound.into()))?;
     let vars = match shell {
-        WindowsShell::Ssh => env::windows_ssh_vars(&source, &additions(None)),
+        WindowsShell::Ssh | WindowsShell::Sftp => env::windows_ssh_vars(&source, &additions(None)),
         WindowsShell::PowerShell | WindowsShell::Wsl => {
             env::windows_tab_vars(&source, &additions(tab))
         }
@@ -221,6 +239,7 @@ fn windows_start(
         env: env::windows_block(&vars),
         size,
         flags: windows::Flags::tab(),
+        pipes: matches!(shell, WindowsShell::Sftp),
     })
 }
 
@@ -244,6 +263,7 @@ fn windows_spawn(
         profile: name.to_owned(),
         program: start.program,
         kind: Kind::Conpty,
+        telnet: None,
     })
 }
 
@@ -296,6 +316,7 @@ fn windows_program_start(
         env: env::windows_block(&vars),
         size,
         flags: windows::Flags::tab(),
+        pipes: false,
     };
     Ok((start, program_name(&file)))
 }
@@ -333,6 +354,7 @@ impl Starter for SystemStarter {
             profile,
             program: start.program,
             kind: Kind::Conpty,
+            telnet: None,
         })
     }
 }
@@ -367,6 +389,17 @@ impl Starter for SshStarter {
         windows_spawn(WindowsShell::Ssh, tab, size, folder, args)
     }
 
+    #[cfg(windows)]
+    fn start_data(
+        &self,
+        tab: Option<u64>,
+        size: Size,
+        folder: &str,
+        args: &[String],
+    ) -> Result<Started, StartError> {
+        windows_spawn(WindowsShell::Sftp, tab, size, folder, args)
+    }
+
     #[cfg(target_os = "linux")]
     fn start(
         &self,
@@ -376,6 +409,17 @@ impl Starter for SshStarter {
         args: &[String],
     ) -> Result<Started, StartError> {
         linux_spawn(LinuxShell::Ssh, tab, size, folder, args)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_data(
+        &self,
+        tab: Option<u64>,
+        size: Size,
+        folder: &str,
+        args: &[String],
+    ) -> Result<Started, StartError> {
+        linux_spawn(LinuxShell::Sftp, tab, size, folder, args)
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -389,6 +433,8 @@ impl Starter for SshStarter {
 enum LinuxShell {
     Login,
     Ssh,
+    /// The SSH client as the way to another computer's files.
+    Sftp,
 }
 
 #[cfg(target_os = "linux")]
@@ -409,6 +455,7 @@ fn linux_start<'a>(
     let name = match shell {
         LinuxShell::Login => "Login shell",
         LinuxShell::Ssh => SSH,
+        LinuxShell::Sftp => SFTP,
     };
     let (account, source) = probe();
     let (profile, program, arg0, home, env) = match shell {
@@ -418,16 +465,16 @@ fn linux_start<'a>(
             let env = xiu_pty::env::unix_tab_vars(&source, &additions(tab));
             (profile, sh.program, sh.arg0, sh.home, env)
         }
-        LinuxShell::Ssh => {
+        LinuxShell::Ssh | LinuxShell::Sftp => {
             let ssh = xiu_pty::shell::ssh_client(account)
-                .ok_or_else(|| StartError::io(SSH, io::ErrorKind::NotFound.into()))?;
+                .ok_or_else(|| StartError::io(name, io::ErrorKind::NotFound.into()))?;
             // As `env::windows_ssh_vars` says: the short list and the user's agent.
             let mut env = xiu_pty::env::unix_vars(&source, &additions(None));
             if let Some(socket) = ssh.agent {
                 env.push((b"SSH_AUTH_SOCK".to_vec(), socket.into_bytes()));
             }
             (
-                SSH.to_owned(),
+                name.to_owned(),
                 ssh.program.into(),
                 ssh.arg0.into(),
                 ssh.home,
@@ -448,6 +495,7 @@ fn linux_start<'a>(
                 folder.into()
             }),
             size,
+            pipes: matches!(shell, LinuxShell::Sftp),
         },
     ))
 }
@@ -486,6 +534,7 @@ fn linux_program_start<'a>(
                 folder.into()
             }),
             size,
+            pipes: false,
         },
     ))
 }
@@ -510,6 +559,7 @@ fn linux_spawn(
         profile,
         program: start.program,
         kind: Kind::Linux,
+        telnet: None,
     })
 }
 
@@ -546,6 +596,7 @@ impl Starter for SystemStarter {
             profile,
             program: start.program,
             kind: Kind::Linux,
+            telnet: None,
         })
     }
 }
@@ -953,6 +1004,21 @@ mod tests {
         );
         assert_eq!(shell.profile().1, SSH);
         assert!(xiu_pty::running::is_opaque(shell.profile().1));
+        // The way to its files is the same client with the same few variables, and only its data has pipes.
+        assert!(!start.pipes);
+        let account = || {
+            Ok(vec![
+                (env::wide("USERPROFILE"), env::wide(r"D:\account")),
+                (env::wide("SSH_ASKPASS"), env::wide("discard")),
+            ])
+        };
+        let shell = WindowsShell::Sftp;
+        let start = windows_start(shell, Some(7), size, "", &args, &files, account).unwrap();
+        assert_eq!((start.program.as_str(), start.pipes), (files.0, true));
+        let vars = env::parse_windows_block(&start.env);
+        for gone in ["SSH_ASKPASS", "XIU_SOCKET", "XIU_TAB"] {
+            assert_eq!(env::lookup(&vars, gone), None, "{gone}");
+        }
     }
 
     #[test]
@@ -1104,5 +1170,14 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k.starts_with(b"XIU_") || v == b"discard" || v == b"/wrong")
         );
+        // The way to its files is the same client with the same few variables, and only its data has pipes.
+        assert!(!start.pipes);
+        let (profile, files) = linux_start(LinuxShell::Sftp, Some(7), size, "", &args, || {
+            let secret = (b"SSH_ASKPASS".to_vec(), b"discard".to_vec());
+            (&Account(true), vec![secret])
+        })
+        .unwrap();
+        assert_eq!((profile.as_str(), files.pipes), (SFTP, true));
+        assert_eq!((&files.program, &files.env), (&start.program, &start.env));
     }
 }

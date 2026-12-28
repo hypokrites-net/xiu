@@ -75,7 +75,7 @@ pub(crate) struct Budget {
 }
 
 #[derive(Clone)]
-struct ItemCost {
+pub(crate) struct ItemCost {
     fragments: usize,
     glyphs: usize,
     counts: HashMap<NodeId, usize>,
@@ -99,7 +99,7 @@ impl Budget {
 
     // Keep speculative item costs separate until flex sizing decides
     // whether the fragment survives. Shaped segments stay cached either way.
-    fn begin_measurement(&mut self) -> Self {
+    pub(crate) fn begin_measurement(&mut self) -> Self {
         let mut local = Self::new(self.per_node, self.fragments, self.glyphs);
         local.cached_glyphs = self.cached_glyphs;
         // Move the live counts so nested work sees all prior usage. Only
@@ -109,7 +109,7 @@ impl Budget {
         std::mem::replace(self, local)
     }
 
-    fn end_measurement(&mut self, mut saved: Self) -> ItemCost {
+    pub(crate) fn end_measurement(&mut self, mut saved: Self) -> ItemCost {
         saved.cached_glyphs = self.cached_glyphs;
         saved.counts = std::mem::take(&mut self.counts);
         let counts = self.delta.take().unwrap();
@@ -262,6 +262,7 @@ pub(crate) fn layout_with_budget(
         drop_cap_truncated: false,
         root: None,
         viewport: size,
+        scroll_bars_hidden: false,
         scrollable: size,
         page_scroll: (0., 0.),
         canvas_background: lhtml_css::Rgba::TRANSPARENT,
@@ -289,6 +290,7 @@ pub(crate) fn layout_with_budget(
         joined: HashMap::new(),
         first_line_fonts: HashMap::new(),
         fonts: HashMap::new(),
+        fitted_styles: HashMap::new(),
         floats: crate::float::Floats::default(),
         line_floats: Vec::new(),
         float_layouts: HashMap::new(),
@@ -402,7 +404,8 @@ pub(crate) struct Layout<'a> {
     /// The floats among the lines that inline layout gave last, each with the index of the line
     /// it comes before.
     pub(crate) line_floats: Vec<(usize, BoxFragment)>,
-    /// Floats of the paragraphs being balanced, laid out once for every attempt.
+    /// Floats of the paragraphs being balanced or fitted, and atomic inlines of the latter, laid
+    /// out once for every attempt.
     pub(crate) float_layouts: HashMap<BoxId, BoxFragment>,
     floating: bool,
     pub(crate) tree: &'a BoxTree,
@@ -425,6 +428,8 @@ pub(crate) struct Layout<'a> {
     pub(crate) first_line_fonts: HashMap<BoxId, Rc<crate::inline::FirstLineFonts>>,
     /// Font metrics by style (the tree keeps every style alive while it runs).
     pub(crate) fonts: HashMap<usize, FontInfo>,
+    /// Styles that `text-fit` has scaled, by the style's address and the factor's bits.
+    pub(crate) fitted_styles: HashMap<(usize, u32), Arc<ComputedValues>>,
     /// The block container whose `text-overflow` and `overflow` apply to the lines of the
     /// anonymous block being laid out (css-overflow-3 §5.1); taken on entry to each box.
     text_overflow_host: Option<BoxId>,
@@ -865,15 +870,26 @@ fn definite_height(style: &ComputedValues, cb_height: Option<f32>) -> bool {
 /// `align-content` say. A line taller than the field sticks out evenly on both sides, into the
 /// padding first: what overflowed at the end alone would be cut off sooner.
 pub(crate) fn centre_content(style: &ComputedValues, room: f32, children: &mut [Fragment]) {
-    let centred = style.text_field
-        || matches!(
-            style.display,
-            Display::Block | Display::InlineBlock | Display::FlowRoot | Display::ListItem
-        ) && style.align_content == lhtml_css::properties::Alignment::Center;
-    if !centred || style.writing_mode != WritingMode::HorizontalTb {
+    use lhtml_css::properties::Alignment as A;
+    if style.writing_mode != WritingMode::HorizontalTb {
         return;
     }
-    let dy = if style.text_field { room } else { room.max(0.) } / 2.;
+    let dy = if style.text_field {
+        room / 2.
+    } else if matches!(
+        style.display,
+        Display::Block | Display::InlineBlock | Display::FlowRoot | Display::ListItem
+    ) {
+        // CSS Align 3 §5.1.1: distribute the contents of a block as
+        // one subject. Its line baselines travel with that subject.
+        match style.align_content {
+            A::Center | A::SafeCenter => room.max(0.) / 2.,
+            A::End | A::SafeEnd | A::FlowEnd | A::FlexEnd | A::SafeFlexEnd => room.max(0.),
+            _ => return,
+        }
+    } else {
+        return;
+    };
     for child in children {
         match child {
             Fragment::Box(b) if !b.style.position.is_absolute() => b.content.y += dy,
@@ -1022,7 +1038,6 @@ fn opacity_group(style: &ComputedValues, kept: Vec<Fragment>) -> Fragment {
         scrollable_overflow: None,
         scroll_offset: (0., 0.),
         scroll_origin: (0., 0.),
-        scroll_thumb: None,
         border_gap: None,
         flex_baselines: [None; 2],
     })
@@ -1204,7 +1219,7 @@ impl Layout<'_> {
         // Tables cannot shrink below the grid's minimum, even under a
         // definite width or max-width. Keep larger author minima.
         if table
-            && let Some(min) = self.table_min_width(id)
+            && let Some(min) = self.table_min_width(id, edge)
             && min + extra > resolve_size(style.min_width, basis).unwrap_or(0.)
         {
             style.min_width = ComputedLengthOrAuto::Length(ComputedLength::Px(min + extra));
@@ -1351,16 +1366,19 @@ impl Layout<'_> {
             .or_else(|| {
                 // Shared intrinsic width for floats (§10.3.5) and the outer
                 // auto table wrapper (§17.5.2.2).
-                (style.display == Display::Table || matches!(style.width, ComputedLengthOrAuto::Intrinsic(_))).then(
-                    || {
-                        let margin = margins_auto_zero(&style, cb.width);
-                        let (height, min, max) =
-                            block_heights(&style, cb.height, padding.vertical() + border.vertical());
-                        self.with_intrinsic_height(id, height.map(|h| clamp(h, min, max)), |layout| {
-                            layout.shrink_to_fit(id, available - margin.horizontal() - horizontal)
-                        })
-                    },
-                )
+                (style.display == Display::Table
+                    || style.text_control_width.is_some()
+                    || matches!(
+                        style.width,
+                        ComputedLengthOrAuto::Intrinsic(_) | ComputedLengthOrAuto::FitContent(_)
+                    ))
+                .then(|| {
+                    let margin = margins_auto_zero(&style, cb.width);
+                    let (height, min, max) = block_heights(&style, cb.height, padding.vertical() + border.vertical());
+                    self.with_intrinsic_height(id, height.map(|h| clamp(h, min, max)), |layout| {
+                        layout.preferred_width(id, cb.width, room, margin.horizontal() + horizontal)
+                    })
+                })
             });
         let (width, margin_left, margin_right) =
             block_width(&style, cb.width, available, horizontal, specified, direction);
@@ -1409,7 +1427,6 @@ impl Layout<'_> {
             scrollable_overflow: None,
             scroll_offset: (0., 0.),
             scroll_origin: (0., 0.),
-            scroll_thumb: None,
             border_gap: None,
             flex_baselines,
         };
@@ -1567,8 +1584,15 @@ impl Layout<'_> {
             if matches!(basis, HeightBasis::Indefinite) {
                 children_cb.height = None;
             }
-            let flow_once =
-                |layout: &mut Self| layout.flow_in_context(id, children_cb, establishes_bfc, start_collapses);
+            let flow_once = |layout: &mut Self| {
+                let layout_contents =
+                    |layout: &mut Self| layout.flow_in_context(id, children_cb, establishes_bfc, start_collapses);
+                if grid::lane_tolerance_uses_containing_height(style) && children_cb.height.is_none() {
+                    layout.with_intrinsic_height(id, cb_height, layout_contents)
+                } else {
+                    layout_contents(layout)
+                }
+            };
             let (flow, bottom) = if auto_clamp(style) && style.writing_mode == WritingMode::HorizontalTb {
                 self.auto_clamped(
                     id,
@@ -2517,7 +2541,6 @@ impl Layout<'_> {
             scrollable_overflow: None,
             scroll_offset: (0., 0.),
             scroll_origin: (0., 0.),
-            scroll_thumb: None,
             border_gap: None,
             flex_baselines: [None; 2],
         };
@@ -2659,7 +2682,6 @@ impl Layout<'_> {
                 scrollable_overflow: None,
                 scroll_offset: (0., 0.),
                 scroll_origin: (0., 0.),
-                scroll_thumb: None,
                 border_gap: None,
                 flex_baselines: [None; 2],
             };
@@ -2680,15 +2702,25 @@ impl Layout<'_> {
             match self.table_width(id, resolve_size(style.width, Some(cb.width))) {
                 Some(w) => content_size(w, &style, horizontal),
                 None => {
-                    // shrink-to-fit (CSS 2.1 10.3.9), for the height that is already known
-                    let available = cb.width - margin.horizontal() - horizontal;
-                    let height = if grid::lane_repeat_transfers_min_height(&style) {
+                    // CSS 2.1 §10.3.9: shrink to fit using the known height.
+                    // A definite preferred height also gives descendants
+                    // their percentage basis during this measurement.
+                    let height = if grid::lane_repeat_transfers_min_height(&style)
+                        || grid::lane_tolerance_uses_containing_height(&style)
+                    {
                         cb.height
                     } else {
-                        forced_height
+                        forced_height.or_else(|| {
+                            let (height, min, max) =
+                                block_heights(&style, cb.height, padding.vertical() + border.vertical());
+                            height.map(|height| clamp(height, min, max))
+                        })
                     };
-                    self.with_intrinsic_height(id, height, |layout| layout.shrink_to_fit(id, available))
-                        .max(transferred_minimum(&style, cb.height, padding, border).unwrap_or_default())
+                    let outer = margin.horizontal() + horizontal;
+                    self.with_intrinsic_height(id, height, |layout| {
+                        layout.preferred_width(id, cb.width, cb.width - outer, outer)
+                    })
+                    .max(transferred_minimum(&style, cb.height, padding, border).unwrap_or_default())
                 }
             }
         };
@@ -2731,7 +2763,6 @@ impl Layout<'_> {
             scrollable_overflow: None,
             scroll_offset: (0., 0.),
             scroll_origin: (0., 0.),
-            scroll_thumb: None,
             border_gap: None,
             flex_baselines,
         };
@@ -2740,6 +2771,16 @@ impl Layout<'_> {
         }
         wrap_fieldset_content(&mut fragment);
         fragment
+    }
+
+    // Sizing 4 §3.2. fit-content() substitutes its argument for the
+    // available margin-box space, even with border-box sizing.
+    pub(crate) fn preferred_width(&mut self, id: BoxId, basis: f32, available: f32, outer: f32) -> f32 {
+        let room = match self.tree.get(id).style.width {
+            ComputedLengthOrAuto::FitContent(limit) => limit.resolve(Some(basis)) - outer,
+            _ => available,
+        };
+        self.shrink_to_fit(id, room)
     }
 
     /// CSS 2.2 §§10.3.5, 10.3.7 and 10.3.9.
@@ -2790,6 +2831,9 @@ impl Layout<'_> {
                 .unwrap_or_else(|| grid::empty_grid_extent(b, columns));
             return (width, width);
         }
+        if let Some(width) = b.style.text_control_width {
+            return (width, width);
+        }
         if columns {
             let height = self.intrinsic_row_heights.get(&id).copied().flatten();
             let fragment = self.vertical_box(
@@ -2826,6 +2870,12 @@ impl Layout<'_> {
             };
         }
         let flex = uses_flex_layout(&b.style);
+        if flex
+            && b.style.writing_mode != WritingMode::HorizontalTb
+            && let Some(line) = self.empty_flex_line(b)
+        {
+            return (line, line);
+        }
         let intrinsic_row = flex && horizontal_main(&b.style);
         let flex_height = flex.then(|| self.intrinsic_flex_height(id)).flatten();
         // With a single implicit row and auto placement each item in
@@ -2944,7 +2994,7 @@ impl Layout<'_> {
                     clamp(w, lower, upper)
                 };
                 let (min, max) = (contribution(min), contribution(max));
-                widths.0 = if b.style.flex_wrap == lhtml_css::properties::FlexWrap::Nowrap {
+                widths.0 = if b.style.used_flex_wrap() == lhtml_css::properties::FlexWrap::Nowrap {
                     widths.0 + gutter + min
                 } else {
                     widths.0.max(min)
@@ -2995,8 +3045,7 @@ impl Layout<'_> {
         let outer = horizontal + margin.horizontal();
         if let BoxKind::Replaced(content) = &b.kind {
             let height = self.intrinsic_row_heights.get(&id).copied().flatten();
-            let (width, _) = replaced_dimensions(&style, content, None, height, padding, border);
-            return (width + outer, width + outer);
+            return replaced_intrinsic_widths(&style, content, height, padding, border, outer);
         }
         let mut style = style;
         self.intrinsic_limits(id, &mut style, f32::INFINITY, horizontal, None);
@@ -3020,6 +3069,10 @@ impl Layout<'_> {
                     match style.width {
                         ComputedLengthOrAuto::Intrinsic(IntrinsicWidth::MinContent) => (min, min),
                         ComputedLengthOrAuto::Intrinsic(IntrinsicWidth::MaxContent) => (max, max),
+                        ComputedLengthOrAuto::FitContent(ComputedLength::Px(room)) => {
+                            let fit = clamp(room - outer, min, max);
+                            (fit, fit)
+                        }
                         _ => {
                             let least = transferred_minimum(&style, None, padding, border).unwrap_or_default();
                             (min.max(least), max.max(least))
@@ -3054,7 +3107,7 @@ pub(crate) fn wrap_fieldset_content(fieldset: &mut BoxFragment) {
         _ => Display::Block,
     };
     port.flex_direction = style.flex_direction;
-    port.flex_wrap = style.flex_wrap;
+    port.flex_wrap = style.used_flex_wrap();
     port.align_content = style.align_content;
     port.justify_content = style.justify_content;
     port.border_top_left_radius = style.border_top_left_radius;
@@ -3100,7 +3153,6 @@ pub(crate) fn wrap_fieldset_content(fieldset: &mut BoxFragment) {
         scrollable_overflow: None,
         scroll_offset: (0., 0.),
         scroll_origin: (0., 0.),
-        scroll_thumb: None,
         border_gap: None,
         flex_baselines: [None; 2],
     }));
@@ -3197,6 +3249,45 @@ fn replaced_ratio(content: &ReplacedContent, style: &ComputedValues) -> Option<f
         ReplacedContent::Canvas { width, height } if *width > 0. && *height > 0. => Some(width / height),
         _ => content.image().and_then(natural_ratio),
     }
+}
+
+fn percentage_max(max: ComputedLengthOrNone) -> bool {
+    matches!(max, ComputedLengthOrNone::Length(length) if !matches!(length, ComputedLength::Px(_)))
+}
+
+fn percentage_size(size: ComputedLengthOrAuto) -> bool {
+    matches!(size, ComputedLengthOrAuto::Length(length) if !matches!(length, ComputedLength::Px(_)))
+}
+
+// CSS Sizing 3 §5.2.1. Treat cyclic percentages in a replaced width or
+// max-width as auto/none for max-content and resolve them against zero
+// for min-content. Both minima still apply, including ratio transfer.
+fn replaced_intrinsic_widths(
+    style: &ComputedValues,
+    content: &ReplacedContent,
+    height: Option<f32>,
+    padding: Edges,
+    border: Edges,
+    outer: f32,
+) -> (f32, f32) {
+    let width = replaced_dimensions(style, content, None, height, padding, border).0;
+    if !percentage_size(style.width) && !percentage_max(style.max_width) {
+        return (width + outer, width + outer);
+    }
+    let min = replaced_dimensions(style, content, Some(0.), height, padding, border).0;
+    let dy = padding.vertical() + border.vertical();
+    let dx = padding.horizontal() + border.horizontal();
+    let transferred = resolve_size(style.min_height, Some(0.)).and_then(|h| {
+        let h = content_size(h, style, dy);
+        if style.aspect_ratio.is_none_or(|r| r.auto)
+            && let Some(ratio) = replaced_ratio(content, style)
+        {
+            return Some(lhtml_css::clamp_length(h * ratio));
+        }
+        ratio_size(style, h, dy, dx, true)
+    });
+    let min = min.max(transferred.unwrap_or_default());
+    (min + outer, width.max(min) + outer)
 }
 
 fn replaced_dimensions(

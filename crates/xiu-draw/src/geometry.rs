@@ -206,6 +206,35 @@ impl Shape {
         }
     }
 
+    /// This clip without what lies far outside `viewport`. A clip of one axis only is millions of pixels long in the
+    /// other, and so far from its corner the shader cannot tell a pixel from the next.
+    pub fn within(mut self, viewport: Bounds) -> Self {
+        let [a, b, c, d, e, f] = self.transform.0;
+        let upright = b == 0. && c == 0. && a != 0. && d != 0.;
+        if !upright || self.scissor_clip() || self.corners.iter().any(|r| r.width != 0.) {
+            return self;
+        }
+        let cut = |start: &mut f32, size: &mut f32, scale: f32, offset: f32, low: u32, len: u32| {
+            const ROOM: f64 = 8.;
+            let local = |device: f64| (device - f64::from(offset)) / f64::from(scale);
+            let ends = [
+                local(f64::from(low) - ROOM),
+                local(f64::from(low) + f64::from(len) + ROOM),
+            ];
+            let (from, to) = (f64::from(*start), f64::from(*start) + f64::from(*size));
+            let (first, last) = (ends[0].min(ends[1]), ends[0].max(ends[1]));
+            if from < first || to > last {
+                let from = from.max(first);
+                *size = (to.min(last) - from).max(0.) as f32;
+                *start = from as f32;
+            }
+        };
+        let r = &mut self.rect;
+        cut(&mut r.x, &mut r.width, a, e, viewport.x, viewport.w);
+        cut(&mut r.y, &mut r.height, d, f, viewport.y, viewport.h);
+        self
+    }
+
     pub fn border(
         transform: Affine,
         rect: Rect,
@@ -271,14 +300,24 @@ impl Shape {
         };
         Self {
             mode: Mode::Image,
+            // How much of the picture is shown, across and down.
+            widths: [1., 1., 0., 0.],
             nearest,
             ..Self::rect(transform, rect, Color::WHITE, None)
         }
     }
 
-    pub fn composite(bounds: Bounds, opacity: f32) -> Self {
+    /// The layer with these bounds, from the upper left corner of its surface.
+    pub fn composite(bounds: Bounds, surface: &wgpu::Texture, opacity: f32) -> Self {
+        let part = |side: u32, whole: u32| side as f32 / whole as f32;
         Self {
             opacity,
+            widths: [
+                part(bounds.w, surface.width()),
+                part(bounds.h, surface.height()),
+                0.,
+                0.,
+            ],
             ..Self::image(Affine::IDENTITY, bounds.rect(), ImageRendering::Pixelated)
         }
     }
@@ -306,6 +345,43 @@ impl Shape {
                 .iter()
                 .flatten()
                 .all(|v| v.is_finite() && v.fract() == 0.)
+    }
+
+    /// Whether this clip leaves every pixel of `ink` as it is. In doubt it does not say so.
+    pub fn spares(&self, ink: Bounds) -> bool {
+        /// Past the soft edge, which reaches less than a pixel inward.
+        const EDGE: f32 = 2.;
+        let [a, b, c, d, ..] = self.transform.0;
+        let round = self.corners.iter().any(|r| r.width != 0.);
+        if self.mode != Mode::Clip || b != 0. || c != 0. || (round && a.abs() != d.abs()) {
+            return false;
+        }
+        let ends = |axis: usize, from: u32, size: u32| {
+            let [start, _, end, _] = self.vertices().map(|v| v[axis]);
+            let (from, to) = (from as f32, (from + size) as f32);
+            let (first, last) = (from - start.min(end), start.max(end) - to);
+            // The distance from the start and the end of the shape's own axis.
+            if start <= end {
+                [first, last]
+            } else {
+                [last, first]
+            }
+        };
+        let [left, right] = ends(0, ink.x, ink.w);
+        let [top, bottom] = ends(1, ink.y, ink.h);
+        // False also where a number is none.
+        [left, right, top, bottom].iter().all(|v| *v >= EDGE)
+            && [(left, top), (right, top), (right, bottom), (left, bottom)]
+                .iter()
+                .zip(self.corners)
+                .all(|(&(x, y), r)| x >= r.width * a.abs() + EDGE || y >= r.height * d.abs() + EDGE)
+    }
+
+    /// Whether nothing of it is drawn outside of `bounds`. The soft edge of a skewed one reaches further at its sharp
+    /// corners.
+    pub fn stays_in_bounds(&self) -> bool {
+        let [a, b, c, d, ..] = self.transform.0;
+        !self.antialias() || (b == 0. && c == 0.) || (a == 0. && d == 0.)
     }
 
     pub fn bounds(&self, viewport: Bounds) -> Bounds {
@@ -336,15 +412,58 @@ impl Shape {
 }
 
 // The fixed 256-byte slot meets the device descriptor's uniform-offset alignment.
-// Each binding exposes just one slot, including on the 16 KiB uniform limit of the smallest devices.
 pub(crate) const COMMAND_BYTES: usize = 256;
 pub(crate) const CHUNK_BYTES: usize = 64 * 1024;
+/// So many shapes go into one draw call: a binding shows no more than the 16 KiB of uniforms of the smallest devices.
+const RUN: usize = 16 * 1024 / COMMAND_BYTES;
+/// A binding that starts at the last slot of a chunk reaches past it.
+const PADDING: usize = (RUN - 1) * COMMAND_BYTES;
 
+/// Shapes one after the other that differ in their numbers alone.
+struct Run {
+    pipeline: wgpu::RenderPipeline,
+    textures: (wgpu::TextureView, wgpu::TextureView, bool),
+    /// Each of the four sides of a border is an instance, so such a shape is alone.
+    sides: bool,
+    start: usize,
+    shapes: usize,
+}
+
+/// The numbers of the shapes, and the draw calls that are not recorded yet.
 #[derive(Default)]
 pub(crate) struct Commands {
     chunk: Option<(wgpu::Buffer, wgpu::BindGroup)>,
-    offset: usize,
+    bytes: Vec<u8>,
+    run: Option<Run>,
     textures: HashMap<(wgpu::TextureView, wgpu::TextureView, bool), wgpu::BindGroup>,
+    /// Draw calls so far.
+    pub draws: usize,
+}
+
+impl Commands {
+    /// Records what waits. Before the pass ends and before anything else is recorded in it, also another scissor.
+    pub fn flush(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(run) = self.run.take() else {
+            return;
+        };
+        let (_, uniform) = self.chunk.as_ref().expect("a run is in a chunk");
+        pass.set_pipeline(&run.pipeline);
+        pass.set_bind_group(0, uniform, &[run.start as u32]);
+        pass.set_bind_group(1, &self.textures[&run.textures], &[]);
+        let instances = if run.sides { 4 } else { run.shapes as u32 };
+        pass.draw(0..4, 0..instances);
+        self.draws += 1;
+    }
+
+    /// Hands the numbers over. Before the commands are submitted.
+    pub fn upload(&mut self, queue: &wgpu::Queue) {
+        if let Some((buffer, _)) = self.chunk.take()
+            && !self.bytes.is_empty()
+        {
+            queue.write_buffer(&buffer, 0, &self.bytes);
+        }
+        self.bytes.clear();
+    }
 }
 
 pub(crate) struct Paint<'a> {
@@ -428,7 +547,7 @@ impl Geometry {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(COMMAND_BYTES as u64),
+                    min_binding_size: wgpu::BufferSize::new((RUN * COMMAND_BYTES) as u64),
                 },
             }],
         });
@@ -529,6 +648,7 @@ impl Geometry {
         }
     }
 
+    /// Adds a shape. It is recorded with those after it, by `Commands::flush`.
     pub fn draw(
         &self,
         device: &wgpu::Device,
@@ -537,14 +657,14 @@ impl Geometry {
         pass: &mut wgpu::RenderPass<'_>,
         paint: Paint<'_>,
     ) {
-        if commands.offset == CHUNK_BYTES {
-            commands.chunk = None;
-            commands.offset = 0;
+        if commands.bytes.len() == CHUNK_BYTES {
+            commands.flush(pass);
+            commands.upload(queue);
         }
-        let (buffer, uniform) = commands.chunk.get_or_insert_with(|| {
+        commands.chunk.get_or_insert_with(|| {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Page paint commands"),
-                size: CHUNK_BYTES as u64,
+                size: (CHUNK_BYTES + PADDING) as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -556,7 +676,7 @@ impl Geometry {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &buffer,
                         offset: 0,
-                        size: wgpu::BufferSize::new(COMMAND_BYTES as u64),
+                        size: wgpu::BufferSize::new((RUN * COMMAND_BYTES) as u64),
                     }),
                 }],
             });
@@ -564,9 +684,31 @@ impl Geometry {
         });
         let img = paint.image.unwrap_or(&self.dummy);
         let mask = paint.mask.map_or(&self.dummy, |(view, _)| view);
-        let textures = commands
+        let textures = (img.clone(), mask.clone(), paint.shape.nearest);
+        let pipeline = if paint.shape.mode == Mode::Underlay {
+            self.underlay
+                .as_ref()
+                .expect("underlay on colour attachment")
+        } else {
+            &self.pipeline
+        };
+        let sides = paint.shape.mode == Mode::Sides;
+        let start = commands.bytes.len();
+        commands.bytes.extend_from_slice(&paint.uniform());
+        if let Some(run) = &mut commands.run
+            && !sides
+            && !run.sides
+            && run.shapes < RUN
+            && run.pipeline == *pipeline
+            && run.textures == textures
+        {
+            run.shapes += 1;
+            return;
+        }
+        commands.flush(pass);
+        commands
             .textures
-            .entry((img.clone(), mask.clone(), paint.shape.nearest))
+            .entry(textures.clone())
             .or_insert_with(|| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Page images and clip"),
@@ -589,23 +731,13 @@ impl Geometry {
                     ],
                 })
             });
-        queue.write_buffer(buffer, commands.offset as u64, &paint.uniform());
-        pass.set_pipeline(if paint.shape.mode == Mode::Underlay {
-            self.underlay
-                .as_ref()
-                .expect("underlay on colour attachment")
-        } else {
-            &self.pipeline
+        commands.run = Some(Run {
+            pipeline: pipeline.clone(),
+            textures,
+            sides,
+            start,
+            shapes: 1,
         });
-        pass.set_bind_group(0, &*uniform, &[commands.offset as u32]);
-        pass.set_bind_group(1, &*textures, &[]);
-        let count = if paint.shape.mode == Mode::Sides {
-            4
-        } else {
-            1
-        };
-        pass.draw(0..4, 0..count);
-        commands.offset += COMMAND_BYTES;
     }
 }
 

@@ -35,6 +35,9 @@ pub enum LengthUnit {
     Em,
     Rem,
     Ex,
+    Cap,
+    Rcap,
+    Rlh,
     Ch,
     Rex,
     Rch,
@@ -61,6 +64,9 @@ impl LengthUnit {
             "em" => LengthUnit::Em,
             "rem" => LengthUnit::Rem,
             "ex" => LengthUnit::Ex,
+            "cap" => LengthUnit::Cap,
+            "rcap" => LengthUnit::Rcap,
+            "rlh" => LengthUnit::Rlh,
             "ch" => LengthUnit::Ch,
             "rex" => LengthUnit::Rex,
             "rch" => LengthUnit::Rch,
@@ -76,10 +82,11 @@ impl LengthUnit {
     }
 }
 
-/// Font-relative unit scales, in ems of the selected face. A missing metric uses 0.5em.
+/// Font-relative unit scales, in ems of the selected face. Missing x-height and zero advance use 0.5em.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FontUnitMetrics {
     pub x_height: Option<f32>,
+    pub cap_height: Option<f32>,
     pub zero_advance: Option<f32>,
     /// A line's height under `line-height: normal`.
     pub normal_line_height: Option<f32>,
@@ -104,6 +111,25 @@ impl LineUnit {
     }
 }
 
+/// The root element's computed font and line height. Face lookup stays lazy, even for rem.
+#[derive(Clone, Copy)]
+pub struct RootFont<'a> {
+    pub size: f32,
+    pub line_height: LineUnit,
+    pub metrics: &'a dyn Fn() -> FontUnitMetrics,
+}
+
+impl RootFont<'_> {
+    /// For contexts without a font provider.
+    pub fn fallback(size: f32) -> Self {
+        Self {
+            size,
+            line_height: LineUnit::Normal(size),
+            metrics: &FontUnitMetrics::default,
+        }
+    }
+}
+
 /// What resolving a length needs: the font sizes, face metrics and viewport.
 #[derive(Clone, Copy)]
 pub struct LengthContext<'a> {
@@ -111,8 +137,8 @@ pub struct LengthContext<'a> {
     pub font_metrics: &'a dyn Fn() -> FontUnitMetrics,
     /// The element's computed `font-size` (its parent's, when `font-size` itself is resolved).
     pub font_size: f32,
-    /// The root element's computed `font-size`.
-    pub root_font_size: f32,
+    /// None on the root itself, where the local units already supply the root values.
+    pub root_font: Option<RootFont<'a>>,
     /// The element's `line-height` (its parent's, when `line-height` itself is resolved).
     pub line_height: LineUnit,
     pub viewport_width: f32,
@@ -137,6 +163,13 @@ impl Length {
     /// The length in CSS pixels, clamped to [`MAX_LENGTH`].
     pub fn to_px(self, cx: &LengthContext<'_>) -> f32 {
         let v = self.value;
+        // CSS Values 4 §6.1.1: root-relative units equal their local counterparts
+        // on the root. During the root's own font-size computation these are initial values.
+        let root = cx.root_font.unwrap_or(RootFont {
+            size: cx.font_size,
+            line_height: cx.line_height,
+            metrics: cx.font_metrics,
+        });
         clamp_length(match self.unit {
             LengthUnit::Px => v,
             LengthUnit::Cm => v * 96.0 / 2.54,
@@ -146,14 +179,16 @@ impl Length {
             LengthUnit::Pt => v * 96.0 / 72.0,
             LengthUnit::Pc => v * 16.0,
             LengthUnit::Em => v * cx.font_size,
-            LengthUnit::Rem => v * cx.root_font_size,
+            LengthUnit::Rem => v * root.size,
             LengthUnit::Ex => v * cx.font_size * (cx.font_metrics)().x_height.unwrap_or(0.5),
             LengthUnit::Ch => v * cx.font_size * (cx.font_metrics)().zero_advance.unwrap_or(0.5),
-            // LengthContext has neither the root face nor the water ideograph's
-            // advance. Use the CSS fallback ratios, independent of the parent face.
-            LengthUnit::Rex | LengthUnit::Rch => v * cx.root_font_size * 0.5,
+            LengthUnit::Cap => v * cx.font_size * (cx.font_metrics)().cap_height.unwrap_or(0.8),
+            LengthUnit::Rcap => v * root.size * (root.metrics)().cap_height.unwrap_or(0.8),
+            LengthUnit::Rex => v * root.size * (root.metrics)().x_height.unwrap_or(0.5),
+            LengthUnit::Rch => v * root.size * (root.metrics)().zero_advance.unwrap_or(0.5),
+            LengthUnit::Rlh => v * root.line_height.to_px(root.metrics),
             LengthUnit::Ic => v * cx.font_size,
-            LengthUnit::Ric => v * cx.root_font_size,
+            LengthUnit::Ric => v * root.size,
             LengthUnit::Lh => v * cx.line_height.to_px(cx.font_metrics),
             LengthUnit::Vw => v * cx.viewport_width / 100.0,
             LengthUnit::Vh => v * cx.viewport_height / 100.0,
@@ -820,6 +855,31 @@ impl Rgba {
     }
 }
 
+/// A colour that does not depend on `color-scheme`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BaseColor {
+    Rgba(Rgba),
+    CurrentColor,
+    CurrentMix(CurrentMix),
+}
+
+impl From<BaseColor> for Color {
+    fn from(color: BaseColor) -> Color {
+        match color {
+            BaseColor::Rgba(rgba) => Color::Rgba(rgba),
+            BaseColor::CurrentColor => Color::CurrentColor,
+            BaseColor::CurrentMix(mix) => Color::CurrentMix(mix),
+        }
+    }
+}
+
+/// `light-dark(<color>, <color>)` (css-color-5 §6.1), flattened to its light and dark branches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LightDark {
+    pub light: BaseColor,
+    pub dark: BaseColor,
+}
+
 /// A colour as declared and computed: an RGBA value or `currentcolor`, which is resolved
 /// against the element's `color` where it is used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -828,9 +888,31 @@ pub enum Color {
     CurrentColor,
     /// `color-mix()` with `currentcolor` in it, which is no colour before that is known.
     CurrentMix(CurrentMix),
+    /// `light-dark()` before the element's used `color-scheme` is known.
+    LightDark(LightDark),
 }
 
 impl Color {
+    /// Pick the light or dark branch for `scheme`, resolving any `light-dark()`.
+    pub fn for_scheme(self, scheme: crate::media::ColorScheme) -> Color {
+        match self {
+            Color::LightDark(ld) => match scheme {
+                crate::media::ColorScheme::Light => ld.light.into(),
+                crate::media::ColorScheme::Dark => ld.dark.into(),
+            },
+            other => other,
+        }
+    }
+
+    fn to_base(self, scheme: crate::media::ColorScheme) -> BaseColor {
+        match self.for_scheme(scheme) {
+            Color::Rgba(rgba) => BaseColor::Rgba(rgba),
+            Color::CurrentColor => BaseColor::CurrentColor,
+            Color::CurrentMix(mix) => BaseColor::CurrentMix(mix),
+            Color::LightDark(_) => unreachable!(),
+        }
+    }
+
     /// The colour, with `currentcolor` taken from `current`.
     pub fn resolve(self, current: Rgba) -> Rgba {
         match self {
@@ -840,6 +922,7 @@ impl Color {
                 let [own, other] = mix.shares.map(|share| f32::from(share) / 10_000.);
                 Space::Oklab.weighted(Hue::Shorter, (current, own), (mix.other, other))
             }
+            Color::LightDark(ld) => Color::from(ld.light).resolve(current),
         }
     }
 }
@@ -893,20 +976,49 @@ fn color_mix(args: &[ComponentValue]) -> Option<Color> {
     if !p.is_exhausted() || share_a + share_b == 0. {
         return None;
     }
-    let (other, own_share, other_share) = match (a, b) {
-        (Color::Rgba(a), Color::Rgba(b)) => {
-            return Some(Color::Rgba(space.weighted(hue, (a, share_a), (b, share_b))));
-        }
-        (Color::CurrentColor, Color::Rgba(other)) => (other, share_a, share_b),
-        (Color::Rgba(other), Color::CurrentColor) => (other, share_b, share_a),
-        (Color::CurrentColor, Color::CurrentColor) => (Rgba::TRANSPARENT, share_a + share_b, 0.),
-        _ => return None,
+    let mix_pair = |a: Color, b: Color| -> Option<Color> {
+        let (other, own_share, other_share) = match (a, b) {
+            (Color::Rgba(a), Color::Rgba(b)) => {
+                return Some(Color::Rgba(space.weighted(hue, (a, share_a), (b, share_b))));
+            }
+            (Color::CurrentColor, Color::Rgba(other)) => (other, share_a, share_b),
+            (Color::Rgba(other), Color::CurrentColor) => (other, share_b, share_a),
+            (Color::CurrentColor, Color::CurrentColor) => (Rgba::TRANSPARENT, share_a + share_b, 0.),
+            _ => return None,
+        };
+        let hundredths = |share: f32| (share * 10_000.).round() as u16;
+        (other.a == 0 || space == Space::Oklab).then_some(Color::CurrentMix(CurrentMix {
+            other,
+            shares: [hundredths(own_share), hundredths(other_share)],
+        }))
     };
-    let hundredths = |share: f32| (share * 10_000.).round() as u16;
-    (other.a == 0 || space == Space::Oklab).then_some(Color::CurrentMix(CurrentMix {
-        other,
-        shares: [hundredths(own_share), hundredths(other_share)],
-    }))
+    if matches!(a, Color::LightDark(_)) || matches!(b, Color::LightDark(_)) {
+        use crate::media::ColorScheme;
+        let light = mix_pair(a.for_scheme(ColorScheme::Light), b.for_scheme(ColorScheme::Light))?;
+        let dark = mix_pair(a.for_scheme(ColorScheme::Dark), b.for_scheme(ColorScheme::Dark))?;
+        return Some(Color::LightDark(LightDark {
+            light: light.to_base(ColorScheme::Light),
+            dark: dark.to_base(ColorScheme::Dark),
+        }));
+    }
+    mix_pair(a, b)
+}
+
+/// `light-dark(<color>, <color>)` (css-color-5 §6.1).
+fn light_dark(args: &[ComponentValue]) -> Option<Color> {
+    use crate::media::ColorScheme;
+    let mut p = ValueParser::new(args);
+    let light = p.color()?;
+    if !matches!(p.next_token()?, Token::Comma) {
+        return None;
+    }
+    let dark = p.color()?;
+    p.is_exhausted().then(|| {
+        Color::LightDark(LightDark {
+            light: light.to_base(ColorScheme::Light),
+            dark: dark.to_base(ColorScheme::Dark),
+        })
+    })
 }
 
 /// CSS Color 4's named colours, sorted by name.
@@ -1286,6 +1398,26 @@ impl<'a> ValueParser<'a> {
         Some(value.max(0.).min(f64::from(f32::MAX)) as f32)
     }
 
+    /// A `calc()` that divides one length by another, `calc(100vw / 1920px)`, which is a number
+    /// (css-values-4 §10.2.1).
+    pub(crate) fn length_ratio(&mut self) -> Option<(LengthSum, LengthSum)> {
+        self.attempt(|p| match p.next_value()? {
+            ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("calc") => {
+                let is = |v: &ComponentValue, c: char| v.token() == Some(&Token::Delim(c));
+                // a sum binds less than the division
+                if args.iter().any(|v| is(v, '+') || is(v, '-')) {
+                    return None;
+                }
+                let at = args.iter().rposition(|v| is(v, '/'))?;
+                let (over, under) = (&args[..at], &args[at + 1..]);
+                // what follows the divisor would multiply the quotient
+                let one = under.iter().filter(|v| !v.is_whitespace()).count() == 1;
+                one.then_some((length_calc(over)?, length_calc(under)?))
+            }
+            _ => None,
+        })
+    }
+
     /// `calc()` or another math function of numbers alone, which may give NaN or an infinity.
     pub(crate) fn number_math(&mut self) -> Option<f64> {
         self.attempt(|p| match p.next_value()? {
@@ -1352,6 +1484,7 @@ impl<'a> ValueParser<'a> {
                 gradient_color(&mut ValueParser::new(std::slice::from_ref(v)), &mut false, &mut None)
             }
             ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("color-mix") => color_mix(args),
+            ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("light-dark") => light_dark(args),
             ComponentValue::Function { name, args } => color_function(name, args).map(Color::Rgba),
             _ => None,
         })
@@ -1486,8 +1619,8 @@ pub(crate) fn number_function(name: &str, args: &[ComponentValue], depth: usize)
         .collect::<Option<Vec<_>>>()?;
     // A comparison with NaN is NaN, which `f64::min` and `f64::max` leave out.
     let pick = |a: f64, b: f64, take_b: bool| if a.is_nan() || (!b.is_nan() && !take_b) { a } else { b };
-    let min = |a: f64, b: f64| pick(a, b, b < a);
-    let max = |a: f64, b: f64| pick(a, b, b > a);
+    let min = |a: f64, b: f64| pick(a, b, b.total_cmp(&a).is_lt());
+    let max = |a: f64, b: f64| pick(a, b, b.total_cmp(&a).is_gt());
     Some(match (name.as_str(), values.as_slice()) {
         ("calc", &[value]) => value,
         ("min", values) => values.iter().copied().reduce(min)?,
@@ -1499,7 +1632,11 @@ pub(crate) fn number_function(name: &str, args: &[ComponentValue], depth: usize)
         ("rem", &[a, b]) => a % b,
         ("mod", &[a, b]) => {
             let left = a % b;
-            if left != 0. && (left < 0.) != (b < 0.) {
+            if b.is_infinite() && a.is_sign_negative() != b.is_sign_negative() {
+                f64::NAN
+            } else if left == 0. {
+                left.copysign(b)
+            } else if (left < 0.) != (b < 0.) {
                 left + b
             } else {
                 left
@@ -1512,12 +1649,20 @@ pub(crate) fn number_function(name: &str, args: &[ComponentValue], depth: usize)
 }
 
 fn rounded_to(value: f64, step: f64, strategy: &str) -> f64 {
+    if step.is_infinite() && value.is_finite() {
+        return match strategy {
+            "up" if value > 0. => f64::INFINITY,
+            "down" if value < 0. => f64::NEG_INFINITY,
+            _ => 0f64.copysign(value),
+        };
+    }
     let steps = value / step.abs();
     let steps = match strategy {
         "up" => steps.ceil(),
         "down" => steps.floor(),
         "to-zero" => steps.trunc(),
-        _ => (steps + 0.5).floor(),
+        _ if steps.fract() == -0.5 => steps.ceil(),
+        _ => steps.round(),
     };
     steps * step.abs()
 }
@@ -1542,7 +1687,8 @@ fn calc_product(input: &mut ValueParser<'_>, sign: f64, depth: usize, constants:
     let mut unit = CalcUnit::Number;
     let mut divide = false;
     loop {
-        let (factor, factor_unit) = match input.next_value()? {
+        let part = input.next_value()?;
+        let (factor, factor_unit) = match part {
             ComponentValue::Token(Token::Number { value, .. }) => (*value, CalcUnit::Number),
             ComponentValue::Token(Token::Ident(name)) if constants => (
                 match name.to_ascii_lowercase().as_str() {
@@ -1572,6 +1718,12 @@ fn calc_product(input: &mut ValueParser<'_>, sign: f64, depth: usize, constants:
                 (number_function(name, args, depth + 1)?, CalcUnit::Number)
             }
             _ => return None,
+        };
+        // CSS Values 4 §10.9.1: literal zero is positive, calculated zero can have either sign.
+        let factor = if factor == 0. && part.token().is_some() {
+            0.
+        } else {
+            factor
         };
         if factor_unit != CalcUnit::Number {
             if divide || unit != CalcUnit::Number {
@@ -1930,15 +2082,19 @@ fn length_calc(args: &[ComponentValue]) -> Option<LengthSum> {
 /// `rgb()`, `rgba()`, `hsl()` and `hsla()`, with commas or spaces and an optional alpha.
 fn color_function(name: &str, args: &[ComponentValue]) -> Option<Rgba> {
     let name = name.to_ascii_lowercase();
-    let parts: Vec<&Token> = args
+    let tokens = args
         .iter()
-        .filter_map(ComponentValue::token)
-        .filter(|t| !matches!(t, Token::Whitespace | Token::Comma | Token::Delim('/')))
-        .collect();
-    if !(parts.len() == 3 || parts.len() == 4) {
-        return None;
-    }
-    let alpha = match parts.get(3) {
+        .filter(|v| !v.is_whitespace())
+        .map(ComponentValue::token)
+        .collect::<Option<Vec<_>>>()?;
+    let (parts, alpha, legacy) = match tokens.as_slice() {
+        [a, b, c] => ([*a, *b, *c], None, false),
+        [a, b, c, Token::Delim('/'), alpha] => ([*a, *b, *c], Some(*alpha), false),
+        [a, Token::Comma, b, Token::Comma, c] => ([*a, *b, *c], None, true),
+        [a, Token::Comma, b, Token::Comma, c, Token::Comma, alpha] => ([*a, *b, *c], Some(*alpha), true),
+        _ => return None,
+    };
+    let alpha = match alpha {
         None => 1.0,
         Some(Token::Number { value, .. }) => *value as f32,
         Some(Token::Percentage(value)) => *value as f32 / 100.0,
@@ -1947,11 +2103,9 @@ fn color_function(name: &str, args: &[ComponentValue]) -> Option<Rgba> {
     let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     match name.as_str() {
         "rgb" | "rgba" => {
-            let channels = &parts[..3];
-            let legacy = args.iter().any(|v| matches!(v.token(), Some(Token::Comma)));
             if legacy
-                && !channels.iter().all(|t| matches!(t, Token::Number { .. }))
-                && !channels.iter().all(|t| matches!(t, Token::Percentage(_)))
+                && !parts.iter().all(|t| matches!(t, Token::Number { .. }))
+                && !parts.iter().all(|t| matches!(t, Token::Percentage(_)))
             {
                 return None;
             }
@@ -1970,12 +2124,12 @@ fn color_function(name: &str, args: &[ComponentValue]) -> Option<Rgba> {
         "hsl" | "hsla" => {
             let hue = match parts[0] {
                 Token::Number { value, .. } => *value as f32,
-                Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("deg") => *value as f32,
+                Token::Dimension { value, unit, .. } => (value * angle_unit(unit)?) as f32,
                 _ => return None,
             };
             let fraction = |t: &Token| match t {
                 Token::Percentage(value) => Some((*value as f32 / 100.0).clamp(0.0, 1.0)),
-                Token::Number { value, .. } => Some((*value as f32 / 100.0).clamp(0.0, 1.0)),
+                Token::Number { value, .. } if !legacy => Some((*value as f32 / 100.0).clamp(0.0, 1.0)),
                 _ => None,
             };
             let (r, g, b) = hsl_to_rgb(hue, fraction(parts[1])?, fraction(parts[2])?);
@@ -2058,6 +2212,14 @@ pub struct Gradient<L> {
 
 impl Gradient<LengthPercentage> {
     pub fn compute(&self, cx: &LengthContext<'_>) -> Gradient<ComputedLength> {
+        self.compute_in(cx, crate::media::ColorScheme::Light)
+    }
+
+    pub(crate) fn compute_in(
+        &self,
+        cx: &LengthContext<'_>,
+        scheme: crate::media::ColorScheme,
+    ) -> Gradient<ComputedLength> {
         let compute = |l: LengthPercentage| l.compute(cx);
         Gradient {
             kind: self.kind,
@@ -2066,7 +2228,11 @@ impl Gradient<LengthPercentage> {
             repeating: self.repeating,
             space: self.space,
             hue: self.hue,
-            stops: self.stops.iter().map(|&(c, l)| (c, l.map(compute))).collect(),
+            stops: self
+                .stops
+                .iter()
+                .map(|&(c, l)| (c.map(|c| c.for_scheme(scheme)), l.map(compute)))
+                .collect(),
             written: crate::computed::absolute_one(&self.written, cx),
         }
     }
@@ -2310,7 +2476,12 @@ fn gradient_color(p: &mut ValueParser<'_>, modern: &mut bool, source: &mut Optio
         Token::Number { value, .. } => Some(*value as f32 * scale),
         Token::Percentage(n) => Some(*n as f32 / 100.),
         Token::Ident(s) if s.eq_ignore_ascii_case("none") => Some(0.),
-        t => turns(t).map(|a| a * 360.),
+        _ => None,
+    };
+    let hue = |p: &mut ValueParser<'_>| match p.next_token()? {
+        Token::Number { value, .. } => Some(value.rem_euclid(360.) as f32),
+        Token::Ident(s) if s.eq_ignore_ascii_case("none") => Some(0.),
+        t => Some((turns(t)? * 360.).rem_euclid(360.)),
     };
     let name = name.to_ascii_lowercase();
     // CSS Color 5 relative Lab/LCH: convert the origin before resolving
@@ -2437,7 +2608,7 @@ fn gradient_color(p: &mut ValueParser<'_>, modern: &mut bool, source: &mut Optio
                 [channel(&mut q, 1.)?, channel(&mut q, 1.)?, channel(&mut q, 1.)?],
             )
         }
-        "lab" | "lch" => {
+        "lab" | "lch" | "oklab" | "oklch" => {
             *modern = true;
             let component = |p: &mut ValueParser<'_>, range: f32| match p.next_token()? {
                 Token::Number { value, .. } => Some(*value as f32),
@@ -2445,31 +2616,29 @@ fn gradient_color(p: &mut ValueParser<'_>, modern: &mut bool, source: &mut Optio
                 Token::Ident(s) if s.eq_ignore_ascii_case("none") => Some(0.),
                 _ => None,
             };
-            let light = component(&mut q, 100.)?.clamp(0., 100.);
-            if name == "lab" {
-                (
-                    Space::Lab(CieStops::default()),
-                    [light, component(&mut q, 125.)?, component(&mut q, 125.)?],
-                )
+            if matches!(name.as_str(), "oklab" | "oklch") {
+                let light = component(&mut q, 1.)?;
+                let a = component(&mut q, 0.4)?;
+                if name == "oklab" {
+                    (Space::Oklab, [light, a, component(&mut q, 0.4)?])
+                } else {
+                    (Space::Oklch, [light, a, hue(&mut q)?])
+                }
             } else {
-                let chroma = component(&mut q, 150.)?.max(0.);
-                let hue = match q.next_token()? {
-                    Token::Number { value, .. } => value.rem_euclid(360.) as f32,
-                    Token::Ident(s) if s.eq_ignore_ascii_case("none") => 0.,
-                    t => (turns(t)? * 360.).rem_euclid(360.),
-                };
-                (Space::Lch(CieStops::default()), [light, chroma, hue])
+                let light = component(&mut q, 100.)?.clamp(0., 100.);
+                if name == "lab" {
+                    (
+                        Space::Lab(CieStops::default()),
+                        [light, component(&mut q, 125.)?, component(&mut q, 125.)?],
+                    )
+                } else {
+                    let chroma = component(&mut q, 150.)?.max(0.);
+                    (Space::Lch(CieStops::default()), [light, chroma, hue(&mut q)?])
+                }
             }
         }
-        "oklch" | "oklab" => {
-            *modern = true;
-            (
-                if name == "oklch" { Space::Oklch } else { Space::Oklab },
-                [channel(&mut q, 1.)?, channel(&mut q, 1.)?, channel(&mut q, 1.)?],
-            )
-        }
         "hsl" | "hwb" => {
-            let h = channel(&mut q, 1.)?;
+            let h = hue(&mut q)?;
             let a = channel(&mut q, 0.01)?;
             let b = channel(&mut q, 0.01)?;
             if name == "hsl" {

@@ -35,16 +35,39 @@ impl<'a> Program<'a> {
             args,
         }
     }
+
+    /// The same client with the same checks, asked for the other computer's files and not for a shell. It has a
+    /// terminal of its own to ask in, so it may ask for a password there: Xiu passes on what is typed and keeps none.
+    pub(crate) fn sftp(starter: &'a dyn Starter, endpoint: &[String]) -> Self {
+        let mut program = Self::ssh(starter, &["-s".into()], endpoint);
+        for arg in &mut program.args {
+            if arg == "-oPreferredAuthentications=publickey" {
+                arg.push_str(",keyboard-interactive,password");
+            }
+        }
+        program.args.push(SUBSYSTEM.into());
+        program.host = HostKind::Sftp;
+        program
+    }
 }
+
+/// What the server is asked to start.
+const SUBSYSTEM: &str = "sftp";
+/// How the client's words begin about a computer that it does not know.
+const KEY_QUESTION: &str = "The authenticity of host '";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Status {
     Verifying,
     Question,
+    /// The client waits for a password or a code. Only on the way to files.
+    Prompt,
     Ready,
     Changed,
     Refused,
-    Error { during_login: bool },
+    Error {
+        during_login: bool,
+    },
     Stopped,
 }
 
@@ -91,10 +114,26 @@ pub(super) struct Handshake {
     unknown: bool,
     accepts_digest: bool,
     line_start: bool,
+    /// The question for the other computer's key was answered. It comes once: what looks like it later are words of the
+    /// other computer.
+    settled: bool,
+    /// How the line begins that the client has not ended yet.
+    open: String,
+    /// The way to files: other ways to log in are offered, and a line that the client leaves open is a question.
+    files: bool,
 }
 
 impl Handshake {
-    pub(super) fn new(args: &[String]) -> Self {
+    pub(super) fn of(host: HostKind, args: &[String]) -> Option<Self> {
+        let files = host == HostKind::Sftp;
+        let args = &args[..args.len() - usize::from(files)];
+        host.asks_with_ssh().then(|| Self {
+            files,
+            ..Self::new(args)
+        })
+    }
+
+    fn new(args: &[String]) -> Self {
         // The final four entries come verbatim from session_url::resolve.
         let [.., _, port, _, peer] = args else {
             unreachable!("SSH endpoint")
@@ -111,6 +150,9 @@ impl Handshake {
             unknown: false,
             accepts_digest: false,
             line_start: true,
+            settled: false,
+            open: String::new(),
+            files: false,
         }
     }
 
@@ -121,9 +163,13 @@ impl Handshake {
     // OpenSSH 8.x and newer differ in whether they print the method.
     // A hostname, partial line or arbitrary success phrase is insufficient.
     fn authenticated(&self) -> bool {
-        let Some(line) = self
-            .tail
-            .strip_suffix(" using \"publickey\".")
+        let others: &[&str] = match self.files {
+            true => &[" using \"password\".", " using \"keyboard-interactive\"."],
+            false => &[],
+        };
+        let mut ways = [" using \"publickey\"."].iter().chain(others);
+        let Some(line) = ways
+            .find_map(|way| self.tail.strip_suffix(way))
             .or_else(|| self.tail.strip_suffix('.'))
         else {
             return false;
@@ -161,6 +207,19 @@ impl Handshake {
         if self.ready() {
             return 0;
         }
+        if self.status == Status::Prompt {
+            self.status = Status::Verifying;
+        }
+        let gated = self.read(bytes);
+        // The question for the other computer's key begins with lines of its own, and is not answered here.
+        let key = self.unknown || KEY_QUESTION.starts_with(&self.open);
+        if self.files && self.status == Status::Verifying && !key {
+            self.status = Status::Prompt;
+        }
+        gated
+    }
+
+    fn read(&mut self, bytes: &[u8]) -> usize {
         for (offset, &b) in bytes.iter().enumerate() {
             if !matches!(
                 self.status,
@@ -176,6 +235,7 @@ impl Handshake {
             }
             if matches!(b, b'\r' | b'\n') {
                 self.line_start = true;
+                self.open.clear();
                 continue;
             }
             if !b.is_ascii_graphic() && b != b' ' {
@@ -187,6 +247,9 @@ impl Handshake {
                 self.tail.clear();
             }
             self.line_start = false;
+            if self.open.len() <= KEY_QUESTION.len() {
+                self.open.push(char::from(b));
+            }
             if self.tail.len() == 1024 {
                 self.tail.drain(..512);
             }
@@ -200,13 +263,14 @@ impl Handshake {
             } else if text.ends_with("Host key verification failed") {
                 self.status = Status::Refused;
             } else if self.status == Status::Verifying {
-                if text.ends_with("The authenticity of host '") {
+                if !self.settled && text.ends_with(KEY_QUESTION) {
                     self.unknown = true;
                 }
-                if text.ends_with(
+                let asks = text.ends_with(
                     "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
-                ) || text.ends_with("Are you sure you want to continue connecting (yes/no)?")
-                {
+                ) || text
+                    .ends_with("Are you sure you want to continue connecting (yes/no)?");
+                if asks && !self.settled {
                     self.accepts_digest = text.ends_with("[fingerprint])?");
                     self.status = Status::Question;
                 } else if !self.unknown && b == b'.' && self.authenticated() {
@@ -240,7 +304,10 @@ impl Handshake {
                 // to drain. Once logged in the remote shell never gets to
                 // manufacture a key warning, even during shutdown.
                 Status::Error {
-                    during_login: matches!(self.status, Status::Verifying | Status::Question),
+                    during_login: matches!(
+                        self.status,
+                        Status::Verifying | Status::Question | Status::Prompt
+                    ),
                 }
             } else {
                 Status::Stopped
@@ -254,6 +321,7 @@ impl Tab {
         Some(match self.ssh? {
             Status::Verifying => "verifying",
             Status::Question => "check key",
+            Status::Prompt => "asks",
             Status::Changed => "key changed",
             Status::Refused => "key refused",
             Status::Error { .. } => "SSH error",
@@ -329,7 +397,9 @@ impl Tab {
                 };
                 ssh.fingerprint = None;
                 ssh.unknown = false;
+                ssh.settled = true;
                 ssh.line_start = true;
+                ssh.open.clear();
                 ssh.tail.clear();
             }
         });

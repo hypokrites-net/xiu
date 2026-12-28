@@ -18,6 +18,9 @@ pub enum PageGlyph {
 
 /// Supplies page bitmaps for faces identified by the display list's file digest and index.
 pub trait PageRasterizer {
+    /// The same faces in the same order may now live in a prepared copy.
+    fn bind_faces(&mut self, _faces: &[FontDescriptor]) {}
+
     /// Normalize user axis values into font axis order before looking up an instance.
     /// Implement this for variable fonts. Returning `None` skips an unavailable instance.
     fn normalized_variations(&mut self, face: &FontDescriptor) -> Option<Box<[i16]>> {
@@ -91,7 +94,7 @@ fn probe(
     Ok(None)
 }
 
-fn raster_scale([a, b, c, d, _, _]: [f32; 6]) -> f32 {
+pub(crate) fn raster_scale([a, b, c, d, _, _]: [f32; 6]) -> f32 {
     (a * d - b * c).abs().sqrt()
 }
 
@@ -199,8 +202,8 @@ pub(crate) fn pin_run(
 }
 
 // The renderer's shared 512-square atlas dedicates its lower half to page glyphs.
-const PAGE_WIDTH: u16 = 512;
-const PAGE_HEIGHT: u16 = PAGE_WIDTH / 2;
+pub(crate) const PAGE_WIDTH: u16 = 512;
+pub(crate) const PAGE_HEIGHT: u16 = PAGE_WIDTH / 2;
 
 pub(crate) fn prepare_run(
     mut run: PinnedRun,

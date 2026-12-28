@@ -49,7 +49,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.html_send(Command::Extend(at));
     }
 
-    fn html_text(&self) -> Option<String> {
+    pub(super) fn html_text(&self) -> Option<String> {
         self.html.source.as_ref()?.lock().ok()?.selected()
     }
 

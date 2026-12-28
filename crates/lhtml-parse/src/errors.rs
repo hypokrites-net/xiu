@@ -22,6 +22,7 @@ pub struct ParseError {
 #[derive(Clone, Debug)]
 pub(crate) struct ParseErrors {
     pub(crate) kept: Vec<ParseError>,
+    /// Errors omitted or truncated, saturating at `usize::MAX`.
     pub(crate) dropped: usize,
     limit: usize,
 }
@@ -40,7 +41,7 @@ impl ParseErrors {
     pub(crate) fn set_limit(&mut self, limit: usize) {
         self.limit = limit;
         // Fragment scaffold construction can already have reported a tree limit.
-        self.dropped += self.kept.len().saturating_sub(limit);
+        self.dropped = self.dropped.saturating_add(self.kept.len().saturating_sub(limit));
         self.kept.truncate(limit);
     }
 
@@ -48,7 +49,7 @@ impl ParseErrors {
         if self.kept.len() < self.limit {
             self.kept.push(ParseError { code: code(), position });
         } else {
-            self.dropped += 1;
+            self.dropped = self.dropped.saturating_add(1);
         }
     }
 }

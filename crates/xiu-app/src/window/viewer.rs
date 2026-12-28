@@ -202,14 +202,32 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.viewer_actions.push(action);
         Ok(())
     }
+
+    /// Opens a file of this computer with the program that the system has for it. Only from the answer to the
+    /// question in a folder tab, never for a link or for a program in a tab.
+    #[cfg(feature = "page")]
+    pub(super) fn open_file(&mut self, path: &std::path::Path) -> bool {
+        #[cfg(not(test))]
+        {
+            let shown = ViewerAction::Reveal(path.to_string_lossy().into_owned());
+            show(Destination::File(path.into()), self.report(&shown))
+        }
+        #[cfg(test)]
+        {
+            self.opened_files.push(path.into());
+            true
+        }
+    }
 }
 
 /// Only the two approved action kinds have native destinations. Never pass
-/// arbitrary viewer data to platform launch code.
+/// arbitrary viewer data to platform launch code. A file comes only from [`Xiu::open_file`].
 #[derive(Debug, PartialEq)]
 enum Destination {
     Browser(Url),
     Folder(String),
+    #[cfg_attr(any(test, not(feature = "page")), allow(dead_code))]
+    File(std::path::PathBuf),
 }
 
 fn destination(action: &ViewerAction) -> Option<Destination> {
@@ -229,6 +247,7 @@ fn show(target: Destination, _report: impl FnOnce(&'static str)) -> bool {
     match target {
         Destination::Browser(url) => platform::open(&url),
         Destination::Folder(path) => platform::reveal(&path),
+        Destination::File(path) => platform::start(&path),
     }
 }
 
@@ -266,6 +285,21 @@ mod platform {
 
     pub(super) fn open(address: &Url) -> bool {
         let url = wide(address.as_str());
+        execute(&url)
+    }
+
+    /// A whole path on a drive to something that is a file now.
+    pub(super) fn start(path: &std::path::Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        let drive = path.to_str().and_then(super::drive_path).is_some();
+        if !drive || !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        execute(&file)
+    }
+
+    fn execute(url: &[u16]) -> bool {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -274,7 +308,7 @@ mod platform {
             nShow: SW_SHOWNORMAL,
             ..Default::default()
         };
-        // SAFETY: only a parsed web URL, held NUL-terminated for this synchronous call.
+        // SAFETY: only a parsed web URL or the path of a file, held NUL-terminated for this synchronous call.
         with_shell(|| unsafe { ShellExecuteExW(&mut info) != 0 })
     }
 
@@ -361,6 +395,11 @@ mod linux {
                 missing: "File not shown: dbus-send, gio and xdg-open are missing",
                 failed: "File not shown: no file manager took it",
             },
+            Destination::File(_) => Words {
+                tools: &["gio", "xdg-open"],
+                missing: "File not opened: gio and xdg-open are missing",
+                failed: "File not opened: no program took it",
+            },
         }
     }
 
@@ -383,6 +422,11 @@ mod linux {
         let mut ways: Vec<(&str, Vec<String>)> = Vec::new();
         let place = match target {
             Destination::Browser(address) => Some(address.as_str().to_owned()),
+            // As an address, so that no name is taken for a switch.
+            Destination::File(path) => {
+                let file = Url::from_file_path(path).map_err(|()| io::ErrorKind::InvalidInput)?;
+                Some(file.as_str().to_owned())
+            }
             Destination::Folder(path) => {
                 let file = Url::from_file_path(path).map_err(|_| io::ErrorKind::InvalidInput)?;
                 ways.push((
@@ -653,6 +697,18 @@ mod tests {
         assert_eq!(line(&show[1]), ["/usr/bin/gio", "open", shown]);
         assert_eq!(line(&show[2]), ["/usr/local/bin/xdg-open", shown]);
         assert_eq!(show.len(), 3);
+        // A file that somebody opens by hand goes to the openers whole, and is no switch of theirs.
+        let there = |path: &str| TOOLS.contains(&path);
+        let file_ways = linux::commands(
+            &Destination::File(std::path::Path::new(folder).join("-a b.pdf")),
+            &Source::new(),
+            |tool| linux::find(tool, there),
+        )
+        .unwrap();
+        assert_eq!(file_ways.len(), 2);
+        let opened = line(&file_ways[0]);
+        assert_eq!(opened[..2], ["/usr/bin/gio", "open"]);
+        assert!(opened[2].starts_with("file:///") && opened[2].ends_with("/-a%20b.pdf"));
         // The folder that a link names can be a program. An opener would run it.
         for hostile in ["Cargo.toml/x", "missing/x"] {
             assert_eq!(ways(&file(hostile), &Source::new(), TOOLS).len(), 1);

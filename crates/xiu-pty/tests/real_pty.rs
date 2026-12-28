@@ -47,6 +47,7 @@ impl Tab {
                 px_width: 800,
                 px_height: 600,
             },
+            pipes: false,
         })
         .expect("/bin/sh did not start");
         let output = Arc::new(FairLock::new(Output(Vec::new())));

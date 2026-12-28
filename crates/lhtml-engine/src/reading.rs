@@ -118,7 +118,12 @@ impl Reader<'_> {
         let shown = b.style.visibility == Visibility::Visible;
         let doc = &session.document;
         match (&b.kind, b.node) {
-            (BoxKind::LineBreak, _) => self.add_space("\n"),
+            (BoxKind::LineBreak, node) => {
+                // Check the owner of the break, whether it's a <br>, preserved text or generated content.
+                if shown && node.is_none_or(|n| !self.around(n).hidden) {
+                    self.add_space("\n");
+                }
+            }
             (BoxKind::Text(text), Some(node)) if shown => self.text(node, text, std::sync::Arc::as_ptr(&b.style)),
             (_, Some(node)) if doc.is_element(node) => {
                 if session.elements.forms.controls.contains_key(&node) || doc.is_html_element(node, "progress") {

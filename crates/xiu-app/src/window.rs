@@ -55,7 +55,7 @@ use xiu_core::wake::{UserEvent, WakeSender};
 use xiu_core::{Frame, Observed, PlaceTracker, RenderBackend, RevealPlan};
 use xiu_pty::Size;
 use xiu_render::fonts::system_glyphs;
-use xiu_render::{CellLook, Renderer, TermExtras};
+use xiu_render::{CellLook, Errors, Renderer, TermExtras};
 use xiu_term::keyboard::Activity;
 
 use crate::input::{
@@ -63,7 +63,7 @@ use crate::input::{
     shell_key,
 };
 use crate::keyboard::{Keyboard, Route, Stroke};
-use crate::recover::{EXIT_LIMIT, Rebuild, Watchdog, guarded};
+use crate::recover::{EXIT_LIMIT, Fault, Kind, Rebuild, Trace, Watchdog, guarded};
 use crate::tab::shutdown::{Budget, Sessions, Shutdown};
 use crate::tab::{
     CONSOLE, StartError, Starter, SystemStarter, Tab,
@@ -83,7 +83,10 @@ mod context;
 mod copy;
 #[path = "window/drop.rs"]
 mod file_drop;
+#[cfg(feature = "page")]
+mod files;
 mod find;
+mod frames;
 #[cfg(feature = "page")]
 mod html;
 #[cfg(not(feature = "page"))]
@@ -91,6 +94,7 @@ mod html;
 mod html;
 #[cfg(test)]
 mod ime_tests;
+mod newtab;
 mod programs;
 mod raise;
 mod ring;
@@ -133,10 +137,17 @@ pub(crate) struct Surfaces {
     sign: Option<(String, u64)>,
     address: Option<address::Address>,
     pub(crate) front: Front,
-    /// The tab a frame is being prepared from; still set afterwards when that panicked.
+    /// The tab a frame is being prepared from; still set afterwards when that panicked, or when the graphics library
+    /// reported an error meanwhile.
     preparing: Option<u64>,
     /// The overlay is hidden, but its text is still drawn: it is going off (`visuals`).
     fading: bool,
+    /// The console, while its text goes off over the page that is in front already.
+    leaving: Option<u64>,
+    /// What comes to the front now is switched: over a page the text comes and goes with the effect.
+    plays: bool,
+    /// The console has just started. Until then its first text is waited for.
+    text_due: Option<u64>,
     /// The root's text as it was last drawn while shown: what is drawn of it while it goes off.
     root_shown: Option<xiu_core::shell::View>,
     attempted: bool,
@@ -144,12 +155,24 @@ pub(crate) struct Surfaces {
     root_first: bool,
     /// The text was never brought up by hand, so a window without it says how.
     tip: bool,
+    /// A new tab is a page on which one picks its session, and the window is never without a tab. Not in a build
+    /// without pages.
+    picks: bool,
+    /// The window opens with the default profile's session.
+    default_first: bool,
+    /// What was in front before what is there now: a tab, the console or Root.
+    before: Option<u64>,
+    /// The console was seen, and has printed something since then.
+    console_seen: bool,
+    news: bool,
     sessions: Sessions,
     menu: Option<Menu>,
     preferences_parent: Option<Menu>,
     find: Option<find::Find>,
     mark: Option<copy::Mark>,
     times: Option<u64>,
+    /// The figure at the upper right, while it is on.
+    frames: Option<Box<frames::Frames>>,
     /// The right side of the row of tabs, and the programs in the tabs.
     pub(crate) row: row::Row,
 }
@@ -163,7 +186,7 @@ impl Surfaces {
     ) -> Result<(), StartError> {
         if let Some(tab) = self.tabs.as_mut() {
             tab.restart(size, program, wakes)?;
-            self.sessions.register(tab.id, &tab.session);
+            self.sessions.register(tab);
         }
         Ok(())
     }
@@ -186,7 +209,11 @@ impl Surfaces {
         prepare: impl FnOnce(&mut R, &xiu_term::Term, CellLook, &TermExtras<'_>) -> P,
         present: impl FnOnce(&mut R, P, &Self) -> O,
     ) -> FrameInput<O> {
-        let Some(tab) = self.tabs.as_mut() else {
+        let slot = match self.leaving.filter(|_| self.fading && !shown) {
+            Some(id) => self.tabs.by_id_mut(id),
+            None => self.tabs.current_mut(),
+        };
+        let Some(tab) = slot.and_then(|slot| slot.pty.as_mut()) else {
             self.blink.restart();
             self.access.retain_focus(None);
             return FrameInput::Root;
@@ -269,7 +296,7 @@ impl Surfaces {
                     "frame.present tab={id} ms={:.3}",
                     began.elapsed().as_secs_f64() * 1000.0
                 );
-                if let Some(tab) = self.tabs.as_mut() {
+                if let Some(tab) = self.get_mut(id) {
                     tab.drawn();
                 }
                 FrameInput::Tab(outcome)
@@ -348,13 +375,16 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     end_subclass: Option<os::EndSubclass>,
     #[cfg(windows)]
     end_complete: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(unix)]
+    /// The tabs are ending: the window was closed, or the system asked for it. Nothing else is answered any more.
     shutdown: Option<Shutdown>,
     order: Vec<RenderBackend>,
     window: Option<Arc<Window>>,
     clipboard: copy::Clipboard,
     #[cfg(test)]
     viewer_actions: Vec<xiu_term::ViewerAction>,
+    /// The files that the system's own programs were asked to open.
+    #[cfg(all(test, feature = "page"))]
+    opened_files: Vec<std::path::PathBuf>,
     menu_link: Option<viewer::Target>,
     /// Links that another program was asked to open, and did not.
     unopened: viewer::Unopened,
@@ -385,9 +415,13 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     device_lost: bool,
     /// Whether the window's surface stayed lost over many frames, on a device that is still there.
     surface_lost: bool,
-    /// Whether the renderer failed while it was resized or told something, outside a frame.
-    renderer_fault: bool,
+    /// Where the renderer failed while it was resized or told something, outside a frame.
+    renderer_fault: Option<Fault>,
+    /// What the graphics library reported of the renderer's device without being asked.
+    graphics: Option<Errors>,
     rebuild: Rebuild,
+    /// The file about the latest failure.
+    trace: Trace,
     /// The shell the surface shows, made once the renderer is known (`backend` names it).
     shell: Option<Shell>,
     surfaces: Surfaces,
@@ -455,13 +489,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             end_subclass: None,
             #[cfg(windows)]
             end_complete: Arc::default(),
-            #[cfg(unix)]
             shutdown: None,
             order,
             window: None,
             clipboard: copy::Clipboard::default(),
             #[cfg(test)]
             viewer_actions: Vec::new(),
+            #[cfg(all(test, feature = "page"))]
+            opened_files: Vec::new(),
             menu_link: None,
             unopened: Default::default(),
             html: html::Html::default(),
@@ -483,8 +518,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             misses: Misses::new(),
             device_lost: false,
             surface_lost: false,
-            renderer_fault: false,
+            renderer_fault: None,
+            graphics: None,
             rebuild: Rebuild::default(),
+            trace: Trace::default(),
             shell: None,
             surfaces: Surfaces::default(),
             focused: false,
@@ -562,6 +599,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     notice::Failure::Frame
                 },
                 diagnostic,
+                &self.trace.lines(),
             );
             #[cfg(not(target_os = "linux"))]
             notice::error(APP_TITLE, diagnostic);
@@ -573,9 +611,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// A renderer on a lost device can panic as it goes, too.
     fn drop_renderer(&mut self) {
         self.end_html();
+        self.graphics = None;
         let renderer = self.renderer.take();
-        if guarded(|| drop(renderer)).is_none() {
-            log::warn!("the renderer failed again while it was dropped");
+        if let Err(fault) = guarded(|| drop(renderer)) {
+            log::warn!(
+                "the renderer failed again while it was dropped, at {}",
+                fault.place
+            );
         }
     }
 
@@ -595,26 +637,35 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     /// Cuts the exit short if it hangs, on a driver that never answers for one.
-    fn limit_exit() -> Option<Watchdog> {
+    fn limit_exit(limit: Duration) -> Option<Watchdog> {
         Watchdog::start(
             || true,
-            EXIT_LIMIT,
-            || {
-                log::error!("closing took over {} s: ended", EXIT_LIMIT.as_secs());
+            limit,
+            move || {
+                log::error!("closing took over {} s: ended", limit.as_secs());
                 std::process::exit(EXIT_FAULT);
             },
         )
     }
 
-    /// Drawing failed for `why`. The tabs run on without it. Whether the renderer is started
-    /// again (from `about_to_wait`), or was too often already.
-    fn renderer_failed(&mut self, now: Duration, why: &'static str) -> bool {
+    /// Drawing failed for `why`, with `fault` if it is one of its own and not what followed the one before. The tabs
+    /// run on without it. Whether the renderer is started again (from `about_to_wait`), or was too often already.
+    fn renderer_failed(&mut self, now: Duration, why: &'static str, fault: Option<Fault>) -> bool {
+        if let Some(fault) = fault {
+            self.trace.keep(fault);
+        }
         self.device_lost = false;
         self.surface_lost = false;
-        self.renderer_fault = false;
+        self.renderer_fault = None;
+        self.first = FirstFrame::new();
+        self.first_retry_at = None;
         self.misses.rearm();
         self.presented_tab = None;
         self.drop_renderer();
+        if !self.revealed && !self.order.is_empty() {
+            // It never drew a frame, though it could be started: the next try begins with another backend.
+            self.order.rotate_left(1);
+        }
         if let Some(id) = self.surfaces.preparing.take()
             && let Some(tab) = self.surfaces.get_mut(id)
             && tab.draw_failed()
@@ -627,42 +678,72 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let again = self.rebuild.failed(now);
         if again {
             log::error!("drawing failed ({why}): starting it again");
-            self.keyboard.root_notice(&[format!(
-                "Drawing failed ({why}) and is started again. The tabs kept running."
-            )]);
+            self.keyboard.root_notice(&[
+                format!("Drawing failed ({why}) and is started again. The tabs kept running."),
+                self.trace.words(),
+            ]);
         }
         again
     }
 
-    fn recover_drawing(&mut self, event_loop: &ActiveEventLoop, why: &'static str) {
-        if !self.renderer_failed(self.started.elapsed(), why) {
+    /// Why the window ends once the tries are used up.
+    fn no_longer_drawn(&self, why: &str) -> String {
+        let told = format!(
+            "{APP_TITLE} can no longer draw its window: {why}. Starting the drawing again \
+             did not help ({} tries), so the window and its tabs are closed. {}",
+            Rebuild::TRIES,
+            self.trace.words()
+        );
+        told.trim_end().into()
+    }
+
+    fn recover_drawing(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        why: &'static str,
+        fault: Option<Fault>,
+    ) {
+        if !self.renderer_failed(self.started.elapsed(), why, fault) {
             save_placement(&*self.store, self.tracker.get());
-            let text = format!(
-                "{APP_TITLE} can no longer draw its window: {why}. Starting the drawing again \
-                 did not help ({} tries), so the window and its tabs are closed.",
-                Rebuild::TRIES
-            );
+            let text = self.no_longer_drawn(why);
             self.fail(event_loop, EXIT_NO_RENDERER, &text);
         }
     }
 
-    /// Draws a frame. A panic there, or a lost device, costs the renderer, not the tabs.
-    fn draw_or_recover(&mut self, event_loop: &ActiveEventLoop) {
-        if guarded(|| self.draw()).is_none() {
-            self.recover_drawing(event_loop, "an internal error while drawing");
-        } else if self.device_lost {
-            self.recover_drawing(event_loop, "the graphics device was lost");
-        } else if self.surface_lost {
-            self.recover_drawing(event_loop, "the window's surface was lost");
-        } else {
-            self.recover_fault(event_loop);
+    /// What went wrong with the renderer in a frame or since the last one, `panic` if the frame ended with one. An
+    /// error of the graphics library comes first: the others can follow from it.
+    fn drawing_fault(&mut self, panic: Option<Fault>) -> Option<(&'static str, Fault)> {
+        if let Some(error) = self.graphics.as_ref().and_then(Errors::take) {
+            let fault = Fault::from(error);
+            return Some((fault.kind.words(), fault));
         }
+        if let Some(fault) = panic {
+            return Some(("an internal error while drawing", fault));
+        }
+        if let Some(fault) = self.renderer_fault.take() {
+            return Some(("an internal error while the window changed", fault));
+        }
+        let lost = if self.device_lost {
+            Fault::here(Kind::DeviceLost)
+        } else if self.surface_lost {
+            Fault::here(Kind::SurfaceLost)
+        } else {
+            return None;
+        };
+        Some((lost.kind.words(), lost))
     }
 
-    /// The renderer failed outside a frame ([`on_renderer`]).
-    fn recover_fault(&mut self, event_loop: &ActiveEventLoop) {
-        if self.renderer_fault {
-            self.recover_drawing(event_loop, "an internal error while the window changed");
+    /// Draws a frame. A panic there, an error of the graphics library or a lost device costs the renderer, not the
+    /// tabs.
+    fn draw_or_recover(&mut self, event_loop: &ActiveEventLoop) {
+        let drawn = guarded(|| self.draw());
+        self.recover_fault(event_loop, drawn.err());
+    }
+
+    /// Starts the renderer again if it failed, in a frame (`panic`) or outside of one ([`on_renderer`]).
+    fn recover_fault(&mut self, event_loop: &ActiveEventLoop, panic: Option<Fault>) {
+        if let Some((why, fault)) = self.drawing_fault(panic) {
+            self.recover_drawing(event_loop, why, Some(fault));
         }
     }
 
@@ -684,14 +765,18 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         if let Some(font) = glyphs.font_mut() {
             font.prefetch_banner_faces();
         }
-        Renderer::start(
+        let renderer = Renderer::start(
             window.clone(),
             || display.clone(),
             (size.width, size.height),
             &self.order,
             glyphs,
             window.scale_factor(),
-        )
+        )?;
+        self.graphics = Some(renderer.errors().clone());
+        self.trace.backend = Some(renderer.backend());
+        self.surfaces.row.drawn_by(renderer.card());
+        Ok(renderer)
     }
 
     /// The window's second renderer, on a new device. The schemes, the bars and the grid are
@@ -713,9 +798,18 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     renderer
                 })
         });
-        let Some(Ok(renderer)) = started else {
-            self.recover_drawing(event_loop, "no graphics device could be opened");
-            return;
+        let renderer = match started {
+            Ok(Ok(renderer)) => renderer,
+            // Without a fault of its own: the trace keeps the one that this start was to mend.
+            Ok(Err(_)) => {
+                self.recover_drawing(event_loop, "no graphics device could be opened", None);
+                return;
+            }
+            Err(fault) => {
+                let why = "an internal error while the drawing was started";
+                self.recover_drawing(event_loop, why, Some(fault));
+                return;
+            }
         };
         log::info!("drawing again with {}", renderer.backend());
         self.renderer = Some(renderer);
@@ -723,26 +817,28 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.after(event_loop, Effect::Redraw);
     }
 
-    /// The event loop ended by a panic: what the exits above do, with the loop gone. The words
-    /// for the notice.
-    fn crashed(&mut self) -> String {
+    /// The event loop ended by the panic `fault`: what the exits above do, with the loop gone. The
+    /// words for the notice.
+    fn crashed(&mut self, fault: Fault) -> String {
         log::error!("{APP_TITLE} failed: closing its tabs");
-        let limit = Self::limit_exit();
-        guarded(|| save_placement(&*self.store, self.tracker.get()));
+        let limit = Self::limit_exit(EXIT_LIMIT);
+        self.trace.keep(fault);
+        // What fails from here on follows from that.
+        let _ = guarded(|| save_placement(&*self.store, self.tracker.get()));
         #[cfg(windows)]
         self.end_subclass.take();
         self.surfaces.access.leave();
         self.drop_renderer();
         let window = self.window.take();
-        guarded(|| drop(window));
+        let _ = guarded(|| drop(window));
         self.close_sessions();
-        guarded(commands::stop);
+        let _ = guarded(commands::stop);
         drop(limit); // the notice waits for its reader
         self.exit_code = EXIT_FAULT;
         self.startup_error = None;
         format!(
-            "{APP_TITLE} ended because of an error in it, and its tabs were closed. Its standard \
-             error says what failed."
+            "{APP_TITLE} ended because of an error in it, and its tabs were closed. {}",
+            self.trace.words()
         )
     }
 
@@ -928,6 +1024,32 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                     },
                     Option::unwrap_or_default,
                 ));
+                shell.set_new_tabs(self.store.load_new_tabs().map_or_else(
+                    |e| {
+                        log::warn!("cannot read what a new tab opens: {e}");
+                        controls::NewTabs::default()
+                    },
+                    Option::unwrap_or_default,
+                ));
+                shell.set_asks_to_quit(self.store.load_ask_quit().map_or_else(
+                    |e| {
+                        log::warn!("cannot read whether to ask before quitting: {e}");
+                        false
+                    },
+                    Option::unwrap_or_default,
+                ));
+                if cfg!(feature = "page") {
+                    let sites = self.store.load_sites().unwrap_or_else(|e| {
+                        log::warn!("cannot read the sites that Xiu shows itself: {e}");
+                        None
+                    });
+                    shell.restore_sites(sites.as_deref());
+                }
+                let recent = self.store.load_recent().unwrap_or_else(|e| {
+                    log::warn!("cannot read the last sessions: {e}");
+                    None
+                });
+                shell.restore_recents(recent.as_deref());
                 renderer.set_schemes(schemes);
                 renderer.set_tab_bars(true);
                 renderer.set_row_at(shell.row_at());
@@ -935,6 +1057,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.restore_opacity();
                 self.restore_profiles();
                 self.start_text();
+                self.restore_frames();
                 log::info!(
                     "the first frame at {}x{} (maximised {})",
                     size.width,
@@ -1009,8 +1132,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
-    /// What the window opens with: its row of tabs, and the shell's text only where the settings ask for it or
-    /// profiles are to open with the window. The console is in front, and starts when it is first shown.
+    /// What the window opens with: its row of tabs, and in front the first of them, on which one picks its session.
+    /// The shell's text is there only where the settings ask for it, or where profiles are to open with the window.
+    /// The console starts when text is first shown.
     fn start_text(&mut self) {
         let kept = |name: &str, value: std::io::Result<Option<bool>>| {
             value.unwrap_or_else(|e| {
@@ -1022,8 +1146,23 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.surfaces.tip = kept("tip", self.store.load_tip()).unwrap_or(true);
         self.surfaces.front = Front::Tab;
         if let Some(shell) = &mut self.shell {
-            let asked = !shell.profiles().startup().is_empty();
-            shell.set_overlay(wanted || asked);
+            // The page that the start named is tab 1, whatever the settings open.
+            let page = self.html.is_asked();
+            let wanted = wanted && !page;
+            let asked = !page && !shell.profiles().startup().is_empty();
+            let picks = cfg!(feature = "page");
+            self.surfaces.picks = picks;
+            let default = shell.new_tabs() == controls::NewTabs::Default;
+            self.surfaces.default_first = picks && default && !asked && !page;
+            shell.set_overlay(wanted || asked || self.surfaces.default_first);
+            let none = self.surfaces.tabs.order.is_empty();
+            if picks && none && !asked && !self.surfaces.default_first {
+                let id = self.surfaces.tabs.push_picker();
+                if wanted {
+                    self.surfaces.tabs.stay_on(CONSOLE);
+                    self.surfaces.before = Some(id);
+                }
+            }
         }
     }
 
@@ -1054,10 +1193,21 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     /// The switch itself. With the keyboard's page open it is not played as a tube television's:
-    /// the page was in the window, not the text, and the page goes at once.
+    /// the page was in the window, not the text, and the page goes at once. From a tab with a page it brings up the
+    /// console, and puts that away again.
     fn switch_overlay(&mut self) -> Option<Effect> {
         let page = self.keyboard.page.active();
         self.keyboard.dismiss();
+        let over_page = self.surfaces.paged().is_some();
+        if over_page {
+            self.switch_to(CONSOLE);
+        }
+        if over_page || self.put_away() {
+            if page {
+                self.end_tube();
+            }
+            return Some(Effect::Redraw);
+        }
         let shell = self.shell.as_mut()?;
         let effect = shell.toggle_overlay();
         let shown = shell.overlay();
@@ -1078,6 +1228,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     fn follow_overlay(&mut self) {
         self.settle_focus();
         self.sync_html();
+        self.note_news();
         let now = self.started.elapsed().as_millis() as u64;
         let (layout, exclusive, _) = self.key_state(now);
         if self.surfaces.owner().is_some() && self.pointer.focus.current().is_none() {
@@ -1215,18 +1366,24 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         {
             self.keyboard.root_notice(&[notice.into()]);
         }
+        self.keep_frames();
         self.keep_row();
         self.keep_opacity();
         self.keep_profiles();
         let Some(renderer) = &mut self.renderer else {
             return;
         };
-        let moved = self
-            .shell
-            .as_ref()
-            .is_some_and(|shell| renderer.set_row_at(shell.row_at()));
         let default = Console::default();
-        if renderer.set_console(self.surfaces.console().unwrap_or(&default)) || moved {
+        let console = self.surfaces.console().unwrap_or(&default);
+        let mut changed = false;
+        on_renderer(renderer, &mut self.renderer_fault, |renderer| {
+            let moved = self
+                .shell
+                .as_ref()
+                .is_some_and(|shell| renderer.set_row_at(shell.row_at()));
+            changed = renderer.set_console(console) || moved;
+        });
+        if changed {
             self.reflow(self.size());
         }
     }
@@ -1256,9 +1413,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.widget_pointer.layout = None;
             }
         }
+        if self.shown() && self.surfaces.paged().is_some() {
+            // A command shows the text, and a tab with a page has none.
+            self.select_id(CONSOLE);
+        }
         if !self.surfaces.attempted && self.size().is_some() {
             self.startup(&tabs::Launchers::native());
         }
+        self.keep_picker();
         self.reveal_close_notice();
         self.ask_program();
         self.sync_console();
@@ -1453,9 +1615,22 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
+    /// Opens what was chosen on the page of a new tab, before the next key can go elsewhere.
+    fn act_on_page(&mut self, event_loop: &ActiveEventLoop) {
+        if self.open_chosen(&tabs::Launchers::native()) {
+            self.after(event_loop, Effect::Redraw);
+        }
+    }
+
+    /// The first frame. What fails there costs the renderer, as it does in every later one.
+    fn try_first_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let drawn = guarded(|| self.first_frame(event_loop));
+        self.recover_fault(event_loop, drawn.err());
+    }
+
     /// Draws the first frame while the window is off the screen; puts it on the screen once that
     /// frame was presented, else tries again shortly (or, after too many, says so and ends).
-    fn try_first_frame(&mut self, event_loop: &ActiveEventLoop) {
+    fn first_frame(&mut self, event_loop: &ActiveEventLoop) {
         if self.size().is_none() {
             self.first_retry_at = None;
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -1476,6 +1651,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         renderer.set_high_contrast(visuals.high_contrast);
         renderer.set_scene(pose, true);
         let outcome = renderer.render(&view, None, self.pointer.chrome(overlay));
+        self.device_lost = renderer.lost();
+        if self.device_lost || renderer.errors().any() {
+            // Not a frame to show the window with: the renderer is started again.
+            return;
+        }
         match self.first.after(outcome) {
             FirstStep::Reveal => {
                 let size = window.inner_size();
@@ -1506,6 +1686,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 if self.cloaked {
                     self.cloaked = !os::set_cloaked(window, false);
                 }
+                let plays = self.plays_tube();
+                if let Some(renderer) = self.renderer.as_mut().filter(|_| plays) {
+                    renderer.make_tube_ready();
+                }
                 self.revealed = true;
                 event_loop.set_control_flow(ControlFlow::Wait);
                 // Present the startup tabs once, even with animation disabled.
@@ -1520,9 +1704,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(at));
             }
             FirstStep::GiveUp => {
+                self.trace.keep(Fault::here(Kind::NotPresented));
                 let text = format!(
                     "{APP_TITLE} could not draw its first frame ({FIRST_FRAME_TRIES} tries, each \
-                     asking the surface up to {ATTEMPTS} times)."
+                     asking the surface up to {ATTEMPTS} times). {}",
+                    self.trace.words()
                 );
                 self.fail(event_loop, EXIT_NO_RENDERER, &text);
             }
@@ -1533,6 +1719,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// it was not presented.
     fn draw(&mut self) {
         let _frame = xiu_perf::span("frame.draw");
+        let begins = self.frame_begins();
         let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
@@ -1558,6 +1745,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let visuals = self.frame_visuals(now);
         let tube = self.tube_level(now);
         self.set_ground();
+        self.settle_switch();
         let mut animation = visuals.animation;
         let chrome = self
             .pointer
@@ -1573,8 +1761,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let renderer = self.renderer.as_mut().unwrap();
         renderer.set_high_contrast(visuals.high_contrast);
         renderer.set_row_look(self.surfaces.row.look());
+        renderer.time_frame(begins);
         renderer.set_scene(pose, self.motion.refresh);
         renderer.set_tube(tube);
+        if renderer.errors().any() {
+            return; // an error from before the tab is prepared is not the tab's
+        }
         let mut read = None;
         // Under the panel of settings the tab is drawn and goes on living, without the keys.
         let frame = self.surfaces.frame(
@@ -1585,7 +1777,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             |renderer, term, look, extras| {
                 let view = PresentedTab::new(look.identity, term, extras);
                 (
-                    renderer.prepare_term(term, look, extras),
+                    without_error(
+                        &renderer.errors().clone(),
+                        renderer.prepare_term(term, look, extras),
+                    ),
                     view.cursor(term, extras),
                     view,
                     crate::schemes::tab_covers_scheme(term),
@@ -1631,7 +1826,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 let view = if (shown || fading) && self.surfaces.front == Front::Tab && !page {
                     // A failed-session notice needs the same opaque ground as the chrome.
                     animation = None;
-                    self.surfaces.tabs.current().unwrap().notice()
+                    self.surfaces.drawn_slot().unwrap().notice()
                 } else if let Some(last) = self.surfaces.root_fading() {
                     last
                 } else {
@@ -1678,6 +1873,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.device_lost = renderer.lost();
         let animating = animation.is_some() && renderer.scheme_active();
         let notices = renderer.take_scheme_notices();
+        self.frame_ends(outcome);
         self.sync_html();
         if !notices.is_empty() {
             self.keyboard.root_notice(&notices);
@@ -1693,6 +1889,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
         self.scene_frame_done(outcome, tab_view);
         if outcome == FrameOutcome::Presented {
+            self.tube_shown(self.started.elapsed().as_millis() as u64);
             self.program_shown(now);
         }
         if outcome == FrameOutcome::Presented && self.surfaces.access.connected() {
@@ -1713,6 +1910,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.pause_scheme();
                 }
+                self.end_tube();
                 log::debug!("the window cannot be seen: drawn when it can");
             }
             // draw_or_recover starts a new renderer
@@ -1759,22 +1957,64 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn ask_close(&mut self, event_loop: &ActiveEventLoop, target: CloseTarget) {
-        if !self.request_next_close(target) {
+        if self.quits(target) {
+            self.quit(event_loop);
+        } else if self.request_next_close(target) {
+            self.finish_close(event_loop);
+        } else {
             self.after(event_loop, Effect::Redraw);
-            return;
         }
-        self.finish_close(event_loop);
+    }
+
+    /// Whether this close ends the window without a question about what the tabs run. The tabs have their Ctrl+C then,
+    /// and `shutdown` closes each of them as soon as nothing runs there, or when their time is over.
+    fn quits(&mut self, target: CloseTarget) -> bool {
+        if target != CloseTarget::Window || self.shell.as_ref().is_some_and(Shell::asks_to_quit) {
+            return false;
+        }
+        // What was changed last is kept before the window goes.
+        self.sync_console();
+        self.shutdown = Some(Shutdown::start(
+            &self.surfaces.sessions,
+            Budget::Windows,
+            self.started.elapsed(),
+            || save_placement(&*self.store, self.tracker.get()),
+        ));
+        true
+    }
+
+    /// The window goes at once. The event loop goes on until the tabs have ended (`about_to_wait`).
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+        // The plan's own limit is only looked at between two questions to a tab, and one may never be answered.
+        self.closing = Self::limit_exit(QUIT_LIMIT);
+        // Nobody can give this window a command any more, also not while its tabs end.
+        commands::stop();
+        // The hidden window still hears that Windows signs out, and then holds it up until the tabs have ended.
+        // A page must not play on in it.
+        #[cfg(windows)]
+        self.end_html();
+        // Wayland cannot hide a window: only without one it is gone.
+        #[cfg(not(windows))]
+        self.leave_screen();
+        event_loop.set_control_flow(ControlFlow::Poll);
     }
 
     fn finish_close(&mut self, event_loop: &ActiveEventLoop) {
         save_placement(&*self.store, self.tracker.get());
-        self.closing = Self::limit_exit();
+        self.closing = Self::limit_exit(EXIT_LIMIT);
+        self.leave_screen();
+        event_loop.exit();
+    }
+
+    fn leave_screen(&mut self) {
         #[cfg(windows)]
         self.end_subclass.take();
         self.surfaces.access.leave();
         self.drop_renderer();
         self.window = None;
-        event_loop.exit();
     }
 
     fn closed_child(&mut self, event_loop: &ActiveEventLoop, id: u64, target: CloseTarget) {
@@ -2110,7 +2350,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.transfer_owner();
             }
             self.cancel_pointer();
-            self.surfaces.menu = Some(self.window_menu());
+            let mut menu = self.window_menu();
+            menu::mark_frames(&mut menu.items, self.surfaces.frames.is_some());
+            self.surfaces.menu = Some(menu);
             self.widget_pointer.layout = None;
             self.cancel_composition();
         }
@@ -2136,8 +2378,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
         match self.window_choice(outcome) {
             Some(menu::Action::Root) => self.choose(ROOT),
-            Some(menu::Action::NewTab) => self.ask_address(),
+            Some(menu::Action::NewTab) => self.new_tab(true, &tabs::Launchers::native()),
             Some(menu::Action::ToggleText) => self.toggle_overlay(event_loop),
+            Some(menu::Action::ToggleFrames) => self.toggle_frames(),
             Some(menu::Action::CloseWindow) => self.close(event_loop),
             Some(_) => {}
             None => self.answer_widget(now, outcome),
@@ -2341,7 +2584,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::Console => {
-                self.choose(CONSOLE);
+                self.switch_to(CONSOLE);
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::Commands => {
@@ -2357,7 +2600,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::NewTab => {
-                self.ask_address();
+                self.new_tab(true, &tabs::Launchers::native());
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::Address => {
@@ -2402,7 +2645,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.find_key(&stroke);
                 self.after(event_loop, Effect::Redraw);
             }
-            TabKey::Consumed => {}
+            TabKey::Consumed => self.act_on_page(event_loop),
             TabKey::Scroll(motion) => {
                 if let Some(tab) = self.surfaces.tabs.as_mut() {
                     tab.scroll(motion);
@@ -2479,11 +2722,25 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
 /// Work on the renderer outside a frame. A surface or a device that is gone panics there as it does in a frame, and
 /// costs the renderer, not the window with its tabs: `fault` has it started again.
-fn on_renderer<R>(renderer: &mut R, fault: &mut bool, work: impl FnOnce(&mut R)) {
-    if guarded(|| work(renderer)).is_none() {
-        *fault = true;
+fn on_renderer<R>(renderer: &mut R, fault: &mut Option<Fault>, work: impl FnOnce(&mut R)) {
+    if let Err(failed) = guarded(|| work(renderer)) {
+        // The first one: another can follow from it.
+        fault.get_or_insert(failed);
     }
 }
+
+/// `prepared`, unless the graphics library reported an error meanwhile: the frame ends there then, as with a panic, and
+/// the tab it was prepared from is known. Not a panic of its own: the error is told already.
+fn without_error<T>(errors: &Errors, prepared: T) -> T {
+    if errors.any() {
+        std::panic::resume_unwind(Box::new("a graphics error"));
+    }
+    prepared
+}
+
+/// How long quitting may take with everything in it: the four seconds of the tabs at most (`Budget::Windows` and the
+/// second for the close), and an exit after them.
+const QUIT_LIMIT: Duration = EXIT_LIMIT.saturating_add(Duration::from_secs(4));
 
 fn save_placement(store: &dyn PlaceStore, tracker: PlaceTracker) {
     if let Some(place) = tracker.to_keep() {
@@ -2499,7 +2756,6 @@ mod commands;
 
 impl ApplicationHandler<UserEvent> for Xiu {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        #[cfg(unix)]
         if self.shutdown.is_some() {
             return;
         }
@@ -2532,15 +2788,24 @@ impl ApplicationHandler<UserEvent> for Xiu {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(unix)]
         if let Some(plan) = &mut self.shutdown {
             match plan.tick(self.started.elapsed()) {
                 Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(self.started + at)),
-                None => event_loop.exit(),
+                None => {
+                    self.closing = Self::limit_exit(EXIT_LIMIT);
+                    self.leave_screen();
+                    event_loop.exit();
+                }
             }
             return;
         }
         commands::sync(self);
+        // A reader presses there without a key or a pointer.
+        self.act_on_page(event_loop);
+        self.recover_fault(event_loop, None);
+        if self.rebuild.take_due(self.started.elapsed()) {
+            self.rebuild_renderer(event_loop);
+        }
         if self.window.is_some()
             && !self.revealed
             && self.exit_code == 0
@@ -2548,9 +2813,11 @@ impl ApplicationHandler<UserEvent> for Xiu {
         {
             self.try_first_frame(event_loop);
         }
-        self.recover_fault(event_loop);
-        if self.rebuild.take_due(self.started.elapsed()) {
-            self.rebuild_renderer(event_loop);
+        if !self.revealed
+            && let Some(due) = self.rebuild.due()
+        {
+            // No event comes for a window that was never shown.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.started + due));
         }
         if self.revealed {
             let now = self.started.elapsed().as_millis() as u64;
@@ -2567,6 +2834,8 @@ impl ApplicationHandler<UserEvent> for Xiu {
             redraw |= self.tell_unopened(now);
             self.sync_row();
             redraw |= self.poll_html(now, &mut deadline);
+            redraw |= self.poll_folders(now, &mut deadline);
+            redraw |= self.open_chosen(&tabs::Launchers::native());
             redraw |= self.move_html(now, self.window_seen(), &mut deadline);
             if let Some((id, target)) = self.poll_tabs(now, &mut redraw, &mut deadline) {
                 self.closed_child(event_loop, id, target);
@@ -2587,6 +2856,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
             } else if blink_redraw && let Some(window) = &self.window {
                 window.request_redraw();
             }
+            let deadline = self.frames_wait(event_loop, redraw || blink_redraw, deadline);
             event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, |ms| {
                 ControlFlow::WaitUntil(self.started + Duration::from_millis(ms))
             }));
@@ -2603,7 +2873,6 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     | WindowEvent::MouseWheel { .. }
             ))
         .then(xiu_perf::input::dispatch);
-        #[cfg(unix)]
         if self.shutdown.is_some() {
             return;
         }
@@ -2680,8 +2949,11 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 if !occluded {
                     self.tell_refresh();
                 }
-                if occluded && let Some(renderer) = &mut self.renderer {
-                    renderer.pause_scheme();
+                if occluded {
+                    self.end_tube();
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.pause_scheme();
+                    }
                 }
                 if !occluded && let Some(window) = &self.window {
                     self.misses.rearm();
@@ -2734,7 +3006,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     now,
                     self.renderer.as_ref().and_then(Renderer::last_presented),
                 ) {
-                    Pointed::Page => {}
+                    Pointed::Page => self.act_on_page(event_loop),
                     Pointed::Taken => self.after(event_loop, Effect::Redraw),
                     Pointed::Widget(outcome) => {
                         self.dispatch_widget(event_loop, now as u64, outcome);
@@ -2801,6 +3073,7 @@ impl StartupError {
                 notice::Failure::Adapter
             },
             &self.diagnostic,
+            &[],
         );
         #[cfg(not(target_os = "linux"))]
         notice::error(APP_TITLE, &self.diagnostic);
@@ -2848,6 +3121,9 @@ pub fn run(animation: bool, page: Option<std::path::PathBuf>) -> Result<i32, Sta
     let mut xiu = Xiu::new(events, store, order, animation);
     xiu.start_row();
     xiu.html.open_first(page);
+    xiu.html.look_in(xiu_core::found::Sources::of_account(|k| {
+        std::env::var(k).ok()
+    }));
     xiu.profiles = ProfileStore::of_account(|k| std::env::var_os(k));
     #[cfg(target_os = "linux")]
     {
@@ -2859,18 +3135,19 @@ pub fn run(animation: bool, page: Option<std::path::PathBuf>) -> Result<i32, Sta
         };
         xiu.pointer.defer_strip_drag();
     }
+    xiu.trace.folder = xiu_core::profile_store::profiles_folder(|k| std::env::var_os(k));
     match guarded(|| event_loop.run_app(&mut xiu)) {
-        Some(Ok(())) => {}
-        Some(Err(e)) => {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
             log::error!("the event loop ended with an error: {e}");
             if xiu.exit_code == 0 {
                 xiu.exit_code = EXIT_NO_WINDOW;
             }
         }
-        None => {
-            let text = xiu.crashed();
+        Err(fault) => {
+            let text = xiu.crashed(fault);
             #[cfg(target_os = "linux")]
-            notice::startup(notice::Failure::Fault, &text);
+            notice::startup(notice::Failure::Fault, &text, &xiu.trace.lines());
             #[cfg(not(target_os = "linux"))]
             notice::error(APP_TITLE, &text);
         }
@@ -2892,6 +3169,7 @@ pub fn run(animation: bool, page: Option<std::path::PathBuf>) -> Result<i32, Sta
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::recover::tests::Folder;
     use crate::tab::tests::Harness;
     use std::sync::mpsc::Receiver;
     use xiu_core::menu;
@@ -3024,6 +3302,7 @@ pub(crate) mod tests {
             shell: starter,
             wsl: starter,
             ssh: starter,
+            telnet: starter,
         };
         for &(shown, expected, front) in steps {
             x.shell.as_mut().unwrap().set_overlay(shown);
@@ -3427,9 +3706,14 @@ pub(crate) mod tests {
         let h = Harness::new(Kind::Linux);
         let mut x = ui(h.tab);
         let second = Duration::from_secs(1);
+        // what a frame that found `x` so is followed by, and whether the renderer is started again
+        let failed = |x: &mut Xiu<()>, now| {
+            let (why, fault) = x.drawing_fault(None).unwrap();
+            x.renderer_failed(now, why, Some(fault))
+        };
         for n in 0..Rebuild::TRIES {
             x.device_lost = true;
-            assert!(x.renderer_failed(second * n, "the graphics device was lost"));
+            assert!(failed(&mut x, second * n));
             assert!(!x.device_lost && x.rebuild.due().is_some());
         }
         assert_eq!(x.surfaces.front, Front::Tab);
@@ -3442,9 +3726,87 @@ pub(crate) mod tests {
                 .any(|r| r.text.contains("the graphics device was lost"))
         );
         // the tries are used up: the window is to close, and says so
-        assert!(!x.renderer_failed(second * 10, "the graphics device was lost"));
+        x.device_lost = true;
+        assert!(!failed(&mut x, second * 10));
         assert!(x.rebuild.due().is_none());
         assert!(h.closed.try_recv().is_err());
+    }
+
+    /// The library reports it of the renderer's device, as `xiu_render::errors` tests, and the window asks after each
+    /// frame.
+    #[test]
+    fn a_graphics_error_keeps_the_tabs_and_the_seventh_in_a_row_ends_with_a_notice() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        let folder = Folder::new("window");
+        x.trace = folder.trace();
+        assert!(x.drawing_fault(None).is_none());
+        let words = "In Device::create_texture\n  Dimension X value 0 is zero";
+        let failed = |x: &mut Xiu<()>, n: u32| {
+            let errors = Errors::default();
+            x.graphics = Some(errors.clone());
+            errors.report(xiu_render::GraphicsFault::WrongCall, words);
+            // A panic and a lost device that follow from it do not hide it.
+            let panic = guarded(|| panic!("this panic is the test's")).err();
+            x.device_lost = true;
+            let (why, fault) = x.drawing_fault(panic).unwrap();
+            assert_eq!(why, "a wrong graphics call");
+            let again = x.renderer_failed(Duration::from_secs(n.into()), why, Some(fault));
+            assert!(x.graphics.is_none() && !x.device_lost);
+            again
+        };
+        for n in 1..=Rebuild::TRIES {
+            assert!(failed(&mut x, n), "failure {n}");
+            assert!(x.rebuild.due().is_some(), "started again");
+            assert!(x.drawing_fault(None).is_none(), "told once");
+        }
+        let text = folder.text();
+        assert!(text.contains("failure: a wrong graphics call\n"), "{text}");
+        assert!(text.contains("In Device::create_texture Dimension X value 0 is zero"));
+        // The tab goes on, and Root says what was, with the file.
+        x.ime_event(Ime::Commit("typed".into()));
+        assert_eq!(recv(&h.writes), b"typed");
+        let view = x.keyboard.view(x.shell.as_ref().unwrap(), 2);
+        let root: String = view.rows.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            root.contains("Drawing failed (a wrong graphics call)"),
+            "{root}"
+        );
+        assert!(!failed(&mut x, 7), "the seventh");
+        assert!(x.rebuild.due().is_none());
+        let notice = x.no_longer_drawn("a wrong graphics call");
+        assert!(notice.contains("its tabs are closed"), "{notice}");
+        let file = folder.0.join(crate::recover::TRACE_FILE);
+        assert!(notice.contains(&file.display().to_string()), "{notice}");
+        assert!(h.closed.try_recv().is_err());
+    }
+
+    /// A driver can open a device and still draw nothing with it.
+    #[test]
+    fn a_window_that_was_never_shown_tries_the_other_backend_next() {
+        use xiu_core::RenderBackend::{Gl, Vulkan};
+        let mut x = empty_ui(WakeSender::new((), |_, _| true));
+        x.order = vec![Vulkan, Gl];
+        for (revealed, next) in [(false, Gl), (false, Vulkan), (true, Vulkan)] {
+            x.revealed = revealed;
+            assert!(x.renderer_failed(Duration::ZERO, "a test", None));
+            assert_eq!(x.order[0], next);
+        }
+        assert_eq!(x.order.len(), 2);
+    }
+
+    #[test]
+    fn the_memory_that_ran_out_is_told_apart_from_a_wrong_call() {
+        let mut x = empty_ui(WakeSender::new((), |_, _| true));
+        let errors = Errors::default();
+        x.graphics = Some(errors.clone());
+        errors.report(
+            xiu_render::GraphicsFault::OutOfMemory,
+            "Not enough memory left",
+        );
+        let (why, fault) = x.drawing_fault(None).unwrap();
+        assert_eq!(why, "the graphics memory ran out");
+        assert_eq!(fault.words.as_deref(), Some("Not enough memory left"));
     }
 
     /// The program of one tab prints what Xiu fails to draw: the others must not be closed over it.
@@ -3463,8 +3825,12 @@ pub(crate) mod tests {
             x.surfaces.tabs.push("shell://", "Shell");
             x.surfaces.attach(tab);
         }
-        // a frame, and what draw_or_recover does with a panic in it
-        let frame = |x: &mut Xiu<()>| {
+        // a frame, and what draw_or_recover does with a panic in it, or an error of the graphics library
+        let mut panics = false;
+        let mut frame = |x: &mut Xiu<()>| {
+            let errors = Errors::default();
+            x.graphics = Some(errors.clone());
+            panics = !panics;
             let drawn = guarded(|| {
                 x.surfaces.frame(
                     true,
@@ -3474,14 +3840,21 @@ pub(crate) mod tests {
                     |_, term, _, _| {
                         let mut text = String::new();
                         term.row_text(0, 0..9, &xiu_term::select::NoSubst, &mut text);
-                        assert_ne!(text, "bad", "this panic is the test's");
-                        text
+                        if text == "bad" {
+                            assert!(!panics, "this panic is the test's");
+                            errors.report(xiu_render::GraphicsFault::WrongCall, "a size");
+                        }
+                        without_error(&errors, text)
                     },
                     |_, text, _| text,
                 )
             });
-            if drawn.is_none() {
-                assert!(x.renderer_failed(Duration::ZERO, "an internal error while drawing"));
+            let (drawn, panic) = match drawn {
+                Ok(drawn) => (Some(drawn), None),
+                Err(panic) => (None, Some(panic)),
+            };
+            if let Some((why, fault)) = x.drawing_fault(panic) {
+                assert!(x.renderer_failed(Duration::ZERO, why, Some(fault)));
                 assert!(x.rebuild.take_due(Duration::from_secs(60)));
             }
             drawn
@@ -3527,28 +3900,33 @@ pub(crate) mod tests {
 
     #[test]
     fn a_renderer_that_panics_as_it_is_resized_costs_the_renderer_alone() {
-        let mut fault = false;
+        let mut fault = None;
         let mut size = 1;
         on_renderer(&mut size, &mut fault, |s| *s = 2);
-        assert_eq!((size, fault), (2, false));
+        assert_eq!((size, &fault), (2, &None));
+        let line = line!() + 2;
         on_renderer(&mut size, &mut fault, |_| {
             panic!("this panic is the test's")
         });
-        assert!(fault);
+        on_renderer(&mut size, &mut fault, |_| panic!("the one before is why"));
         on_renderer(&mut size, &mut fault, |s| *s = 3);
-        assert!(
-            fault,
-            "a call that goes well does not take the failure back"
-        );
+        // a call that goes well does not take the failure back
+        let place = format!("crates/xiu-app/src/window.rs:{line}");
+        assert_eq!(fault.as_ref().unwrap().place, place);
         // and starting it again takes all of them back
         let mut x = empty_ui(WakeSender::new((), |_, _| true));
-        (x.renderer_fault, x.surface_lost, x.device_lost) = (true, true, true);
+        (x.renderer_fault, x.surface_lost, x.device_lost) = (fault, true, true);
         for _ in 0..=xiu_core::frame::MAX_MISSES_IN_A_ROW {
             x.misses
                 .after(FrameOutcome::Missed(xiu_core::frame::Retry::Lost));
         }
-        assert!(x.renderer_failed(Duration::ZERO, "the window's surface was lost"));
-        assert!(!x.renderer_fault && !x.surface_lost && !x.device_lost);
+        let (why, fault) = x.drawing_fault(None).unwrap();
+        assert_eq!(
+            (why, &fault.place),
+            ("an internal error while the window changed", &place)
+        );
+        assert!(x.renderer_failed(Duration::ZERO, why, Some(fault)));
+        assert!(x.drawing_fault(None).is_none() && !x.surface_lost && !x.device_lost);
         assert_eq!(x.misses.in_a_row(), 0);
     }
 
@@ -3590,11 +3968,16 @@ pub(crate) mod tests {
     #[test]
     fn a_crash_closes_every_tab_before_it_is_told() {
         let h = Harness::new(Kind::Linux);
-        let (id, session) = (h.tab.id, h.tab.session.clone());
         let mut x = ui(h.tab);
-        x.surfaces.sessions.register(id, &session);
-        let text = x.crashed();
+        let folder = Folder::new("crash");
+        x.trace = folder.trace();
+        let fault = guarded(|| panic!("a word of the screen")).unwrap_err();
+        let place = fault.place.clone();
+        let text = x.crashed(fault);
         assert!(text.contains("its tabs were closed"));
+        let file = folder.0.join(crate::recover::TRACE_FILE);
+        assert!(text.contains(&place) && text.contains(&file.display().to_string()));
+        assert!(folder.text().contains(&place) && !folder.text().contains("a word"));
         recv(&h.closed);
         assert_eq!(x.exit_code, EXIT_FAULT);
         assert_eq!(h.forced.load(std::sync::atomic::Ordering::SeqCst), 0);

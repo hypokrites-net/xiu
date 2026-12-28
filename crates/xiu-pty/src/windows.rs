@@ -5,8 +5,10 @@
 //! 3. `CreatePseudoConsole` with the size clamped and no flags;
 //! 4. Xiu's copies of the console's own ends closed; the input's write end kept open for the whole session;
 //! 5. an attribute list with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`;
-//! 6. `STARTUPINFOEXW` with `STARTF_USESTDHANDLES` and no standard handles, so none of Xiu's own reaches the shell;
-//! 7. `CreateProcessW` with no handles inherited, suspended, with the environment block, and never
+//! 6. `STARTUPINFOEXW` with `STARTF_USESTDHANDLES` and no standard handles, so none of Xiu's own reaches the shell. A
+//!    program whose data has pipes of its own ([`Start::pipes`]) gets those, named in
+//!    `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and inherits nothing else;
+//! 7. `CreateProcessW` with no other handles inherited, suspended, with the environment block, and never
 //!    `CREATE_NO_WINDOW`, `DETACHED_PROCESS` or `CREATE_NEW_CONSOLE`;
 //! 8. a job object per tab (`BREAKAWAY_OK`, never `KILL_ON_JOB_CLOSE`), the child put in it while suspended, then
 //!    resumed;
@@ -25,8 +27,9 @@ use std::sync::Arc;
 #[cfg(not(test))]
 use std::sync::Weak;
 
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_MORE_DATA, FALSE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_MORE_DATA, FALSE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
 };
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
@@ -51,15 +54,18 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::Size;
 use crate::env::Wide;
-use crate::running::Proc;
+use crate::running::{Proc, idle_helper_line, is_idle_helper};
 #[cfg(not(test))]
 use crate::{Ended, Pty, Spawned};
+#[cfg(not(test))]
+use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
 #[cfg(not(test))]
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
 
@@ -158,6 +164,9 @@ pub struct Start {
     pub env: Vec<u16>,
     pub size: Size,
     pub flags: Flags,
+    /// Its input and output are pipes ([`crate::Spawned::take_data`]). It still has the console, where it asks, and
+    /// its errors go where the console's output goes.
+    pub pipes: bool,
 }
 
 /// A handle closed when dropped.
@@ -244,6 +253,19 @@ pub struct Conpty {
 pub fn spawn(api: &Arc<Api>, start: &Start) -> io::Result<Spawned> {
     let (in_read, mut in_write) = pipe()?;
     let (mut out_read, out_write) = pipe()?;
+    let (its, data) = if start.pipes {
+        let (its_input, to) = io::pipe()?;
+        let (from, its_output) = io::pipe()?;
+        let its = [
+            inheritable(its_input.as_raw_handle())?,
+            inheritable(its_output.as_raw_handle())?,
+            inheritable(out_write.0)?,
+        ];
+        let data: crate::Data = (Box::new(from), Box::new(to));
+        (Some(its), Some(data))
+    } else {
+        (None, None)
+    };
     let (console, (process, pid, job, reader, writer)) = crate::console::Console::start(
         Arc::new(Native(api.clone())),
         start.size,
@@ -251,7 +273,10 @@ pub fn spawn(api: &Arc<Api>, start: &Start) -> io::Result<Spawned> {
         out_write,
         start.flags.raw(),
         move |hpc| {
-            let (process, pid, job) = start_process(hpc, start, creation_flags(own_job_limits()))?;
+            let flags = creation_flags(own_job_limits());
+            let (process, pid, job) = start_process(hpc, start, flags, its.as_ref())?;
+            // The child has its own now. With Xiu's copies open a pipe would never end.
+            drop(its);
             // SAFETY: each handle is ours alone, moved into the File that closes it.
             let reader = unsafe { File::from_raw_handle(out_read.take()) };
             let writer = unsafe { File::from_raw_handle(in_write.take()) };
@@ -270,7 +295,23 @@ pub fn spawn(api: &Arc<Api>, start: &Start) -> io::Result<Spawned> {
             pid,
             input,
         }),
-    ))
+    )
+    .with_data(data))
+}
+
+/// A copy of `handle` that a child can be given.
+#[cfg(not(test))]
+fn inheritable(handle: HANDLE) -> io::Result<Owned> {
+    let mut copy: HANDLE = std::ptr::null_mut();
+    // SAFETY: both processes are this one, and the caller holds `handle` open through the call.
+    let ok = unsafe {
+        let own = GetCurrentProcess();
+        DuplicateHandle(own, handle, own, &mut copy, 0, 1, DUPLICATE_SAME_ACCESS)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Owned(copy))
 }
 
 #[cfg(not(test))]
@@ -297,15 +338,19 @@ fn start_process(
     hpc: HPCON,
     start: &Start,
     flags: PROCESS_CREATION_FLAGS,
+    its: Option<&[Owned; 3]>,
 ) -> io::Result<(Owned, u32, Option<Owned>)> {
+    // The only handles that the child inherits. The list reads them until the process is made.
+    let given = its.map(|its| its.each_ref().map(|end| end.0));
+    let attributes = 1 + u32::from(given.is_some());
     // step 5: the attribute list
     let mut bytes: usize = 0;
     // SAFETY: the first call only asks for the size.
-    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut bytes) };
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), attributes, 0, &mut bytes) };
     let mut list = vec![0u64; bytes.div_ceil(8)];
     let attrs = list.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
     // SAFETY: `list` holds `bytes` bytes, 8-aligned.
-    if unsafe { InitializeProcThreadAttributeList(attrs, 1, 0, &mut bytes) } == 0 {
+    if unsafe { InitializeProcThreadAttributeList(attrs, attributes, 0, &mut bytes) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let result = (|| {
@@ -324,10 +369,32 @@ fn start_process(
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        // step 6: no standard handles
+        // step 6: no standard handles, or the pipes and no other handle
         let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        if let Some(given) = &given {
+            // SAFETY: `given` lives until after CreateProcessW, and holds as many handles as is said.
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    attrs,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    given.as_ptr().cast(),
+                    std::mem::size_of_val(given),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            [
+                si.StartupInfo.hStdInput,
+                si.StartupInfo.hStdOutput,
+                si.StartupInfo.hStdError,
+            ] = *given;
+        }
         si.lpAttributeList = attrs;
         // step 7
         let app = wide(start.program.as_ref());
@@ -352,7 +419,7 @@ fn start_process(
                 line.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
-                FALSE,
+                i32::from(given.is_some()),
                 flags,
                 env.as_mut_ptr() as *const c_void,
                 cwd.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
@@ -506,8 +573,8 @@ fn running_in(job: Option<&Owned>) -> Option<Vec<Proc>> {
     job_processes(job?.0, 64)
 }
 
-/// The processes in `job`, by name (never their arguments): the list read with room for `room` ids first, and
-/// again with more room while Windows says there is more (`ERROR_MORE_DATA`).
+/// The processes in `job`, by name (of their arguments only what [`Proc::idle_helper`] says): the list read with
+/// room for `room` ids first, and again with more room while Windows says there is more (`ERROR_MORE_DATA`).
 fn job_processes(job: HANDLE, mut room: usize) -> Option<Vec<Proc>> {
     const MOST: usize = 1 << 16;
     loop {
@@ -545,24 +612,74 @@ fn job_processes(job: HANDLE, mut room: usize) -> Option<Vec<Proc>> {
             (0..n)
                 .map(|i| {
                     // SAFETY: `n` ids follow the header inside the buffer.
-                    let pid = unsafe { *ids.add(i) } as u32;
-                    Proc {
-                        pid,
-                        name: process_name(pid).unwrap_or_default(),
-                    }
+                    process(unsafe { *ids.add(i) } as u32)
                 })
                 .collect(),
         );
     }
 }
 
-/// A process's executable's file name, read with the least access there is.
-pub fn process_name(pid: u32) -> Option<String> {
+/// The process as a tab lists it. One that cannot be opened has no name, and counts.
+fn process(pid: u32) -> Proc {
+    let opened = open_process(pid);
+    let name = opened.as_ref().and_then(name_of).unwrap_or_default();
+    let started_so = || idle_helper_of(opened.as_ref()?);
+    let idle_helper = is_idle_helper(&name, started_so);
+    Proc {
+        pid,
+        name,
+        idle_helper,
+    }
+}
+
+/// Opened with the least access there is.
+fn open_process(pid: u32) -> Option<Owned> {
     // SAFETY: the handle is checked and closed by Owned.
     let h = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) });
-    if h.0.is_null() {
+    (!h.0.is_null()).then_some(h)
+}
+
+/// Whether the process was started as an idle helper of zeta. Its command line does not leave this function.
+fn idle_helper_of(h: &Owned) -> Option<bool> {
+    /// `ProcessCommandLineInformation`: a `UNICODE_STRING` and behind it its text (Windows 8.1 and later).
+    const COMMAND_LINE: PROCESSINFOCLASS = 60;
+    // The longest text that the structure can tell of (its length is a u16 of bytes), and the structure.
+    let mut buf = vec![0u64; ((1 << 16) + std::mem::size_of::<UNICODE_STRING>()) / 8 + 1];
+    let mut filled = 0;
+    // SAFETY: `buf` is aligned for the structure and as long as is said.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            h.0,
+            COMMAND_LINE,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf[..]) as u32,
+            &mut filled,
+        )
+    };
+    if status < 0 {
         return None;
     }
+    // SAFETY: the call filled the structure, which is plain data.
+    let text = unsafe { &*buf.as_ptr().cast::<UNICODE_STRING>() };
+    let units = usize::from(text.Length) / 2;
+    let from = (text.Buffer as usize).checked_sub(buf.as_ptr() as usize)?;
+    if from % 2 != 0 || from + units * 2 > std::mem::size_of_val(&buf[..]) {
+        return None;
+    }
+    // SAFETY: the text lies inside `buf`, as was just looked at, and is read through the pointer of `buf`.
+    let line = unsafe {
+        let start = buf.as_ptr().cast::<u8>().add(from).cast::<u16>();
+        std::slice::from_raw_parts(start, units)
+    };
+    Some(idle_helper_line(&String::from_utf16(line).ok()?))
+}
+
+/// A process's executable's file name, read with the least access there is.
+pub fn process_name(pid: u32) -> Option<String> {
+    name_of(&open_process(pid)?)
+}
+
+fn name_of(h: &Owned) -> Option<String> {
     let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
     // SAFETY: `buf` holds `len` units.
@@ -783,6 +900,14 @@ mod tests {
         let job = tab_job().unwrap();
         assert_eq!(running_in(Some(&job)), Some(Vec::new()));
         assert_eq!(job_processes(job.0, 1), Some(Vec::new()));
+    }
+
+    /// A process that cannot be opened (none has this number) is no helper: it counts as a program. What Windows says
+    /// of real ones is in `tests/idle_helper.rs`.
+    #[test]
+    fn a_process_that_cannot_be_opened_counts_as_a_program() {
+        let gone = process(u32::MAX);
+        assert!(gone.name.is_empty() && !gone.idle_helper);
     }
 
     #[test]

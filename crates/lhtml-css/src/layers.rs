@@ -148,7 +148,9 @@ impl<'s, 'a> SheetLayers<'s, 'a> {
             anonymous: vec![Vec::new(); sheets.len()],
             last: HashMap::new(),
         };
-        let imported: HashSet<usize> = sheets.iter().flat_map(|s| s.imports.iter().map(|i| i.1)).collect();
+        let imported: HashSet<usize> = (0..sheets.len())
+            .flat_map(|place| layers.imports(place).map(|(_, loaded)| loaded))
+            .collect();
         let mut plain = HashSet::new();
         for place in 0..sheets.len() {
             if !imported.contains(&place) {
@@ -165,8 +167,16 @@ impl<'s, 'a> SheetLayers<'s, 'a> {
     }
 
     fn key(&self, place: usize) -> Option<(*const StyleSheet, usize, u32)> {
-        let sheet = std::ptr::from_ref(self.sheets[place].sheet);
+        let sheet = std::ptr::from_ref(self.sheets.get(place)?.sheet);
         Some((sheet, self.tree[place], self.layer[place]?))
+    }
+
+    /// Only a real import of an earlier use in this tree can take it out of the top level.
+    fn imports(&self, place: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let used = &self.sheets[place];
+        used.imports.iter().copied().filter(move |&(number, loaded)| {
+            number < used.sheet.import_references.len() && loaded < place && self.tree[loaded] == self.tree[place]
+        })
     }
 
     /// Puts a use of a sheet in a layer, and names the layers in it and in the sheets it imports. `plain` holds the
@@ -233,10 +243,8 @@ impl<'s, 'a> SheetLayers<'s, 'a> {
                         Some(ImportLayer::Anonymous) => self.trees[tree].anonymous(parent),
                         Some(ImportLayer::Named(path)) => self.trees[tree].register(parent, path),
                     };
-                    // An imported sheet stands before its importer, so this ends.
-                    if let Some(&(_, loaded)) = self.sheets[place].imports.iter().find(|i| i.0 == number)
-                        && loaded < place
-                    {
+                    let imported = self.imports(place).find(|i| i.0 == number);
+                    if let Some((_, loaded)) = imported {
                         self.place(loaded, id, plain);
                     }
                 }
@@ -248,7 +256,7 @@ impl<'s, 'a> SheetLayers<'s, 'a> {
 
     /// Gives the style rules and `@keyframes` of one use of a sheet that apply, each with the number of its layer. What
     /// a later use of the sheet says again in the same layer is left out, so a sheet that is linked many times is not
-    /// spread out for each link.
+    /// spread out for each link. A position outside the sheet list gives no rules.
     pub fn rules(&self, place: usize, mut out: impl FnMut(&'a CssRule, u32)) {
         let Some(key) = self.key(place) else { return };
         let repeated = self.last[&key] != place;

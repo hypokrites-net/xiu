@@ -83,26 +83,30 @@ pub fn version_line(version: &str) -> String {
 
 /// What `--help` prints; `pages` is whether this Xiu shows local pages.
 pub fn help_text(version: &str, pages: bool) -> String {
-    let [window, snapshot, scroll] = if pages {
+    let [first, away, window, snapshot, scroll] = if pages {
         [
+            ".
+                             Without such a list tab 1 is a page on which you choose the session",
+            " A click on λ while the console is in front puts it away.",
             "
   liminal-xiu [--no-animation] --page FILE.html
-                             open a local HTML page below the four symbols. Showing the text
-                             hides the page. Hide the text again to return to the page.",
+                             open a local HTML page in tab 1, below the four symbols; or, as
+                             --page https://HOST/..., a page of a site that Xiu shows itself
+                             (Menu, Sessions & Preferences, Sites in Xiu)",
             "
-                            [--page FILE.html [--scroll Y]]",
+                            [--page FILE.html|https://... [--scroll Y]]",
             " With --page, Y scrolls down in CSS pixels (default 0).
                              Pages use local files from the page's folder and run no scripts.",
         ]
     } else {
-        [""; 3]
+        [""; 5]
     };
     format!(
         "liminal-xiu {version}: Liminal 修, a terminal in a window of its own
 
 Usage:
   liminal-xiu                open the window with your shell ready behind λ. The profiles of
-                             the startup list open as tabs, and are shown at once
+                             the startup list open as tabs, and are shown at once{first}
   liminal-xiu --no-animation open it without the scheme moving behind the text{window}
   liminal-xiu --classic      draw Xiu as text inside this terminal (Classic mode)
   liminal-xiu --version      print the version and end
@@ -124,7 +128,7 @@ Usage:
                              what they cost
 
 The window's own shell is its console. It has no tab: λ at the left of the row of tabs goes there, and
-is red while it is in front. As a tab number it is 0: xiu tab 0. The tabs are the sessions you start or connect to.
+is red while it is in front. As a tab number it is 0: xiu tab 0. The tabs are the sessions you start or connect to.{away}
 Root is Xiu's own command line. Menu, Commands of Xiu opens it, and so does Ctrl+Shift+X or xiu root.
 Its commands include help, clear, echo, open, tab, profile, scheme, mystify and exit; help lists them
 all. From a shell in the window, the program xiu gives most of them: xiu --help.
@@ -381,6 +385,20 @@ mod tests {
             panic!("expected a page snapshot")
         };
         assert_eq!((s.page, s.scroll), (Some("a.html".into()), 12.5));
+    }
+
+    /// A web address reaches the window or the snapshot as it was given: which sites are shown is not decided here.
+    #[test]
+    fn a_web_address_goes_to_the_window_and_to_a_snapshot() {
+        let page = "https://a.test/b?c";
+        let Ok(Command::Window { page: got, .. }) = parse(["--page", page]) else {
+            panic!("expected a window")
+        };
+        assert_eq!(got.unwrap().to_str(), Some(page));
+        let Ok(Command::Snapshot(got)) = parse(["--snapshot", "s.png", "--page", page]) else {
+            panic!("expected a snapshot")
+        };
+        assert_eq!(got.page.unwrap().to_str(), Some(page));
     }
 
     #[test]

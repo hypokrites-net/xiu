@@ -115,10 +115,13 @@ fn scaling(x: f64, y: f64, z: f64) -> Matrix {
 
 /// A turn by `degrees` about the axis (`x`, `y`, `z`); no turn about the zero vector.
 fn rotation(x: f64, y: f64, z: f64, degrees: f64) -> Matrix {
-    let length = (x * x + y * y + z * z).sqrt();
-    if length == 0. || !length.is_finite() {
+    // Normalize the magnitude first so squaring the components cannot overflow or underflow.
+    let scale = x.abs().max(y.abs()).max(z.abs());
+    if scale == 0. || ![x, y, z].into_iter().all(f64::is_finite) {
         return IDENTITY;
     }
+    let [x, y, z] = [x, y, z].map(|v| v / scale);
+    let length = (x * x + y * y + z * z).sqrt();
     let axis = [x / length, y / length, z / length];
     let [x, y, z] = axis;
     // quarter turns are exact, so an upright box stays upright
@@ -173,7 +176,10 @@ fn number(p: &mut ValueParser<'_>) -> Option<f64> {
     if let Some((value, unit)) = p.calc() {
         return (unit == CalcUnit::Number).then_some(value);
     }
-    p.number().map(f64::from)
+    p.attempt(|p| match p.next_token()? {
+        Token::Number { value, .. } => Some(*value),
+        _ => None,
+    })
 }
 
 /// A scale factor: a number or a percentage.
@@ -409,8 +415,8 @@ pub(crate) fn parse_scale(input: &mut ValueParser<'_>) -> Option<SpecifiedTransf
         return Some(Vec::new());
     }
     let x = factor(input)?;
-    let y = factor(input);
-    let z = y.and_then(|_| factor(input));
+    let y = input.attempt(factor);
+    let z = y.and_then(|_| input.attempt(factor));
     let matrix = scaling(x, y.unwrap_or(x), z.unwrap_or(1.));
     Some(vec![TransformFunction::Matrix(matrix)])
 }
@@ -495,8 +501,13 @@ pub(crate) fn compute_transform_origin(&(x, y, z): &SpecifiedOrigin, cx: &Length
 
 pub(crate) fn parse_will_change(input: &mut ValueParser<'_>) -> Option<WillChange> {
     let mut will = WillChange::default();
+    if input.keyword("auto") {
+        return Some(will);
+    }
     loop {
         match input.ident()?.as_str() {
+            "auto" | "will-change" | "none" | "all" | "default" | "initial" | "inherit" | "unset" | "revert"
+            | "revert-layer" | "revert-rule" => return None,
             "opacity" | "filter" | "backdrop-filter" | "mix-blend-mode" | "clip-path" | "mask" | "mask-image"
             | "mask-border" => will.backdrop_root = true,
             "transform" | "translate" | "rotate" | "scale" | "perspective" => will.transform = true,

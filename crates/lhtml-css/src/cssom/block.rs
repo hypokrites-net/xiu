@@ -339,7 +339,7 @@ const PAGE: [&str; 24] = [
 /// The longhands that a declaration sets, with their values; nothing when it is invalid.
 fn read(name: &str, value: &[ComponentValue], quirks: QuirksMode) -> Option<Vec<(Property, Value)>> {
     let name = named(name)?;
-    if !is_value(value) {
+    if !is_value(value) || !crate::properties::valid_vars(value) {
         return None;
     }
     if let Named::One(Property::Named(own)) = &name

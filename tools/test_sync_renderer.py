@@ -154,6 +154,21 @@ class Sync(unittest.TestCase):
         )
         self.assertEqual(self.run_tool(), (0, "0 files written or removed, 0 places left to change\n"))
 
+    def test_fields_for_tests_alone_are_left_out(self):
+        """A field under #[cfg(test)] goes with its value, and its neighbours stay. Left in, the copy would hold a field
+        that only the renderer's own tests use; cut too far, the field after it would be gone."""
+        text = (
+            "struct A {\n    /// Kept.\n    a: u32,\n    /// For tests.\n    #[cfg(test)]\n    b: Cell<usize>,\n    c: u8,\n}\n"
+            "fn f() -> A {\n    A {\n        a: 1,\n        #[cfg(test)]\n        b: g(1, 2),\n        c: 3,\n    }\n}\n"
+        )
+        copied = sync_renderer.without_tests(text, "a.rs")
+        self.assertNotIn("b:", copied)
+        self.assertNotIn("For tests", copied)
+        for kept in ("/// Kept.", "a: u32,", "c: u8,", "a: 1,", "c: 3,"):
+            self.assertIn(kept, copied)
+        with self.assertRaises(sync_renderer.Unknown):
+            sync_renderer.without_tests("struct A {\n    #[cfg(test)]\n    b: Map<\n        A,\n        B,\n    >,\n}\n", "a.rs")
+
     def test_what_is_gone_there_goes_here(self):
         self.run_tool()
         self.change("crates/lhtml-text/src/lib.rs", "mod flow;\n", "")

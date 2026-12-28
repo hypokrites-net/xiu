@@ -3,8 +3,8 @@
 //! Versions lie side by side, and one link says which is the current one:
 //!
 //! ```text
-//! BASE/versions/1.0.0.7/…   the package, as it was verified, with its manifest
-//! BASE/current              a link to versions/1.0.0.7
+//! BASE/versions/1.2.0.7/…   the package, as it was verified, with its manifest
+//! BASE/current              a link to versions/1.2.0.7
 //! BASE/incoming             a package that is being written
 //! bin/liminal-xiu           a link to BASE/current/bin/liminal-xiu (Linux; every other file outside alike)
 //! ```
@@ -20,7 +20,7 @@ use crate::linux::make_folders;
 use crate::manifest::{Manifest, System};
 use crate::verify::{find, verify};
 use crate::version::Version;
-use crate::{Refused, Result};
+use crate::{Refused, Result, product};
 
 /// What a run did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,8 +52,19 @@ pub struct Place<'a> {
 pub fn base(system: System) -> &'static str {
     match system {
         System::Linux => "lib/liminal-xiu",
-        System::Windows => "liminal-xiu",
+        System::Windows => product::ID,
     }
+}
+
+/// What a package may do to what is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// Nothing is there yet.
+    Install,
+    /// An older version is there.
+    Upgrade,
+    /// Any version is there, also a newer one: somebody said yes to that.
+    Replace,
 }
 
 impl<'a> Place<'a> {
@@ -82,19 +93,24 @@ impl<'a> Place<'a> {
                 && self.own.as_ref() != Some(&path)
                 && at(&path, self.files.in_use(&path))?
             {
-                used.push(format!("{path}: in use, close Xiu first"));
+                used.push(format!("{path}: in use, close {} first", product::SHORT));
             }
+        }
+        Ok(used)
+    }
+
+    /// The files of any version that are in use, a line for each.
+    pub fn running(&self) -> Result<Vec<String>> {
+        let mut used = Vec::new();
+        for version in self.versions()? {
+            used.extend(self.used(&self.folder(&version))?);
         }
         Ok(used)
     }
 
     /// Whether any version is in use. Every command that takes one away asks first.
     pub fn check_unused(&self) -> Result<()> {
-        let mut used = Vec::new();
-        for version in self.versions()? {
-            used.extend(self.used(&self.folder(&version))?);
-        }
-        Refused::unless_empty(used)
+        Refused::unless_empty(self.running()?)
     }
 
     /// The manifest of the version in use now.
@@ -177,15 +193,15 @@ impl<'a> Place<'a> {
 
     /// Installs where nothing is installed. The same version again does nothing; another one is an upgrade.
     pub fn install(&mut self, package: &dyn Files, folder: &str) -> Result<Done> {
-        self.put(package, folder, false)
+        self.put(package, folder, How::Install)
     }
 
     /// Replaces an older version, which stays for a rollback.
     pub fn upgrade(&mut self, package: &dyn Files, folder: &str) -> Result<Done> {
-        self.put(package, folder, true)
+        self.put(package, folder, How::Upgrade)
     }
 
-    fn put(&mut self, package: &dyn Files, folder: &str, upgrade: bool) -> Result<Done> {
+    pub fn put(&mut self, package: &dyn Files, folder: &str, how: How) -> Result<Done> {
         let (new, place) = verify(package, folder)?;
         if new.system != self.system {
             return Err(Refused::one(format!(
@@ -198,7 +214,9 @@ impl<'a> Place<'a> {
         let name = version.to_string();
         let now = self.current()?;
         match &now {
-            None if upgrade => return Err(Refused::one("nothing is installed here: use install")),
+            None if how == How::Upgrade => {
+                return Err(Refused::one("nothing is installed here: use install"));
+            }
             Some(now) if *now == name => {
                 let here = verify(&*self.files, &self.folder(now)).map(|(m, _)| m);
                 return if here.as_ref() == Ok(&new) {
@@ -213,12 +231,12 @@ impl<'a> Place<'a> {
                     )))
                 };
             }
-            Some(now) if !upgrade => {
+            Some(now) if how == How::Install => {
                 return Err(Refused::one(format!(
                     "{now} is installed here: use upgrade"
                 )));
             }
-            Some(now) if Version::parse(now)? > version => {
+            Some(now) if how == How::Upgrade && Version::parse(now)? > version => {
                 return Err(Refused::one(format!(
                     "{now} is installed, {name} is older: use rollback"
                 )));
@@ -258,6 +276,109 @@ impl<'a> Place<'a> {
                 let swept = self.sweep(&folder, false);
                 done.note(swept);
             }
+        }
+        Ok(done)
+    }
+
+    /// Puts the files of the version in use back that are missing or changed, from its own package. Whole files are not
+    /// touched. A run that was stopped is finished by the next one.
+    pub fn repair(&mut self, package: &dyn Files, folder: &str) -> Result<Done> {
+        let (new, place) = verify(package, folder)?;
+        let name = new.version()?.to_string();
+        let Some(now) = self.current()? else {
+            return Err(Refused::one(NOTHING));
+        };
+        if now != name || new.system != self.system {
+            return Err(Refused::one(format!(
+                "{now} is installed here, the package is {name}"
+            )));
+        }
+        let outside = self.outside_of(&new);
+        self.check_outside(&outside)?;
+        let home = self.folder(&name);
+        let mut bad = Vec::new();
+        let mut why = Vec::new();
+        for entry in &new.files {
+            let path = join(&home, &entry.path);
+            for above in above(&path).filter(|f| f.len() > home.len()) {
+                if !matches!(self.kind(above)?, None | Some(Kind::Folder)) {
+                    why.push(format!("{above}: in the way, it is not a folder"));
+                }
+            }
+            match self.kind(&path)? {
+                None => bad.push(entry),
+                Some(Kind::File { .. }) => {
+                    if !entry.fits(&at(&path, self.files.read(&path))?) {
+                        bad.push(entry);
+                    }
+                }
+                Some(_) => why.push(format!("{path}: in the way, it is not a file")),
+            }
+        }
+        let list = join(&home, place.manifest);
+        let list_there = match self.kind(&list)? {
+            None => None,
+            Some(Kind::File { .. }) => Some(at(&list, self.files.read(&list))?),
+            Some(_) => {
+                why.push(format!("{list}: in the way, it is not a file"));
+                None
+            }
+        };
+        Refused::unless_empty(why)?;
+        self.clear_incoming()?;
+        let bytes = new.bytes();
+        if !bad.is_empty() {
+            // the folder itself may be gone, with the link to it still there
+            if self.kind(&home)?.is_some() {
+                Refused::unless_empty(self.used(&home)?)?;
+            }
+            // whole beside everything else first: from there each file takes its place in one step
+            let incoming = self.at_base("incoming");
+            let first = join(&incoming, place.manifest);
+            make_folders(self.files, parent(&first))?;
+            at(&first, self.files.create(&first, &bytes, false))?;
+            // with it on the disk the next run knows what a stopped one left
+            at(&first, self.files.sync_folder(parent(&first)))?;
+            for entry in &bad {
+                let content = at(&entry.path, package.read(&join(folder, &entry.path)))?;
+                if !entry.fits(&content) {
+                    return Err(Refused::one(format!(
+                        "{}: changed while it was read",
+                        entry.path
+                    )));
+                }
+                let path = join(&incoming, &entry.path);
+                make_folders(self.files, parent(&path))?;
+                at(&path, self.files.create(&path, &content, entry.runs))?;
+            }
+            for entry in &bad {
+                let (from, to) = (join(&incoming, &entry.path), join(&home, &entry.path));
+                make_folders(self.files, parent(&to))?;
+                if self.kind(&to)?.is_some() {
+                    at(&to, self.files.remove_file(&to))?;
+                }
+                at(&to, self.files.rename(&from, &to))?;
+                at(&to, self.files.sync_folder(parent(&to)))?;
+            }
+            self.clear_incoming()?;
+        }
+        if list_there.as_ref() != Some(&bytes) {
+            make_folders(self.files, parent(&list))?;
+            if list_there.is_some() {
+                at(&list, self.files.remove_file(&list))?;
+            }
+            at(&list, self.files.create(&list, &bytes, false))?;
+            at(&list, self.files.sync_folder(parent(&list)))?;
+        }
+        self.switch_to(&name, &outside)?;
+        let mut done = Done {
+            version: Some(name),
+            before: Some(now),
+            ..Done::default()
+        };
+        // only what nobody wrote here is left to differ
+        if let Err(why) = verify(&*self.files, &home) {
+            done.kept = why.0;
         }
         Ok(done)
     }
@@ -553,6 +674,10 @@ impl<'a> Place<'a> {
                     at(&full, self.files.remove_file(&full))?;
                     found.remove(path);
                 }
+                // stopped while it was cleared, after the manifest went: only its own folders are left
+                if files.is_empty() {
+                    folders.extend(found.keys().cloned());
+                }
                 folders.extend(above(crate::manifest::TREE.manifest).map(str::to_owned));
             }
             Err(_) => {
@@ -593,6 +718,30 @@ impl<'a> Place<'a> {
 }
 
 impl Done {
+    /// What was done, for people.
+    pub fn told(&self) -> String {
+        let mut out = match (&self.before, &self.version) {
+            (None, Some(new)) => format!("{new} is installed.\n"),
+            (Some(old), Some(new)) if old == new => format!("{new} is already installed.\n"),
+            (Some(old), Some(new)) => {
+                format!("{new} is in use now, {old} stays for a change back.\n")
+            }
+            (_, None) => format!(
+                "{} is uninstalled. Your profiles, state and logs are still there.\n",
+                product::SHORT
+            ),
+        };
+        for kept in &self.kept {
+            out += &format!("left alone: {kept}\n");
+        }
+        if let Some(aside) = &self.aside {
+            out += &format!(
+                "One file is left, this program's own: {aside}. Remove it when this has ended.\n"
+            );
+        }
+        out
+    }
+
     fn note(&mut self, kept: Result<Vec<String>>) {
         match kept {
             Ok(kept) => self.kept.extend(kept),

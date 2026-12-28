@@ -535,7 +535,7 @@ impl RowClear {
 }
 
 #[cfg(feature = "display-list")]
-pub(crate) use page::PageQuad;
+pub(crate) use page::{PageInstances, PageQuad};
 
 #[cfg(feature = "display-list")]
 mod page {
@@ -589,17 +589,39 @@ mod page {
         }
     }
 
-    /// One immutable allocation. Recording another upload or draw in the same submit
-    /// cannot replace the instance bytes or mask origin referenced by an earlier pass.
-    pub(crate) struct PageUpload {
-        buffer: wgpu::Buffer,
-        clip: wgpu::BindGroup,
-        batches: Vec<Batch>,
+    /// The glyphs of one frame. Each frame has its own allocation, so recording another one in the
+    /// same submit cannot replace the instance bytes or mask origin that an earlier pass refers to.
+    pub(crate) struct PageInstances {
+        buffer: Option<wgpu::Buffer>,
+        bytes: Vec<u8>,
+        /// By the pipeline, the mask and where the attachment is in it.
+        clips: HashMap<(wgpu::RenderPipeline, wgpu::TextureView, [i32; 4]), wgpu::BindGroup>,
     }
 
-    impl PageUpload {
-        pub(crate) fn batches(&self) -> usize {
-            self.batches.len()
+    impl PageInstances {
+        /// With room for so many glyphs.
+        pub fn new(device: &wgpu::Device, count: usize) -> Self {
+            Self {
+                buffer: (count > 0).then(|| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Xiu page text instances"),
+                        size: (count * PAGE_INSTANCE_BYTES) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                }),
+                bytes: Vec::with_capacity(count * PAGE_INSTANCE_BYTES),
+                clips: HashMap::new(),
+            }
+        }
+
+        /// Hands the glyphs over. Before the commands are submitted.
+        pub fn upload(self, queue: &wgpu::Queue) {
+            if let Some(buffer) = &self.buffer
+                && !self.bytes.is_empty()
+            {
+                queue.write_buffer(buffer, 0, &self.bytes);
+            }
         }
     }
 
@@ -632,16 +654,20 @@ mod page {
             count.saturating_mul(PAGE_INSTANCE_BYTES).saturating_add(16)
         }
 
-        pub(crate) fn upload_page(
+        /// Returns the number of draw calls.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn draw_page(
             &mut self,
             device: &wgpu::Device,
             cache: &GlyphCache,
+            instances: &mut PageInstances,
+            pass: &mut wgpu::RenderPass<'_>,
             size: (u32, u32),
             quads: &[PageQuad],
             target_origin: [u32; 2],
             mask: Option<(&wgpu::TextureView, [u32; 2])>,
-        ) -> PageUpload {
-            let mut bytes = Vec::with_capacity(quads.len() * PAGE_INSTANCE_BYTES);
+        ) -> usize {
+            let start = instances.bytes.len() as u64;
             let mut batches: Vec<Batch> = Vec::new();
             for (i, quad) in quads.iter().enumerate() {
                 let binding = (quad.placement.kind, quad.placement.page);
@@ -655,13 +681,8 @@ mod page {
                     });
                     batches.push((binding, i as u32..i as u32 + 1));
                 }
-                quad.write_instance(&mut bytes, size, target_origin);
+                quad.write_instance(&mut instances.bytes, size, target_origin);
             }
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Xiu page text instances"),
-                contents: &bytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            });
             let (view, offset) = if let Some((view, origin)) = mask {
                 (
                     view,
@@ -680,42 +701,40 @@ mod page {
                     [0; 4],
                 )
             };
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Xiu glyph mask origin"),
-                contents: &offset.map(i32::to_le_bytes).concat(),
-                usage: wgpu::BufferUsages::UNIFORM,
+            let key = (self.pipeline.clone(), view.clone(), offset);
+            let clip = instances.clips.entry(key).or_insert_with(|| {
+                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Xiu glyph mask origin"),
+                    contents: &offset.map(i32::to_le_bytes).concat(),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Xiu glyph coverage clip"),
+                    layout: &self.pipeline.get_bind_group_layout(1),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: uniform.as_entire_binding(),
+                        },
+                    ],
+                })
             });
-            let clip = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Xiu glyph coverage clip"),
-                layout: &self.pipeline.get_bind_group_layout(1),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: uniform.as_entire_binding(),
-                    },
-                ],
-            });
-            PageUpload {
-                buffer,
-                clip,
-                batches,
-            }
-        }
-
-        pub(crate) fn draw_page(&self, pass: &mut wgpu::RenderPass<'_>, upload: &PageUpload) {
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(1, &upload.clip, &[]);
-            self.draw_at_offset(
-                pass,
-                &upload.buffer,
-                &upload.batches,
-                0,
-                PAGE_INSTANCE_BYTES as wgpu::BufferAddress,
-            );
+            pass.set_bind_group(1, &*clip, &[]);
+            if let Some(buffer) = &instances.buffer {
+                self.draw_at_offset(
+                    pass,
+                    buffer,
+                    &batches,
+                    start,
+                    PAGE_INSTANCE_BYTES as wgpu::BufferAddress,
+                );
+            }
+            batches.len()
         }
     }
 }

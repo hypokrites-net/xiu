@@ -169,7 +169,20 @@ impl Ports {
         *self.running.lock().unwrap() = Some(vec![Proc {
             pid: PID,
             name: name.into(),
+            idle_helper: false,
         }]);
+    }
+
+    /// The program writes this in its terminal, and it has been read when this returns.
+    pub(crate) fn says(&self, bytes: &[u8]) {
+        while self.ready.try_recv().is_ok() {}
+        self.output.send(bytes.to_vec()).unwrap();
+        received(&self.ready);
+    }
+
+    #[cfg(feature = "page")]
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.recv_timeout(Duration::from_secs(5)).is_ok()
     }
 }
 
@@ -194,6 +207,15 @@ impl OnceStarter {
         self
     }
 
+    /// Its program has pipes for its data.
+    #[cfg(feature = "page")]
+    pub(crate) fn with_data(self, data: xiu_pty::Data) -> Self {
+        let mut started = self.started.lock().unwrap().take().unwrap();
+        started.spawned = started.spawned.with_data(Some(data));
+        *self.started.lock().unwrap() = Some(started);
+        self
+    }
+
     pub(crate) fn with_identity(self, name: &str) -> Self {
         self.started.lock().unwrap().as_mut().unwrap().profile = name.into();
         self
@@ -209,6 +231,7 @@ pub(crate) fn stand_in(kind: Kind, writer: impl Write + Send + 'static) -> (Once
     let running = Arc::new(Mutex::new(Some(vec![Proc {
         pid: PID,
         name: "shell".into(),
+        idle_helper: false,
     }])));
     let forced = Arc::new(AtomicUsize::new(0));
     let pty = FakePty {
@@ -236,6 +259,7 @@ pub(crate) fn stand_in(kind: Kind, writer: impl Write + Send + 'static) -> (Once
                 profile: "test shell".into(),
                 // The stand-in's process is named "shell". Close treats that name as the idle shell.
                 program: "shell".into(),
+                telnet: None,
             })),
             calls: AtomicUsize::new(0),
             tab: Mutex::default(),
@@ -255,12 +279,12 @@ pub(crate) fn stand_in(kind: Kind, writer: impl Write + Send + 'static) -> (Once
     )
 }
 
-fn wake_channel() -> (WakeSender<SyncSender<UserEvent>>, Receiver<UserEvent>) {
+pub(super) fn wake_channel() -> (WakeSender<SyncSender<UserEvent>>, Receiver<UserEvent>) {
     let (tx, rx) = mpsc::sync_channel(128);
     (WakeSender::new(tx, |p, e| p.try_send(e).is_ok()), rx)
 }
 
-fn settings(profile: Option<&Profile>) -> TabSettings<'_> {
+pub(super) fn settings(profile: Option<&Profile>) -> TabSettings<'_> {
     TabSettings {
         profile,
         budget: xiu_term::scrollback::Budget::new(xiu_term::scrollback::TOTAL_MAX),
@@ -405,6 +429,11 @@ fn ssh_keys_paste_mouse_focus_and_terminal_replies_wait_for_authentication() {
         );
         assert_eq!(h.tab.ssh_status(), Some("verifying"));
         check(&mut h.tab);
+        // The client asks this once. A greeting of the other computer that looks like it is no question.
+        h.fed(UNKNOWN_KEY);
+        h.wake();
+        assert_eq!(h.tab.ssh_status(), Some("verifying"));
+        assert!(h.tab.widget.is_none());
         for line in [
             "Authenticated to example.test ([192.0.2.1]:23).",
             "Authenticated to fake.test ([192.0.2.1]:22).",
@@ -548,7 +577,74 @@ fn ssh_changed_key_wins_over_the_prompt_and_survives_exit_255_until_retry() {
     h.tab.take_wake(1);
     assert!(h.tab.accepts_input());
     assert!(!h.tab.osc52());
-    assert!(h.tab.link_action("https://example.test").is_none());
+    assert!(h.tab.link_action("file:///etc/passwd").is_none());
+}
+
+/// The client on the way to files has a terminal only for what it asks: a password can be typed at its question and
+/// nowhere else, and nothing that it prints is answered by the terminal.
+#[test]
+fn the_way_to_files_takes_input_only_where_the_client_asks() {
+    use xiu_core::menu::Action;
+    let (starter, ports) = {
+        let (tx, rx) = mpsc::channel();
+        let (starter, ports) = stand_in(Kind::Linux, Writer(tx));
+        (starter, (ports, rx))
+    };
+    let (ports, writes) = ports;
+    let endpoint = ["-p", "22", "--", "dev@example.test"].map(String::from);
+    let mut tab = Tab::start(
+        1,
+        SIZE,
+        Program::sftp(&starter, &endpoint),
+        wake_channel().0,
+        Instant::now(),
+        &mut crate::keyboard::Keyboard::default(),
+        settings(None),
+    )
+    .unwrap();
+    let args = starter.args.lock().unwrap().clone();
+    assert_eq!(
+        args[args.len() - 6..],
+        ["-s", "-p", "22", "--", "dev@example.test", "sftp"]
+    );
+    for kept in ["-F", "none", "-oStrictHostKeyChecking=ask"] {
+        assert!(args.iter().any(|arg| arg == kept), "{args:?}");
+    }
+    let says = |tab: &mut Tab, words: &[u8]| {
+        ports.says(words);
+        tab.take_wake(0);
+        (tab.accepts_input(), tab.ssh_status().unwrap())
+    };
+    assert!(!tab.accepts_input());
+    for chunk in UNKNOWN_KEY.chunks(7) {
+        assert!(!says(&mut tab, chunk).0);
+    }
+    assert_eq!(tab.ssh_status(), Some("check key"));
+    tab.answer_widget(0, Action::TrustSshKey);
+    assert!(received(&writes).starts_with(b"SHA256:"));
+    let warning = b"\r\nWarning: added it to the list of known hosts.\r\n";
+    assert_eq!(says(&mut tab, warning), (false, "verifying"));
+    let asks = says(&mut tab, b"dev@example.test's password: ");
+    assert_eq!(asks, (true, "asks"));
+    tab.ime_commit("word");
+    assert_eq!(received(&writes), b"word");
+    // The terminal answers no question of what is printed there.
+    says(&mut tab, b"\x1b[6n");
+    let wrong = b"\r\nPermission denied, please try again.\r\n";
+    assert_eq!(says(&mut tab, wrong), (false, "verifying"));
+    let line = b"Authenticated to example.test ([192.0.2.1]:22) using \"password\".\r\n";
+    assert!(!says(&mut tab, line).0);
+    // What the other computer writes there now is no question of the client.
+    assert!(!says(&mut tab, UNKNOWN_KEY).0 && tab.widget.is_none());
+    assert!(writes.try_recv().is_err());
+    // In a shell's tab only a key logs in.
+    let mut h = Harness::ssh(Kind::Linux);
+    h.fed(b"dev@example.test's password: ");
+    h.wake();
+    assert!(!h.tab.accepts_input());
+    h.fed(&[b"\r\n", &line[..]].concat());
+    h.wake();
+    assert!(!h.tab.accepts_input());
 }
 
 #[test]
@@ -588,17 +684,27 @@ fn ssh_decline_missing_fingerprint_and_non_key_errors_never_release_typeahead() 
 }
 
 #[test]
-fn ssh_viewer_denies_remote_links_folders_and_clipboard_by_default() {
+fn an_ssh_tab_opens_web_addresses_and_denies_folders_files_and_the_clipboard() {
     let mut h = Harness::ssh(Kind::Conpty);
     h.fed(LOGGED_IN);
     h.wake();
     h.fed(b"\x1b[H\x1b]8;;https://example.test/\x07click\x1b]8;;\x07\x1b]52;c;YQ==\x07\x1b]7;file:///tmp\x07");
     h.tab.state.with(|s| s.term.request_open_link(0, 0));
-    assert!(h.wake().viewer.is_empty());
+    // As in the console: what somebody clicks on, and nothing else.
+    let web = xiu_term::ViewerAction::Open("https://example.test/".into());
+    assert_eq!(h.wake().viewer, std::slice::from_ref(&web));
     assert_eq!(h.tab.viewer.discarded, 1);
     assert!(h.tab.viewer.desktop_folder.is_none());
-    assert!(h.tab.link_action("https://example.test/").is_none());
-    assert!(h.tab.link_action("file:///mnt/c/remote").is_none());
+    assert_eq!(h.tab.link_action("https://example.test/"), Some(web));
+    for denied in [
+        "file:///mnt/c/remote",
+        "file:///C:/Windows",
+        "mailto:a@example.test",
+        "javascript:alert(1)",
+        "ssh://a@example.test",
+    ] {
+        assert!(h.tab.link_action(denied).is_none(), "{denied}");
+    }
     assert!(!h.tab.osc52());
     h.tab
         .write_osc52(1, "blocked".into(), |_| panic!("unexpected write"));
@@ -918,7 +1024,7 @@ fn reset_restores_the_profile_title_even_after_an_osc_in_the_same_chunk() {
 fn both_linux_exit_orders_append_exactly_one_ended_line_after_the_last_output() {
     for eof_first in [false, true] {
         let mut h = Harness::new(Kind::Linux);
-        h.fed(b"last output");
+        h.fed(b"first\r\nsecond\r\nlast output");
         h.wake();
         if eof_first {
             h.output.send(vec![]).unwrap();
@@ -937,7 +1043,10 @@ fn both_linux_exit_orders_append_exactly_one_ended_line_after_the_last_output() 
         assert!(h.tab.ended());
         h.tab.take_wake(0);
         let text = screen(&h.tab);
-        assert!(text.contains("last output"));
+        // Below all of it, and over nothing.
+        let rows: Vec<_> = text.lines().map(str::trim_end).collect();
+        assert_eq!(rows[..3], ["first", "second", "last output"]);
+        assert!(rows[3].starts_with("the shell ended"));
         assert_eq!(
             text.matches("the shell ended (ended by signal 15, TERM) at ")
                 .count(),
@@ -956,6 +1065,7 @@ fn conpty_closes_to_finish_output_and_waits_for_left_behind_jobs() {
             h.running.lock().unwrap().as_mut().unwrap().push(Proc {
                 pid: 72,
                 name: "editor".into(),
+                idle_helper: false,
             });
         }
         h.exit.send(Ended::Exit(0)).unwrap();
@@ -1380,6 +1490,7 @@ fn stand_in_session_records_no_program_or_input_content() {
     h.running.lock().unwrap().as_mut().unwrap().push(Proc {
         pid: 72,
         name: "private-program-marker".into(),
+        idle_helper: false,
     });
     h.tab.request_close(0, super::io::CloseTarget::Tab);
     h.tab.answer_widget(1, xiu_core::menu::Action::Cancel);

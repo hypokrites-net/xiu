@@ -209,7 +209,8 @@ pub fn builtins() -> Registry {
             "A program is a full path or a name found in PATH. ",
             "Separate args with spaces, quote words with spaces, write \"\" for a quote inside. ",
             "Without a program, shell accepts -NoLogo -NoProfile -NoExit -i -l --login --norc --noprofile. ",
-            "WSL accepts -d \"Distro name\" -u user. SSH accepts -4 or -6 and optional -C.)"
+            "WSL accepts -d \"Distro name\" -u user. SSH accepts -4 or -6 and optional -C. ",
+            "Telnet accepts --enter crlf|cr|lf --echo on|off --text koi8-r and the like.)"
         ),
         Act,
         |ctx, args, out| profile(ctx, "set", args, out),
@@ -263,6 +264,27 @@ pub fn builtins() -> Registry {
         RIGHT_CLICK_USAGE,
         Act,
         right_click,
+    );
+    add(
+        &["new-tabs"],
+        "shows or sets what a new tab is: the page of session options, or the default profile",
+        NEW_TABS_USAGE,
+        Act,
+        new_tabs,
+    );
+    add(
+        &["recent"],
+        "keeps the last ten sessions for the page of a new tab, or not, or forgets them",
+        RECENT_USAGE,
+        Act,
+        recent,
+    );
+    add(
+        &["frames"],
+        "shows or hides the frames a second at the upper right of the window",
+        FRAMES_USAGE,
+        Act,
+        frames,
     );
     registry
 }
@@ -387,7 +409,7 @@ pub fn local_commands() -> impl Iterator<Item = LocalCommand> {
     [
         entry(
             &["new-tab"],
-            "opens the address line for a new tab",
+            "opens a new tab, in which one picks the session",
             "new-tab",
             Arguments::None(LocalAction::NewTab),
         ),
@@ -571,7 +593,7 @@ fn times(ctx: &mut dyn Context, args: &[String], _: &mut dyn Output) -> Result {
     Ok(Status::Done)
 }
 
-const TAB_USAGE: &str = "tab [list|<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]";
+const TAB_USAGE: &str = "tab [list|<n>|next|prev|new [<url>]|close [<n>]|rename <n> <title>]";
 
 pub const PROFILE_USAGE: &str =
     "profile list|show <name>|set <name> <field> <value>|new <name> [<url>]|delete <name>";
@@ -684,6 +706,7 @@ fn tab(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
         [arg] if arg == "next" => Some(Next),
         [arg] if arg == "prev" => Some(Prev),
         [arg] if arg == "close" => Some(Close(None)),
+        [arg] if arg == "new" => Some(New),
         [arg] => number(arg).map(Select),
         [verb, n] if verb == "close" => number(n).map(|n| Close(Some(n))),
         [verb, n, words @ ..] if verb == "rename" => {
@@ -820,6 +843,46 @@ fn right_click(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> 
         _ => return wrong(),
     }
     line(out, &format!("right-click: {}", ctx.right_click()))
+}
+
+const NEW_TABS_USAGE: &str = "new-tabs [page|default]";
+
+fn new_tabs(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
+    match args {
+        [] => {}
+        [to] if ctx.set_new_tabs(to) => {}
+        _ => return wrong(),
+    }
+    line(out, &format!("new-tabs: {}", ctx.new_tabs()))
+}
+
+const RECENT_USAGE: &str = "recent [on|off|clear]";
+
+fn recent(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
+    match args {
+        [] => {}
+        [arg] if arg == "on" => ctx.set_recent(true),
+        [arg] if arg == "off" => ctx.set_recent(false),
+        [arg] if arg == "clear" => ctx.clear_recent(),
+        _ => return wrong(),
+    }
+    match ctx.recent() {
+        Some(kept) => line(out, &format!("recent: on ({kept} kept)")),
+        None => line(out, "recent: off"),
+    }
+}
+
+const FRAMES_USAGE: &str = "frames [on|off]";
+
+fn frames(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
+    match args {
+        [] => {}
+        [arg] if arg == "on" => ctx.set_frames(true),
+        [arg] if arg == "off" => ctx.set_frames(false),
+        _ => return wrong(),
+    }
+    let on = ctx.frames();
+    line(out, if on { "frames: on" } else { "frames: off" })
 }
 
 pub(crate) const OPACITY_VERBS: [&str; 2] = ["cells", "blur"];

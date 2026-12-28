@@ -29,7 +29,7 @@ pub(crate) fn session_action(launch: &Launch) -> Option<ViewerAction> {
 }
 
 pub(super) struct Sink {
-    host: HostKind,
+    pub(super) host: HostKind,
     clipboard: bool,
     pub(super) discarded: u64,
     pub(super) desktop_folder: Option<String>,
@@ -53,7 +53,9 @@ impl Sink {
     }
 
     fn link(&self, uri: &str, wsl: bool) -> Option<ViewerAction> {
-        if self.host == HostKind::Ssh {
+        // A web address means the same from every computer, and an SSH tab is a terminal like the console. `judge`
+        // opens no others. A file or a folder that another computer names is not here.
+        if self.host.elsewhere() && self.host != HostKind::Ssh {
             return None;
         }
         match judge(uri, wsl, "") {
@@ -61,7 +63,7 @@ impl Sink {
                 Some(ViewerAction::Open(address))
             }
             // Desktop file links are reveal-only. They are never executed.
-            LinkAction::Reveal(path) => Some(ViewerAction::Reveal(path)),
+            LinkAction::Reveal(path) if !self.host.elsewhere() => Some(ViewerAction::Reveal(path)),
             _ => None,
         }
     }
@@ -76,7 +78,7 @@ impl Sink {
                 self.discarded += 1;
                 None
             }
-            ViewerAction::Folder(_) if self.host == HostKind::Ssh => None,
+            ViewerAction::Folder(_) if self.host.elsewhere() => None,
             ViewerAction::Folder(uri) => {
                 self.desktop_folder = Some(uri.clone());
                 None

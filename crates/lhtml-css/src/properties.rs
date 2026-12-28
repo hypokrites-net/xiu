@@ -66,6 +66,43 @@ pub enum BackgroundImage {
     None,
     Url(String),
     Slot(Arc<OnceLock<usize>>),
+    /// `image()` with one or more sources and an optional colour. The sheet
+    /// fills `slots` from `urls`; paint uses the first slot that loaded.
+    ImageFn(ImageFunction),
+}
+
+/// Sources and colour of `image()`, before and after the sheet binds slots.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageFunction {
+    pub(crate) urls: Arc<[String]>,
+    pub(crate) slots: Arc<[Arc<OnceLock<usize>>]>,
+    pub(crate) color: Option<Color>,
+    /// `ltr` or `rtl` when the function named a direction. The picture is not
+    /// flipped here (css-images-4 would, when it differs from the element).
+    #[allow(dead_code)]
+    pub(crate) tag: Option<Direction>,
+}
+
+impl BackgroundImage {
+    pub fn urls(&self) -> &[String] {
+        match self {
+            Self::Url(url) => std::slice::from_ref(url),
+            Self::ImageFn(image) => &image.urls,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn bind_slots(&mut self, lookup: impl Fn(&str) -> Option<Arc<OnceLock<usize>>>) {
+        match self {
+            Self::Url(url) => {
+                *self = lookup(url).map(Self::Slot).unwrap_or(Self::None);
+            }
+            Self::ImageFn(image) => {
+                image.slots = image.urls.iter().filter_map(|url| lookup(url)).collect();
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,6 +131,12 @@ impl Layers<[ComputedLength; 2]> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackgroundSource {
     Image(usize, f32),
+    /// Several `image()` sources, then a colour with no natural size.
+    Fallbacks {
+        slots: Arc<[usize]>,
+        density: f32,
+        color: Option<Arc<crate::values::Gradient<ComputedLength>>>,
+    },
     Gradient(Arc<crate::values::Gradient<ComputedLength>>),
     ContextGradient(Arc<ComponentValue>),
 }
@@ -371,6 +414,7 @@ impl Display {
                 | Display::InlineTable
                 | Display::InlineFlex
                 | Display::InlineGrid
+                | Display::InlineGridLanes
         )
     }
 }
@@ -580,12 +624,37 @@ pub enum TextAlign {
     Right,
     Center,
     Justify,
-    JustifyAll,
+    MatchParent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextIndent<T> {
+    pub amount: T,
+    pub hanging: bool,
+    pub each_line: bool,
+}
+
+impl TextIndent<ComputedLength> {
+    pub const INITIAL: Self = Self {
+        amount: ComputedLength::ZERO,
+        hanging: false,
+        each_line: false,
+    };
+
+    /// CSS Text 3 §8.1. Hanging inverts the set of indented lines.
+    pub fn resolve(self, basis: Option<f32>, first: bool) -> f32 {
+        if first != self.hanging {
+            self.amount.resolve(basis)
+        } else {
+            0.
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WhiteSpace {
     Collapse,
+    Discard,
     Preserve,
     PreserveSpaces,
     PreserveBreaks,
@@ -602,6 +671,7 @@ pub struct TextTransform {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextCase {
     None,
+    MathAuto,
     Capitalize,
     Uppercase,
     Lowercase,
@@ -651,6 +721,11 @@ impl TextTransform {
 
 fn parse_text_transform(input: &mut ValueParser<'_>) -> Option<TextTransform> {
     let mut result = TextTransform::NONE;
+    // CSS Text 4 §2.1: math-auto is a standalone alternative.
+    if input.keyword("math-auto") {
+        result.case = TextCase::MathAuto;
+        return Some(result);
+    }
     loop {
         match input.ident()?.as_str() {
             "none" if result == TextTransform::NONE => return Some(result),
@@ -702,6 +777,27 @@ pub struct HangingPunctuation {
     pub last: bool,
 }
 
+/// `text-fit` (css-text-5): the text of a line box grows or shrinks to the line's width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextFit {
+    /// `grow`: only ever larger than its font size; otherwise `shrink`, only ever smaller.
+    pub grow: bool,
+    pub lines: FitLines,
+    /// The largest factor of `grow`, the smallest of `shrink`.
+    pub limit: Option<f32>,
+}
+
+/// Which lines `text-fit` scales, and whether together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FitLines {
+    /// All by the factor of the longest.
+    Consistent,
+    /// Each by its own, but for the last line and those before a forced break.
+    PerLine,
+    /// Each by its own.
+    PerLineAll,
+}
+
 /// The boundaries of ideographic text that get extra space (css-text-4 §8.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TextAutospace {
@@ -723,6 +819,7 @@ pub enum LineBreak {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WordBreak {
     Normal,
+    AutoPhrase,
     BreakAll,
     KeepAll,
     KeepHangul,
@@ -1286,6 +1383,31 @@ impl CssWideKeyword {
 /// The custom properties an element has (`--name: value`), inherited as token lists.
 pub type CustomProperties = Arc<BTreeMap<String, Arc<Vec<ComponentValue>>>>;
 
+/// `color-scheme` (css-color-adjust-1 §2): `normal | [ light | dark | <custom-ident> ]+ && only?`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ColorSchemeValue {
+    pub light: bool,
+    pub dark: bool,
+    pub only: bool,
+}
+
+impl ColorSchemeValue {
+    pub const NORMAL: ColorSchemeValue = ColorSchemeValue {
+        light: false,
+        dark: false,
+        only: false,
+    };
+
+    /// The used color scheme given the user's preference (css-color-adjust-1 §2.1).
+    pub fn used(self, preferred: crate::media::ColorScheme) -> crate::media::ColorScheme {
+        match (self.light, self.dark) {
+            (false, true) => crate::media::ColorScheme::Dark,
+            (true, true) => preferred,
+            _ => crate::media::ColorScheme::Light,
+        }
+    }
+}
+
 /// What computing a value needs.
 #[derive(Clone, Copy)]
 pub struct ComputeContext<'a> {
@@ -1295,6 +1417,8 @@ pub struct ComputeContext<'a> {
     /// `font_size` is the parent's; afterwards it is the element's own.
     pub lengths: LengthContext<'a>,
     pub quirks_mode: QuirksMode,
+    /// The element's used color scheme for `light-dark()`.
+    pub color_scheme: crate::media::ColorScheme,
 }
 
 macro_rules! longhands {
@@ -1371,10 +1495,10 @@ macro_rules! longhands {
                 // The cascade visits all declarations here before keeping only
                 // the last one for this longhand. Share the loader's handles,
                 // never raw URLs or a snapshot of potentially pending loads.
-                if let Self::BackgroundImage((BackgroundImage::Slot(slot), seq)) = self
+                if let Self::BackgroundImage((image, seq)) = self
                     && let Some(layer) = seq.slots.get(seq.index)
                 {
-                    layer.source.get_or_init(|| BackgroundImage::Slot(slot.clone()));
+                    layer.source.get_or_init(|| image.clone());
                 }
                 match self {
                     $(PropertyDeclaration::$variant(_) => Some(LonghandId::$variant),)*
@@ -1415,7 +1539,7 @@ macro_rules! longhands {
             pub inherits_color: bool,
             /// Font properties specified on this box, for first-line inheritance.
             first_line_font_overrides: u32,
-            /// Absolute size keyword scale, retained across generic family changes.
+            /// Keyword table size in px before generic family adjustment.
             pub(crate) font_size_keyword: Option<f32>,
             /// Consumed at finish, after both display and font-size have cascaded.
             default_ruby_size: bool,
@@ -1429,6 +1553,10 @@ macro_rules! longhands {
             pub decoration_block: Option<Arc<ComputedValues>>,
             /// The tree of the rule that `animation_name` comes from: the host of its shadow root.
             pub animation_tree: Option<lhtml_dom::NodeId>,
+            // Paint samples these properties after the cascade, below important winners.
+            pub(crate) important_opacity: bool,
+            pub(crate) important_filter: bool,
+            pub(crate) important_backdrop_filter: bool,
             /// Used geometry on a laid-out text fragment.
             pub text_decorations: Arc<[TextDecoration]>,
             pub decoration_ink: Arc<[(f32, f32)]>,
@@ -1439,8 +1567,12 @@ macro_rules! longhands {
             /// A one-line text field: its text is centred in the block axis and laid out as
             /// a block's, whatever inner display the element is given. Never inherited.
             pub text_field: bool,
+            /// Intrinsic content width of a text field or textarea, in CSS pixels.
+            pub text_control_width: Option<f32>,
             /// The element generates a fieldset box with its own anonymous content box.
             pub fieldset_layout: bool,
+            /// HTML editing state, including inheritance from the parent.
+            pub editable: bool,
             /// A `-webkit-box` flex container, whose items' `align-self` does nothing.
             pub(crate) legacy_flex: bool,
             pub decoration_start: bool,
@@ -1474,7 +1606,7 @@ macro_rules! longhands {
                     font_rules: Arc::default(),
                     inherits_color: true,
                     first_line_font_overrides: 0,
-                    font_size_keyword: Some(1.),
+                    font_size_keyword: Some(MEDIUM_FONT_SIZE),
                     default_ruby_size: true,
                     source_x_height: None,
                     within_transform: false,
@@ -1482,12 +1614,17 @@ macro_rules! longhands {
                     stacking_item: false,
                     decoration_block: None,
                     animation_tree: None,
+                    important_opacity: false,
+                    important_filter: false,
+                    important_backdrop_filter: false,
                     text_decorations: Arc::default(),
                     decoration_ink: Arc::default(),
                     inline_before_blockification: false,
                     button_layout: false,
                     text_field: false,
+                    text_control_width: None,
                     fieldset_layout: false,
+                    editable: false,
                     legacy_flex: false,
                     decoration_start: false,
                     decoration_end: false,
@@ -1518,7 +1655,7 @@ macro_rules! longhands {
             /// Puts one property back to its initial value.
             pub fn reset_property(&mut self, id: LonghandId) {
                 if id == L::FontSize {
-                    self.font_size_keyword = Some(1.);
+                    self.font_size_keyword = Some(MEDIUM_FONT_SIZE);
                 }
                 self.set_written(id, None);
                 match id {
@@ -1554,13 +1691,17 @@ macro_rules! longhands {
                 }
                 if let PropertyDeclaration::FontSize(size) = declaration {
                     self.font_size_keyword = match size {
-                        FontSize::Keyword(scale) => Some(*scale),
+                        FontSize::Keyword(scale) => Some(keyword_pixels(*scale)),
                         _ => None,
                     };
                 }
                 if matches!(declaration,
                     PropertyDeclaration::Color(Color::Rgba(_) | Color::CurrentMix(_))
                     | PropertyDeclaration::CssWide(L::Color, CssWideKeyword::Initial)
+                ) || matches!(
+                    declaration,
+                    PropertyDeclaration::Color(color @ Color::LightDark(_))
+                        if color.for_scheme(cx.color_scheme) != Color::CurrentColor
                 ) {
                     self.inherits_color = false;
                 }
@@ -1650,6 +1791,9 @@ longhands! {
     /// `scrollbar-width` (css-scrollbars-1 §4)
     ScrollbarWidth("scrollbar-width", scrollbar_width: ScrollbarWidth => ScrollbarWidth,
         inherited: false, initial: ScrollbarWidth::Auto, parse: parse_scrollbar_width, compute: keep);
+    /// `scrollbar-color` (css-scrollbars-1 §2): the thumb's and the track's. None is `auto`.
+    ScrollbarColor("scrollbar-color", scrollbar_color: Option<[Color; 2]> => Option<[Color; 2]>,
+        inherited: true, initial: None, parse: parse_scrollbar_color, compute: compute_scrollbar_color);
     /// `scroll-marker-group` (css-overflow-5 §3.1)
     ScrollMarkerGroup("scroll-marker-group", scroll_marker_group: ScrollMarkerGroup => ScrollMarkerGroup,
         inherited: false, initial: ScrollMarkerGroup::None, parse: parse_scroll_marker_group, compute: keep);
@@ -1818,7 +1962,7 @@ longhands! {
         inherited: false, initial: BorderStyle::None, parse: parse_border_style, compute: keep);
     /// `column-rule-color`
     ColumnRuleColor("column-rule-color", column_rule_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `row-rule-width`
     RowRuleWidth("row-rule-width", row_rule_width: LengthSum => f32,
         inherited: false, initial: 3.0, parse: parse_outline_width, compute: compute_outline_width);
@@ -1827,7 +1971,7 @@ longhands! {
         inherited: false, initial: BorderStyle::None, parse: parse_border_style, compute: keep);
     /// `row-rule-color`
     RowRuleColor("row-rule-color", row_rule_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `column-height`
     ColumnHeight("column-height", column_height: LengthPercentageOrAuto => ComputedLengthOrAuto,
         inherited: false, initial: ComputedLengthOrAuto::Auto, parse: parse_column_width, compute: compute_or_auto);
@@ -1875,10 +2019,10 @@ longhands! {
         inherited: false, initial: OutlineStyle::Line(BorderStyle::None), parse: parse_outline_style, compute: keep);
     /// Author-specified accent for automatic focus rings.
     AccentColor("accent-color", accent_color: Option<Color> => Option<Color>,
-        inherited: true, initial: None, parse: parse_auto_color, compute: keep);
+        inherited: true, initial: None, parse: parse_auto_color, compute: compute_optional_color);
     /// None denotes auto, resolved at paint time according to outline-style.
     OutlineColor("outline-color", outline_color: Option<Color> => Option<Color>,
-        inherited: false, initial: None, parse: parse_auto_color, compute: keep);
+        inherited: false, initial: None, parse: parse_auto_color, compute: compute_optional_color);
     /// None denotes inset, resolved against the final outline width.
     OutlineOffset("outline-offset", outline_offset: Option<LengthSum> => Option<f32>,
         inherited: false, initial: Some(0.0), parse: parse_outline_offset, compute: compute_outline_offset);
@@ -1909,16 +2053,16 @@ longhands! {
         inherited: false, initial: BorderStyle::None, parse: parse_border_style, compute: keep);
     /// `border-top-color`
     BorderTopColor("border-top-color", border_top_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `border-right-color`
     BorderRightColor("border-right-color", border_right_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `border-bottom-color`
     BorderBottomColor("border-bottom-color", border_bottom_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `border-left-color`
     BorderLeftColor("border-left-color", border_left_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `border-inline-start-width`
     BorderInlineStartWidth("border-inline-start-width", border_inline_start_width: Length => f32,
         inherited: false, initial: 3.0, parse: parse_border_width, compute: compute_length);
@@ -1945,16 +2089,16 @@ longhands! {
         inherited: false, initial: BorderStyle::None, parse: parse_border_style, compute: keep);
     /// `border-inline-start-color`
     BorderInlineStartColor("border-inline-start-color", border_inline_start_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `border-inline-end-color`
     BorderInlineEndColor("border-inline-end-color", border_inline_end_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `border-block-start-color`
     BorderBlockStartColor("border-block-start-color", border_block_start_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `border-block-end-color`
     BorderBlockEndColor("border-block-end-color", border_block_end_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `border-top-left-radius`
     BorderTopLeftRadius("border-top-left-radius", border_top_left_radius: CornerRadius => ComputedCornerRadius,
         inherited: false, initial: ComputedCornerRadius::ZERO, parse: parse_corner_radius, compute: compute_corner);
@@ -1969,10 +2113,10 @@ longhands! {
         inherited: false, initial: ComputedCornerRadius::ZERO, parse: parse_corner_radius, compute: compute_corner);
     /// `width`
     Width("width", width: LengthPercentageOrAuto => ComputedLengthOrAuto,
-        inherited: false, initial: ComputedLengthOrAuto::Auto, parse: parse_width, compute: compute_or_auto);
+        inherited: false, initial: ComputedLengthOrAuto::Auto, parse: preferred_size, compute: compute_or_auto);
     /// `height`
     Height("height", height: LengthPercentageOrAuto => ComputedLengthOrAuto,
-        inherited: false, initial: ComputedLengthOrAuto::Auto, parse: parse_width, compute: compute_or_auto);
+        inherited: false, initial: ComputedLengthOrAuto::Auto, parse: preferred_size, compute: compute_or_auto);
     /// `min-width`
     MinWidth("min-width", min_width: LengthPercentageOrAuto => ComputedLengthOrAuto,
         inherited: false, initial: ComputedLengthOrAuto::Auto, parse: parse_width, compute: compute_or_auto);
@@ -1986,9 +2130,9 @@ longhands! {
     MaxHeight("max-height", max_height: LengthPercentageOrNone => ComputedLengthOrNone,
         inherited: false, initial: ComputedLengthOrNone::None, parse: parse_max_size, compute: compute_or_none);
     InlineSize("inline-size", inline_size: LengthPercentageOrAuto => ComputedLengthOrAuto,
-        inherited: false, initial: ComputedLengthOrAuto::Auto, parse: parse_width, compute: compute_or_auto);
+        inherited: false, initial: ComputedLengthOrAuto::Auto, parse: preferred_size, compute: compute_or_auto);
     BlockSize("block-size", block_size: LengthPercentageOrAuto => ComputedLengthOrAuto,
-        inherited: false, initial: ComputedLengthOrAuto::Auto, parse: parse_width, compute: compute_or_auto);
+        inherited: false, initial: ComputedLengthOrAuto::Auto, parse: preferred_size, compute: compute_or_auto);
     MinInlineSize("min-inline-size", min_inline_size: LengthPercentageOrAuto => ComputedLengthOrAuto,
         inherited: false, initial: ComputedLengthOrAuto::Auto, parse: parse_width, compute: compute_or_auto);
     MinBlockSize("min-block-size", min_block_size: LengthPercentageOrAuto => ComputedLengthOrAuto,
@@ -2030,14 +2174,17 @@ longhands! {
     /// `border-spacing` in CSS pixels, horizontal then vertical.
     BorderSpacing("border-spacing", border_spacing: [Length; 2] => [f32; 2],
         inherited: true, initial: [0.0; 2], parse: parse_border_spacing, compute: compute_border_spacing);
+    /// `color-scheme` (css-color-adjust-1 §2)
+    ColorScheme("color-scheme", color_scheme: ColorSchemeValue => ColorSchemeValue,
+        inherited: true, initial: ColorSchemeValue::NORMAL, parse: parse_color_scheme, compute: keep);
     TextFillColor("-webkit-text-fill-color", text_fill_color: Color => Color,
-        inherited: true, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: true, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     /// `color` (computed to an RGBA value; `currentcolor` here is the parent's colour)
     Color("color", color: Color => Rgba,
         inherited: true, initial: Rgba::BLACK, parse: parse_color, compute: compute_color);
     /// `background-color`
     BackgroundColor("background-color", background_color: Color => Color,
-        inherited: false, initial: Color::Rgba(Rgba::TRANSPARENT), parse: parse_color, compute: keep);
+        inherited: false, initial: Color::Rgba(Rgba::TRANSPARENT), parse: parse_color, compute: compute_color_value);
     /// `box-shadow` layers, the first on top (empty for `none`).
     BoxShadow("box-shadow", box_shadow: Vec<crate::values::BoxShadow> => Vec<crate::values::ComputedBoxShadow>,
         inherited: false, initial: Vec::new(), parse: crate::values::parse_box_shadow_list, compute: compute_box_shadow);
@@ -2045,7 +2192,7 @@ longhands! {
     TextShadow("text-shadow", text_shadow: Vec<crate::values::BoxShadow> => Vec<crate::values::ComputedBoxShadow>,
         inherited: true, initial: Vec::new(), parse: crate::values::parse_text_shadow_list, compute: compute_box_shadow);
     /// A loader-assigned index for a single image from a style sheet.
-    ListStyleImage("list-style-image", list_style_image: (BackgroundImage, f32) => Option<(usize,f32)>,
+    ListStyleImage("list-style-image", list_style_image: (BackgroundImage, f32) => Option<(Arc<[usize]>, f32)>,
         inherited: true, initial: None, parse: parse_css_image, compute: compute_css_image);
     BackgroundImage("background-image", background_image: SpecifiedImage => BackgroundLayers,
         inherited: false, initial: Layers::one(None), parse: parse_background_layers, compute: compute_background_layers);
@@ -2073,6 +2220,9 @@ longhands! {
     /// Painting area for the background color and image.
     BackgroundClip("background-clip", background_clip: Layers<BackgroundClip> => Layers<BackgroundClip>,
         inherited: false, initial: Layers::one(BackgroundClip::Box(VisualBox::BorderBox)), parse: parse_clip_list, compute: keep);
+    /// `background-blend-mode` (compositing-1 §5.3): one mode per image layer, cycling.
+    BackgroundBlendMode("background-blend-mode", background_blend_mode: Layers<MixBlendMode> => Layers<MixBlendMode>,
+        inherited: false, initial: Layers::one(MixBlendMode::Normal), parse: parse_blend_mode_list, compute: keep);
     /// `transform` functions, in order (empty for `none`).
     Transform("transform", transform: SpecifiedTransform => Vec<TransformFunction>,
         inherited: false, initial: Vec::new(), parse: parse_transform, compute: compute_transform_functions);
@@ -2183,7 +2333,7 @@ longhands! {
         inherited: true, initial: auto_quotes(), parse: parse_quotes, compute: keep);
     /// A replacement image or generated content list. `normal` and `none` both suppress
     /// `::before` and `::after`. Repeated matches share the declaration's text.
-    Content("content", content: SpecifiedContent => Option<Content<(usize, f32)>>,
+    Content("content", content: SpecifiedContent => Option<Content<(Arc<[usize]>, f32)>>,
         inherited: false, initial: None, parse: parse_content, compute: compute_content);
     ImageOrientation("image-orientation", image_from_exif: bool => bool,
         inherited: true, initial: true, parse: parse_image_orientation, compute: keep);
@@ -2208,7 +2358,7 @@ longhands! {
     TextEmphasisStyle("text-emphasis-style",text_emphasis_style: EmphasisStyle => EmphasisStyle,
         inherited: true, initial: EmphasisStyle::None, parse: parse_emphasis_style, compute: keep);
     TextEmphasisColor("text-emphasis-color",text_emphasis_color: Color => Color,
-        inherited: true, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: true, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     TextEmphasisPosition("text-emphasis-position",text_emphasis_position: EmphasisPosition => EmphasisPosition,
         inherited: true, initial: EmphasisPosition::default(), parse: parse_emphasis_position, compute: keep);
     RubyPosition("ruby-position",ruby_under: bool => bool,
@@ -2218,7 +2368,7 @@ longhands! {
     TextDecorationStyle("text-decoration-style",text_decoration_style: DecorationStyle => DecorationStyle,
         inherited: false, initial: DecorationStyle::Solid, parse: parse_decoration_style, compute: keep);
     TextDecorationColor("text-decoration-color",text_decoration_color: Color => Color,
-        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: keep);
+        inherited: false, initial: Color::CurrentColor, parse: parse_color, compute: compute_color_value);
     TextDecorationThickness("text-decoration-thickness",text_decoration_thickness: DecorationThickness<LengthPercentage> => DecorationThickness<ComputedLength>,
         inherited: false, initial: DecorationThickness::Auto, parse: parse_thickness, compute: compute_thickness);
     TextUnderlineOffset("text-underline-offset",text_underline_offset: LengthPercentageOrAuto => ComputedLengthOrAuto,
@@ -2233,21 +2383,24 @@ longhands! {
         inherited: true, initial: SkipSpaces::Edges, parse: parse_skip_spaces, compute: keep);
     TextUnderlinePosition("text-underline-position",text_underline_position: UnderlinePosition => UnderlinePosition,
         inherited: true, initial: UnderlinePosition::Auto, parse: parse_underline_position, compute: keep);
-    /// `text-align`
-    TextAlign("text-align", text_align: TextAlign => TextAlign,
-        inherited: true, initial: TextAlign::Start, parse: parse_text_align, compute: keep);
+    /// `text-align-all`
+    TextAlign("text-align-all", text_align: TextAlign => TextAlign,
+        inherited: true, initial: TextAlign::Start, parse: parse_text_align, compute: compute_text_align);
     TextJustify("text-justify", text_justify: &'static str => &'static str,
         inherited: true, initial: "auto", parse: parse_text_justify, compute: keep);
     TextAlignLast("text-align-last", text_align_last: Option<TextAlign> => Option<TextAlign>,
-        inherited: true, initial: None, parse: parse_text_align_last, compute: keep);
-    TextIndent("text-indent", text_indent: (LengthPercentage,bool) => (ComputedLength,bool),
-        inherited: true, initial: (ComputedLength::ZERO,false), parse: parse_indent, compute: compute_indent);
+        inherited: true, initial: None, parse: parse_text_align_last, compute: compute_text_align_last);
+    TextIndent("text-indent", text_indent: TextIndent<LengthPercentage> => TextIndent<ComputedLength>,
+        inherited: true, initial: TextIndent::INITIAL, parse: parse_indent, compute: compute_indent);
     HangingPunctuation("hanging-punctuation", hanging_punctuation: HangingPunctuation => HangingPunctuation,
         inherited: true, initial: HangingPunctuation::default(), parse: parse_hanging_punctuation, compute: keep);
     TextWrapMode("text-wrap-mode", text_wrap_mode: bool => bool,
         inherited: true, initial: true, parse: parse_wrap_mode, compute: keep);
     TextWrapStyle("text-wrap-style", text_wrap_balance: bool => bool,
         inherited: true, initial: false, parse: parse_wrap_style, compute: keep);
+    /// `text-fit`, `None` for `none`
+    TextFit("text-fit", text_fit: Option<TextFit> => Option<TextFit>,
+        inherited: true, initial: None, parse: parse_text_fit, compute: keep);
     WhiteSpaceCollapse("white-space-collapse", white_space: WhiteSpace => WhiteSpace,
         inherited: true, initial: WhiteSpace::Collapse, parse: parse_collapse, compute: keep);
     WhiteSpaceTrim("white-space-trim", white_space_trim: WhiteSpaceTrim => WhiteSpaceTrim,
@@ -2259,7 +2412,7 @@ longhands! {
     /// `line-break`
     LineBreak("line-break", line_break: LineBreak => LineBreak,
         inherited: true, initial: LineBreak::Auto, parse: parse_line_break, compute: keep);
-    /// `text-transform` (case keywords only)
+    /// `text-transform`
     TextTransform("text-transform", text_transform: TextTransform => TextTransform,
         inherited: true, initial: TextTransform::NONE, parse: parse_text_transform, compute: keep);
     /// Explicit East Asian inter-script spacing. The UA leaves auto unspaced.
@@ -2275,6 +2428,9 @@ longhands! {
         inherited: true, initial: Hyphens::Manual, parse: parse_hyphens, compute: keep);
     HyphenateCharacter("hyphenate-character", hyphenate_character: Option<Arc<str>> => Option<Arc<str>>,
         inherited: true, initial: None, parse: parse_hyphenate_character, compute: keep);
+    /// Minimum word length and minimum lengths on each side of an automatic break.
+    HyphenateLimitChars("hyphenate-limit-chars", hyphenate_limit_chars: [Option<u32>; 3] => [Option<u32>; 3],
+        inherited: true, initial: [None; 3], parse: parse_hyphenate_limit_chars, compute: keep);
     /// `visibility`
     Visibility("visibility", visibility: Visibility => Visibility,
         inherited: true, initial: Visibility::Visible, parse: parse_visibility, compute: keep);
@@ -2298,16 +2454,16 @@ longhands! {
     /// border box's top left corner in px, `None` for an `auto` edge; `None` for `auto`.
     Clip("clip", clip: Option<[Option<LengthSum>; 4]> => Option<[Option<f32>; 4]>,
         inherited: false, initial: None, parse: parse_clip_rect, compute: compute_clip);
-    MixBlendMode("mix-blend-mode", blend_root: bool => bool,
-        inherited: false, initial: false, parse: parse_blend_root, compute: keep);
+    MixBlendMode("mix-blend-mode", mix_blend_mode: MixBlendMode => MixBlendMode,
+        inherited: false, initial: MixBlendMode::Normal, parse: parse_mix_blend_mode, compute: keep);
     Filter("filter", filter: Vec<FilterFunction> => Vec<FilterFunction>,
         inherited: false, initial: Vec::new(), parse: parse_filter, compute: keep);
     /// `opacity`
     Opacity("opacity", opacity: f32 => f32,
         inherited: false, initial: 1.0, parse: parse_opacity, compute: compute_opacity);
     /// `zoom` (computed as a factor; `normal` is 1)
-    Zoom("zoom", zoom: f32 => f32,
-        inherited: false, initial: 1.0, parse: parse_zoom, compute: keep);
+    Zoom("zoom", zoom: ZoomFactor => f32,
+        inherited: false, initial: 1.0, parse: parse_zoom, compute: compute_zoom);
     /// `stroke-width`
     StrokeWidth("stroke-width", stroke_width: LengthPercentage => ComputedLength,
         inherited: true, initial: ComputedLength::Px(1.0), parse: parse_stroke_width, compute: compute_length_percentage);
@@ -2412,6 +2568,15 @@ first_line_fonts! {
 }
 
 impl ComputedValues {
+    /// CSS Flexbox 2 §5.2. The legacy box model uses its own line behavior.
+    pub fn used_flex_wrap(&self) -> FlexWrap {
+        if self.legacy_flex {
+            FlexWrap::Nowrap
+        } else {
+            self.flex_wrap
+        }
+    }
+
     pub(crate) fn record_first_line_font(&mut self, id: LonghandId, winner: &PropertyDeclaration) {
         if let Some(mask) = first_line_font_bit(id)
             && !matches!(winner.typed(), PropertyDeclaration::CssWide(_, keyword) if *keyword != CssWideKeyword::Initial)
@@ -2625,7 +2790,14 @@ fn compute_box_shadow(
     value: &[crate::values::BoxShadow],
     cx: &ComputeContext<'_>,
 ) -> Vec<crate::values::ComputedBoxShadow> {
-    value.iter().map(|layer| layer.compute(&cx.lengths)).collect()
+    value
+        .iter()
+        .map(|layer| {
+            let mut computed = layer.compute(&cx.lengths);
+            computed.color = computed.color.for_scheme(cx.color_scheme);
+            computed
+        })
+        .collect()
 }
 
 fn compute_corner(value: &CornerRadius, cx: &ComputeContext<'_>) -> ComputedCornerRadius {
@@ -2633,7 +2805,22 @@ fn compute_corner(value: &CornerRadius, cx: &ComputeContext<'_>) -> ComputedCorn
 }
 
 fn compute_color(value: &Color, cx: &ComputeContext<'_>) -> Rgba {
-    value.resolve(cx.parent.color)
+    value.for_scheme(cx.color_scheme).resolve(cx.parent.color)
+}
+
+fn compute_color_value(value: &Color, cx: &ComputeContext<'_>) -> Color {
+    value.for_scheme(cx.color_scheme)
+}
+
+fn compute_optional_color(value: &Option<Color>, cx: &ComputeContext<'_>) -> Option<Color> {
+    value.map(|color| color.for_scheme(cx.color_scheme))
+}
+
+// CSS Fonts 4 §2.5 leaves the absolute keyword table to the UA. Use
+// whole CSS pixels for its entries so successive em boxes share crisp
+// edges. Explicit lengths and family adjustments remain fractional.
+pub(crate) fn keyword_pixels(scale: f32) -> f32 {
+    (MEDIUM_FONT_SIZE * scale).round()
 }
 
 /// The computed font size, from 0 to [`MAX_FONT_SIZE`].
@@ -2641,7 +2828,7 @@ fn compute_font_size(value: &FontSize, cx: &ComputeContext<'_>) -> f32 {
     let parent = cx.parent.font_size;
     let size = match *value {
         FontSize::Length(value) => value.compute(&cx.lengths).resolve(Some(parent)),
-        FontSize::Keyword(factor) => MEDIUM_FONT_SIZE * factor,
+        FontSize::Keyword(factor) => keyword_pixels(factor),
         FontSize::Larger => parent * 1.2,
         FontSize::Smaller => parent / 1.2,
     };
@@ -2656,7 +2843,7 @@ fn compute_font_weight(value: &FontWeight, cx: &ComputeContext<'_>) -> u16 {
         FontWeight::Bolder => match parent {
             0..=349 => 400,
             350..=549 => 700,
-            _ => 900,
+            _ => parent.max(900),
         },
         FontWeight::Lighter => match parent {
             0..=99 => parent,
@@ -3675,21 +3862,32 @@ fn basis(p: &mut ValueParser<'_>) -> Option<LengthPercentageOrAuto> {
             crate::values::IntrinsicWidth::MaxContent,
         ))
     } else {
-        p.attempt(|p| {
-            let ComponentValue::Function { name, args } = p.next_value()? else {
-                return None;
-            };
-            let make = match name.to_ascii_lowercase().as_str() {
-                "fit-content" => LengthPercentageOrAuto::FitContent,
-                "stretch" => LengthPercentageOrAuto::Stretch,
-                _ => return None,
-            };
-            let mut inner = ValueParser::new(args);
-            let length = inner.non_negative_length_percentage()?;
-            inner.is_exhausted().then(|| make(length))
-        })
-        .or_else(|| parse_width(p))
+        size_function(p, "stretch")
+            .map(LengthPercentageOrAuto::Stretch)
+            .or_else(|| preferred_size(p))
     }
+}
+
+fn size_function(p: &mut ValueParser<'_>, function: &str) -> Option<LengthPercentage> {
+    p.attempt(|p| {
+        let ComponentValue::Function { name, args } = p.next_value()? else {
+            return None;
+        };
+        if !name.eq_ignore_ascii_case(function) {
+            return None;
+        }
+        let mut inner = ValueParser::new(args);
+        let length = inner.non_negative_length_percentage()?;
+        inner.is_exhausted().then_some(length)
+    })
+}
+
+// Sizing 4 §3.2 and Flexbox §7.2.3. The function also applies when
+// flex-basis:auto takes the preferred size from the main-size property.
+fn preferred_size(p: &mut ValueParser<'_>) -> Option<LengthPercentageOrAuto> {
+    size_function(p, "fit-content")
+        .map(LengthPercentageOrAuto::FitContent)
+        .or_else(|| parse_width(p))
 }
 // Keep normal distinct from zero for subgrid inheritance.
 fn gutter(p: &mut ValueParser<'_>) -> Option<LengthPercentageOrAuto> {
@@ -3919,6 +4117,38 @@ fn parse_color(input: &mut ValueParser<'_>) -> Option<Color> {
     input.color()
 }
 
+fn parse_color_scheme(input: &mut ValueParser<'_>) -> Option<ColorSchemeValue> {
+    if input.keyword("normal") {
+        return input.is_exhausted().then_some(ColorSchemeValue::NORMAL);
+    }
+    let mut only = false;
+    let mut seen_scheme = false;
+    let mut light = false;
+    let mut dark = false;
+    let mut only_after = false;
+    while !input.is_exhausted() {
+        let word = input.ident()?;
+        if word == "only" {
+            if only || only_after {
+                return None;
+            }
+            only = true;
+            only_after = seen_scheme;
+            continue;
+        }
+        if only_after || word == "normal" || word == "default" || CssWideKeyword::from_ident(&word).is_some() {
+            return None;
+        }
+        seen_scheme = true;
+        match word.as_str() {
+            "light" => light = true,
+            "dark" => dark = true,
+            _ => {}
+        }
+    }
+    seen_scheme.then_some(ColorSchemeValue { light, dark, only })
+}
+
 fn parse_corner_radius(input: &mut ValueParser<'_>) -> Option<CornerRadius> {
     let horizontal = input.non_negative_length_percentage()?;
     let vertical = input.non_negative_length_percentage().unwrap_or(horizontal);
@@ -3932,6 +4162,17 @@ impl Keyword for ScrollbarWidth {
         ("none", ScrollbarWidth::None),
     ];
 }
+fn parse_scrollbar_color(input: &mut ValueParser<'_>) -> Option<Option<[Color; 2]>> {
+    if input.keyword("auto") {
+        return Some(None);
+    }
+    Some(Some([parse_color(input)?, parse_color(input)?]))
+}
+
+fn compute_scrollbar_color(value: &Option<[Color; 2]>, cx: &ComputeContext<'_>) -> Option<[Color; 2]> {
+    value.map(|colors| colors.map(|color| color.for_scheme(cx.color_scheme)))
+}
+
 fn parse_scrollbar_width(input: &mut ValueParser<'_>) -> Option<ScrollbarWidth> {
     keyword_of(input, ScrollbarWidth::WORDS)
 }
@@ -4033,7 +4274,10 @@ fn parse_contain(input: &mut ValueParser<'_>) -> Option<Containment> {
         }
         seen.push(word);
     }
-    if seen.is_empty() {
+    if seen.is_empty()
+        || seen.len() > 1 && seen.iter().any(|w| matches!(w.as_str(), "strict" | "content"))
+        || seen.iter().any(|w| w == "size") && seen.iter().any(|w| w == "inline-size")
+    {
         return None;
     }
     Some(Containment {
@@ -4102,28 +4346,34 @@ pub(crate) fn parse_font_family(input: &mut ValueParser<'_>) -> Option<Vec<FontF
     loop {
         families.push(match input.next_token()? {
             Token::String(name) => FontFamily::Named(name.clone()),
-            Token::Ident(first) => match first.to_ascii_lowercase().as_str() {
-                "serif" => FontFamily::Generic(GenericFamily::Serif),
-                "sans-serif" => FontFamily::Generic(GenericFamily::SansSerif),
-                "monospace" => FontFamily::Generic(GenericFamily::Monospace),
-                "cursive" => FontFamily::Generic(GenericFamily::Cursive),
-                "fantasy" => FontFamily::Generic(GenericFamily::Fantasy),
-                "system-ui" => FontFamily::Generic(GenericFamily::SystemUi),
-                _ => {
-                    let mut name = first.clone();
-                    while let Some(word) = input.attempt(|p| match p.next_token()? {
-                        Token::Ident(word) => Some(word),
-                        _ => None,
-                    }) {
-                        name.push(' ');
-                        name.push_str(word);
+            Token::Ident(first) => {
+                let mut name = first.clone();
+                let mut single = true;
+                while let Some(word) = input.attempt(|p| match p.next_token()? {
+                    Token::Ident(word) => Some(word),
+                    _ => None,
+                }) {
+                    single = false;
+                    name.push(' ');
+                    name.push_str(word);
+                }
+                if single {
+                    match name.to_ascii_lowercase().as_str() {
+                        "serif" => FontFamily::Generic(GenericFamily::Serif),
+                        "sans-serif" => FontFamily::Generic(GenericFamily::SansSerif),
+                        "monospace" => FontFamily::Generic(GenericFamily::Monospace),
+                        "cursive" => FontFamily::Generic(GenericFamily::Cursive),
+                        "fantasy" => FontFamily::Generic(GenericFamily::Fantasy),
+                        "system-ui" => FontFamily::Generic(GenericFamily::SystemUi),
+                        _ if CssWideKeyword::from_ident(&name).is_some() || name.eq_ignore_ascii_case("default") => {
+                            return None;
+                        }
+                        _ => FontFamily::Named(name),
                     }
-                    if CssWideKeyword::from_ident(&name).is_some() || name.eq_ignore_ascii_case("default") {
-                        return None;
-                    }
+                } else {
                     FontFamily::Named(name)
                 }
-            },
+            }
             _ => return None,
         });
         if input.is_exhausted() {
@@ -4432,7 +4682,7 @@ fn parse_image_orientation(input: &mut ValueParser<'_>) -> Option<bool> {
 }
 
 type SpecifiedContent = Option<Content<(BackgroundImage, f32)>>;
-fn compute_content(value: &SpecifiedContent, cx: &ComputeContext<'_>) -> Option<Content<(usize, f32)>> {
+fn compute_content(value: &SpecifiedContent, cx: &ComputeContext<'_>) -> Option<Content<(Arc<[usize]>, f32)>> {
     Some(match value.as_ref()? {
         Content::Items(items) => Content::Items(items.clone()),
         Content::Text(text) => Content::Text(text.clone()),
@@ -4486,7 +4736,11 @@ fn parse_quotes(input: &mut ValueParser<'_>) -> Option<QuotePairs> {
 
 fn parse_content(input: &mut ValueParser<'_>) -> Option<SpecifiedContent> {
     if let Some(image) = input.attempt(parse_css_image) {
-        return Some(matches!(image.0, BackgroundImage::Url(_)).then_some(Content::Image(image)));
+        let keep = matches!(
+            image.0,
+            BackgroundImage::Url(_) | BackgroundImage::ImageFn(_) | BackgroundImage::Slot(_)
+        );
+        return Some(keep.then_some(Content::Image(image)));
     }
     if input.keyword("normal") || input.keyword("none") {
         return Some(None);
@@ -4647,7 +4901,7 @@ impl Keyword for TextAlign {
         ("right", TextAlign::Right),
         ("center", TextAlign::Center),
         ("justify", TextAlign::Justify),
-        ("justify-all", TextAlign::JustifyAll),
+        ("match-parent", TextAlign::MatchParent),
     ];
 }
 fn parse_text_align(input: &mut ValueParser<'_>) -> Option<TextAlign> {
@@ -4670,18 +4924,74 @@ fn parse_text_align_last(input: &mut ValueParser<'_>) -> Option<Option<TextAlign
     if input.keyword("auto") {
         return Some(None);
     }
-    parse_text_align(input)
-        .filter(|a| *a != TextAlign::JustifyAll)
-        .map(Some)
+    parse_text_align(input).map(Some)
 }
 
-fn parse_indent(input: &mut ValueParser<'_>) -> Option<(LengthPercentage, bool)> {
-    let hanging = input.keyword("hanging");
-    Some((input.length_percentage()?, hanging || input.keyword("hanging")))
+// CSS Text 3 §6.1: match-parent resolves logical edges in the parent's
+// direction before the value can be inherited by a differently directed box.
+fn parent_alignment(align: TextAlign, cx: &ComputeContext<'_>) -> TextAlign {
+    if cx.lengths.root_font.is_none() {
+        return TextAlign::Start;
+    }
+    match (align, cx.parent.direction) {
+        (TextAlign::Start, Direction::Ltr) | (TextAlign::End, Direction::Rtl) => TextAlign::Left,
+        (TextAlign::Start, Direction::Rtl) | (TextAlign::End, Direction::Ltr) => TextAlign::Right,
+        _ => align,
+    }
 }
 
-fn compute_indent(value: &(LengthPercentage, bool), cx: &ComputeContext<'_>) -> (ComputedLength, bool) {
-    (value.0.compute(&cx.lengths), value.1)
+fn compute_text_align(value: &TextAlign, cx: &ComputeContext<'_>) -> TextAlign {
+    match value {
+        TextAlign::MatchParent => parent_alignment(cx.parent.text_align, cx),
+        _ => *value,
+    }
+}
+
+fn compute_text_align_last(value: &Option<TextAlign>, cx: &ComputeContext<'_>) -> Option<TextAlign> {
+    match value {
+        Some(TextAlign::MatchParent) => Some(parent_alignment(cx.parent.last_line_alignment(), cx)),
+        _ => *value,
+    }
+}
+
+impl ComputedValues {
+    /// CSS Text 3 §6.3. Auto follows the paragraph except that justified
+    /// paragraphs start-align the last line and lines before forced breaks.
+    pub fn last_line_alignment(&self) -> TextAlign {
+        self.text_align_last.unwrap_or(match self.text_align {
+            TextAlign::Justify => TextAlign::Start,
+            align => align,
+        })
+    }
+}
+
+fn parse_indent(input: &mut ValueParser<'_>) -> Option<TextIndent<LengthPercentage>> {
+    // CSS Text 3 §8.1: <length-percentage> && hanging? && each-line?
+    let (mut amount, mut hanging, mut each_line) = (None, false, false);
+    while !input.is_exhausted() {
+        if !hanging && input.keyword("hanging") {
+            hanging = true;
+        } else if !each_line && input.keyword("each-line") {
+            each_line = true;
+        } else if amount.is_none() {
+            amount = Some(input.length_percentage()?);
+        } else {
+            return None;
+        }
+    }
+    Some(TextIndent {
+        amount: amount?,
+        hanging,
+        each_line,
+    })
+}
+
+fn compute_indent(value: &TextIndent<LengthPercentage>, cx: &ComputeContext<'_>) -> TextIndent<ComputedLength> {
+    TextIndent {
+        amount: value.amount.compute(&cx.lengths),
+        hanging: value.hanging,
+        each_line: value.each_line,
+    }
 }
 
 fn parse_hanging_punctuation(input: &mut ValueParser<'_>) -> Option<HangingPunctuation> {
@@ -4697,6 +5007,39 @@ fn parse_hanging_punctuation(input: &mut ValueParser<'_>) -> Option<HangingPunct
             return Some(value);
         }
     }
+}
+
+impl Keyword for FitLines {
+    const WORDS: &'static [(&'static str, FitLines)] = &[
+        ("consistent", FitLines::Consistent),
+        ("per-line", FitLines::PerLine),
+        ("per-line-all", FitLines::PerLineAll),
+    ];
+}
+
+/// `none | [ grow | shrink ] [ consistent | per-line | per-line-all ]? <percentage [0,∞]>?`
+fn parse_text_fit(input: &mut ValueParser<'_>) -> Option<Option<TextFit>> {
+    let Some(grow) = keyword_of(input, &[("none", None), ("grow", Some(true)), ("shrink", Some(false))])? else {
+        return Some(None);
+    };
+    let lines = input.attempt(|p| keyword_of(p, FitLines::WORDS));
+    let limit = if input.is_exhausted() {
+        None
+    } else if let Some((value, unit)) = input.calc() {
+        // A calculation is clamped to the range, a percentage outside it is invalid.
+        (unit == crate::values::CalcUnit::Percentage).then_some(())?;
+        Some(value.max(0.))
+    } else {
+        match input.next_token()? {
+            Token::Percentage(value) if *value >= 0. => Some(*value / 100.),
+            _ => return None,
+        }
+    };
+    Some(Some(TextFit {
+        grow,
+        lines: lines.unwrap_or(FitLines::Consistent),
+        limit: limit.map(|value| value.min(f64::from(f32::MAX)) as f32),
+    }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4740,6 +5083,7 @@ fn parse_wrap_style(input: &mut ValueParser<'_>) -> Option<bool> {
 impl Keyword for WhiteSpace {
     const WORDS: &'static [(&'static str, WhiteSpace)] = &[
         ("collapse", WhiteSpace::Collapse),
+        ("discard", WhiteSpace::Discard),
         ("preserve", WhiteSpace::Preserve),
         ("preserve-spaces", WhiteSpace::PreserveSpaces),
         ("preserve-breaks", WhiteSpace::PreserveBreaks),
@@ -5255,6 +5599,7 @@ fn parse_text_autospace(input: &mut ValueParser<'_>) -> Option<TextAutospace> {
 impl Keyword for WordBreak {
     const WORDS: &'static [(&'static str, WordBreak)] = &[
         ("normal", WordBreak::Normal),
+        ("auto-phrase", WordBreak::AutoPhrase),
         ("break-all", WordBreak::BreakAll),
         ("keep-all", WordBreak::KeepAll),
         ("keep-hangul", WordBreak::KeepHangul),
@@ -5275,6 +5620,23 @@ impl Keyword for Hyphens {
 }
 fn parse_hyphens(input: &mut ValueParser<'_>) -> Option<Hyphens> {
     keyword_of(input, Hyphens::WORDS)
+}
+
+fn parse_hyphenate_limit_chars(input: &mut ValueParser<'_>) -> Option<[Option<u32>; 3]> {
+    fn limit(input: &mut ValueParser<'_>) -> Option<Option<u32>> {
+        if input.keyword("auto") {
+            Some(None)
+        } else if let Some(n) = input.number_math() {
+            Some(Some((n + 0.5).floor() as u32))
+        } else {
+            Some(Some(integer(input)?.try_into().ok()?))
+        }
+    }
+    // CSS Text 4 §6.3.4: the second defaults to auto and the third repeats the second.
+    let total = limit(input)?;
+    let before = if input.is_exhausted() { None } else { limit(input)? };
+    let after = if input.is_exhausted() { before } else { limit(input)? };
+    Some([total, before, after])
 }
 
 fn parse_hyphenate_character(input: &mut ValueParser<'_>) -> Option<Option<Arc<str>>> {
@@ -5364,7 +5726,7 @@ fn parse_max_lines(input: &mut ValueParser<'_>) -> Option<MaxLines> {
         return Some(MaxLines::default());
     }
     let mut auto = input.keyword("auto");
-    let count = input.attempt(parse_line_clamp).flatten();
+    let count = input.attempt(parse_line_count);
     auto |= !auto && input.keyword("auto");
     (auto || count.is_some()).then_some(MaxLines { count, auto })
 }
@@ -5441,20 +5803,45 @@ fn parse_overflow_wrap(input: &mut ValueParser<'_>) -> Option<OverflowWrap> {
     keyword_of(input, OverflowWrap::WORDS)
 }
 
-fn parse_zoom(input: &mut ValueParser<'_>) -> Option<f32> {
+/// A specified `zoom`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ZoomFactor {
+    Number(f32),
+    /// One length divided by another.
+    Ratio(LengthSum, LengthSum),
+}
+
+fn parse_zoom(input: &mut ValueParser<'_>) -> Option<ZoomFactor> {
     if input.keyword("normal") {
-        return Some(1.0);
+        return Some(ZoomFactor::Number(1.0));
     }
     if let Some(n) = input.number() {
-        return (n >= 0.0 && n.is_finite()).then_some(n);
+        return (n >= 0.0 && n.is_finite()).then_some(ZoomFactor::Number(n));
+    }
+    if let Some((over, under)) = input.length_ratio() {
+        return Some(ZoomFactor::Ratio(over, under));
+    }
+    if let Some(n) = input.non_negative_number_calc() {
+        return Some(ZoomFactor::Number(n));
     }
     input.attempt(|p| match p.next_token()? {
         Token::Percentage(v) => {
             let factor = *v as f32 / 100.0;
-            (factor >= 0.0 && factor.is_finite()).then_some(factor)
+            (factor >= 0.0 && factor.is_finite()).then_some(ZoomFactor::Number(factor))
         }
         _ => None,
     })
+}
+
+fn compute_zoom(value: &ZoomFactor, cx: &ComputeContext<'_>) -> f32 {
+    match value {
+        ZoomFactor::Number(n) => *n,
+        ZoomFactor::Ratio(over, under) => {
+            let ratio = over.to_px(&cx.lengths) / under.to_px(&cx.lengths);
+            // 0 / 0 is no number, and counts as 0
+            if ratio.is_nan() { 0. } else { ratio.clamp(0., f32::MAX) }
+        }
+    }
 }
 
 fn parse_stroke_width(input: &mut ValueParser<'_>) -> Option<LengthPercentage> {
@@ -5863,14 +6250,60 @@ fn compute_border_shape(
     }))
 }
 
-fn parse_blend_root(input: &mut ValueParser<'_>) -> Option<bool> {
-    match input.ident()?.to_ascii_lowercase().as_str() {
-        "normal" => Some(false),
-        "multiply" | "screen" | "overlay" | "darken" | "lighten" | "color-dodge" | "color-burn" | "hard-light"
-        | "soft-light" | "difference" | "exclusion" | "hue" | "saturation" | "color" | "luminosity"
-        | "plus-lighter" | "plus-darker" => Some(true),
-        _ => None,
+/// `mix-blend-mode` (compositing-1 §5): how this stacking context blends with what is behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixBlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    PlusLighter,
+    PlusDarker,
+}
+
+impl MixBlendMode {
+    pub fn is_normal(self) -> bool {
+        matches!(self, Self::Normal)
     }
+}
+
+impl Keyword for MixBlendMode {
+    const WORDS: &'static [(&'static str, MixBlendMode)] = &[
+        ("normal", MixBlendMode::Normal),
+        ("multiply", MixBlendMode::Multiply),
+        ("screen", MixBlendMode::Screen),
+        ("overlay", MixBlendMode::Overlay),
+        ("darken", MixBlendMode::Darken),
+        ("lighten", MixBlendMode::Lighten),
+        ("color-dodge", MixBlendMode::ColorDodge),
+        ("color-burn", MixBlendMode::ColorBurn),
+        ("hard-light", MixBlendMode::HardLight),
+        ("soft-light", MixBlendMode::SoftLight),
+        ("difference", MixBlendMode::Difference),
+        ("exclusion", MixBlendMode::Exclusion),
+        ("hue", MixBlendMode::Hue),
+        ("saturation", MixBlendMode::Saturation),
+        ("color", MixBlendMode::Color),
+        ("luminosity", MixBlendMode::Luminosity),
+        ("plus-lighter", MixBlendMode::PlusLighter),
+        ("plus-darker", MixBlendMode::PlusDarker),
+    ];
+}
+
+fn parse_mix_blend_mode(input: &mut ValueParser<'_>) -> Option<MixBlendMode> {
+    keyword_of(input, MixBlendMode::WORDS)
 }
 
 fn parse_filter(input: &mut ValueParser<'_>) -> Option<Vec<FilterFunction>> {
@@ -6352,12 +6785,9 @@ fn parse_transition(input: &mut ValueParser<'_>) -> Option<Vec<PropertyDeclarati
             continue;
         }
         if times < 2
-            && let Some((t, at)) = input.with_range(|p| parse_time_ms(p, true))
+            && let Some((t, at)) = input.with_range(|p| parse_time_ms(p, times != 0))
         {
             if times == 0 {
-                if t < 0.0 {
-                    return None;
-                }
                 duration = Some(t);
                 input.note(L::TransitionDuration, Said::Here(at));
             } else {
@@ -6690,6 +7120,7 @@ pub enum ShorthandId {
     /// Both of them.
     Rule,
     WhiteSpace,
+    TextAlign,
     TextWrap,
     LineClamp,
     WebkitLineClamp,
@@ -6755,6 +7186,7 @@ impl ShorthandId {
         ShorthandId::RowRule,
         ShorthandId::Rule,
         ShorthandId::WhiteSpace,
+        ShorthandId::TextAlign,
         ShorthandId::TextWrap,
         ShorthandId::LineClamp,
         ShorthandId::WebkitLineClamp,
@@ -6816,6 +7248,7 @@ impl ShorthandId {
             ShorthandId::RowRule => "row-rule",
             ShorthandId::Rule => "rule",
             ShorthandId::WhiteSpace => "white-space",
+            ShorthandId::TextAlign => "text-align",
             ShorthandId::TextWrap => "text-wrap",
             ShorthandId::LineClamp => "line-clamp",
             ShorthandId::WebkitLineClamp => "-webkit-line-clamp",
@@ -6929,6 +7362,7 @@ impl ShorthandId {
                 L::RowRuleColor,
             ],
             ShorthandId::WhiteSpace => &[L::WhiteSpaceCollapse, L::TextWrapMode, L::WhiteSpaceTrim],
+            ShorthandId::TextAlign => &[L::TextAlign, L::TextAlignLast],
             ShorthandId::TextWrap => &[L::TextWrapMode, L::TextWrapStyle],
             ShorthandId::LineClamp | ShorthandId::WebkitLineClamp => &[L::MaxLines, L::Continue, L::BlockEllipsis],
             ShorthandId::TextEmphasis => &[L::TextEmphasisStyle, L::TextEmphasisColor],
@@ -7213,13 +7647,20 @@ impl ShorthandId {
             }
             ShorthandId::ListStyle => {
                 // <position> || <image> || <type>, a `none` filling image or type
+                if input.is_exhausted() {
+                    return None;
+                }
                 let (mut position, mut kind, mut nones) = (None, None, 0);
                 let mut image = None;
                 while !input.is_exhausted() {
                     if image.is_none()
                         && let Some(img) = input.part(L::ListStyleImage, |p| {
                             let img = parse_css_image(p)?;
-                            matches!(img.0, BackgroundImage::Url(_)).then_some(img)
+                            matches!(
+                                img.0,
+                                BackgroundImage::Url(_) | BackgroundImage::ImageFn(_) | BackgroundImage::Slot(_)
+                            )
+                            .then_some(img)
                         })
                     {
                         image = Some(img);
@@ -7279,6 +7720,17 @@ impl ShorthandId {
                     D::ColumnCount(count.unwrap_or(None)),
                     D::ColumnHeight(height.unwrap_or(LengthPercentageOrAuto::Auto)),
                 ])
+            }
+            // CSS Text 3 §6.1: only justify-all and match-parent set an
+            // explicit last-line alignment. Other values reset it to auto.
+            ShorthandId::TextAlign => {
+                let (all, last) = if input.keyword("justify-all") {
+                    (TextAlign::Justify, Some(TextAlign::Justify))
+                } else {
+                    let all = parse_text_align(input)?;
+                    (all, (all == TextAlign::MatchParent).then_some(all))
+                };
+                Some(vec![D::TextAlign(all), D::TextAlignLast(last)])
             }
             ShorthandId::WhiteSpace => {
                 use WhiteSpace::*;
@@ -7718,6 +8170,9 @@ fn parse_origin_list(p: &mut ValueParser<'_>) -> Option<Layers<VisualBox>> {
 fn parse_clip_list(p: &mut ValueParser<'_>) -> Option<Layers<BackgroundClip>> {
     parse_layers(p, parse_clip)
 }
+fn parse_blend_mode_list(p: &mut ValueParser<'_>) -> Option<Layers<MixBlendMode>> {
+    parse_layers(p, parse_mix_blend_mode)
+}
 fn parse_attachment_list(p: &mut ValueParser<'_>) -> Option<Layers<BackgroundAttachment>> {
     parse_layers(p, parse_background_attachment)
 }
@@ -7779,8 +8234,11 @@ fn parse_background_layers(p: &mut ValueParser<'_>) -> Option<SpecifiedImage> {
 }
 fn compute_background_layers((image, seq): &SpecifiedImage, cx: &ComputeContext<'_>) -> BackgroundLayers {
     let compute = |image: &BackgroundImage, density| match image {
-        BackgroundImage::Gradient(g) => Some(BackgroundSource::Gradient(Arc::new(g.compute(&cx.lengths)))),
+        BackgroundImage::Gradient(g) => Some(BackgroundSource::Gradient(Arc::new(
+            g.compute_in(&cx.lengths, cx.color_scheme),
+        ))),
         BackgroundImage::ContextGradient(v) => Some(BackgroundSource::ContextGradient(v.clone())),
+        BackgroundImage::ImageFn(image) => compute_image_function(image, density, cx),
         _ => compute_background_image(image, cx).map(|id| BackgroundSource::Image(id, density)),
     };
     if seq.slots.is_empty() {
@@ -7891,7 +8349,7 @@ fn gradient_source(input: &mut ValueParser<'_>) -> Option<BackgroundImage> {
         for (c, _) in &mut g.stops {
             match c {
                 Some(Color::Rgba(r)) => r.a = (r.a as f64 * total.min(1.)).round() as u8,
-                Some(Color::CurrentColor | Color::CurrentMix(_)) => return None,
+                Some(Color::CurrentColor | Color::CurrentMix(_) | Color::LightDark(_)) => return None,
                 None => {}
             }
         }
@@ -7908,6 +8366,9 @@ fn parse_background_source(input: &mut ValueParser<'_>) -> Option<(BackgroundIma
 }
 
 fn parse_css_image(input: &mut ValueParser<'_>) -> Option<(BackgroundImage, f32)> {
+    if let Some(image) = input.attempt(parse_image_function_value) {
+        return Some((image, 1.));
+    }
     if let Some(pair) = input.attempt(|p| {
         let ComponentValue::Function { name, args } = p.next_value()? else {
             return None;
@@ -7923,8 +8384,143 @@ fn parse_css_image(input: &mut ValueParser<'_>) -> Option<(BackgroundImage, f32)
     Some((parse_background_image(input)?, 1.))
 }
 
-fn compute_css_image(image: &(BackgroundImage, f32), cx: &ComputeContext<'_>) -> Option<(usize, f32)> {
-    Some((compute_background_image(&image.0, cx)?, image.1))
+fn compute_css_image(image: &(BackgroundImage, f32), cx: &ComputeContext<'_>) -> Option<(Arc<[usize]>, f32)> {
+    match &image.0 {
+        BackgroundImage::ImageFn(function) => {
+            let slots: Arc<[usize]> = function.slots.iter().filter_map(|slot| slot.get().copied()).collect();
+            (!slots.is_empty()).then_some((slots, image.1))
+        }
+        _ => Some((Arc::from([compute_background_image(&image.0, cx)?]), image.1)),
+    }
+}
+
+fn parse_image_function_value(input: &mut ValueParser<'_>) -> Option<BackgroundImage> {
+    let ComponentValue::Function { name, args } = input.next_value()? else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("image") {
+        return None;
+    }
+    parse_image_function(args)
+}
+
+fn parse_image_src(input: &mut ValueParser<'_>) -> Option<String> {
+    let url = match input.next_value()? {
+        ComponentValue::Token(Token::String(url) | Token::Url(url)) => url.clone(),
+        ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("url") => {
+            let mut inner = ValueParser::new(args);
+            let Token::String(url) = inner.next_token()? else {
+                return None;
+            };
+            if !inner.is_exhausted() {
+                return None;
+            }
+            url.clone()
+        }
+        _ => return None,
+    };
+    (url.len() <= crate::stylesheet::MAX_URL_BYTES).then_some(url)
+}
+
+/// `image()`: optional `ltr`/`rtl`, then sources, then at most one colour.
+fn parse_image_function(args: &[ComponentValue]) -> Option<BackgroundImage> {
+    let mut input = ValueParser::new(args);
+    let tag = if input.keyword("ltr") {
+        Some(Direction::Ltr)
+    } else if input.keyword("rtl") {
+        Some(Direction::Rtl)
+    } else {
+        None
+    };
+    let mut urls = Vec::new();
+    let mut color = None;
+    while !input.is_exhausted() {
+        if color.is_some() {
+            return None;
+        }
+        if let Some(url) = input.attempt(parse_image_src) {
+            urls.push(url);
+        } else {
+            color = Some(input.attempt(|p| p.color())?);
+        }
+        if input.is_exhausted() {
+            break;
+        }
+        if !comma(&mut input) {
+            return None;
+        }
+        if input.is_exhausted() {
+            return None;
+        }
+    }
+    if urls.is_empty() {
+        return color_as_gradient(after_image_tag(args));
+    }
+    if urls.len() == 1 && color.is_none() && tag.is_none() {
+        return Some(BackgroundImage::Url(urls.pop()?));
+    }
+    Some(BackgroundImage::ImageFn(ImageFunction {
+        urls: urls.into(),
+        slots: Arc::from([]),
+        color,
+        tag,
+    }))
+}
+
+fn after_image_tag(args: &[ComponentValue]) -> &[ComponentValue] {
+    let mut i = 0;
+    while args.get(i).is_some_and(ComponentValue::is_whitespace) {
+        i += 1;
+    }
+    if let Some(ComponentValue::Token(Token::Ident(name))) = args.get(i)
+        && (name.eq_ignore_ascii_case("ltr") || name.eq_ignore_ascii_case("rtl"))
+    {
+        i += 1;
+        while args.get(i).is_some_and(ComponentValue::is_whitespace) {
+            i += 1;
+        }
+    }
+    &args[i..]
+}
+
+fn color_as_gradient(args: &[ComponentValue]) -> Option<BackgroundImage> {
+    let value = ComponentValue::Function {
+        name: "linear-gradient".into(),
+        args: args.to_vec(),
+    };
+    crate::values::parse_gradient(&mut ValueParser::new(std::slice::from_ref(&value)))
+        .map(|g| BackgroundImage::Gradient(Arc::new(g)))
+}
+
+fn solid_image_gradient(color: Color) -> crate::values::Gradient<LengthPercentage> {
+    use crate::values::{Gradient, GradientKind, Hue, Space};
+    Gradient {
+        kind: GradientKind::Linear(0.5),
+        center: [LengthPercentage::Percentage(0.5); 2],
+        radii: None,
+        repeating: false,
+        space: Space::Srgb,
+        hue: Hue::Shorter,
+        stops: vec![(Some(color), None)],
+        written: Arc::new(ComponentValue::Function {
+            name: "linear-gradient".into(),
+            args: Vec::new(),
+        }),
+    }
+}
+
+fn compute_image_function(image: &ImageFunction, density: f32, cx: &ComputeContext<'_>) -> Option<BackgroundSource> {
+    let slots: Arc<[usize]> = image.slots.iter().filter_map(|slot| slot.get().copied()).collect();
+    let color = image.color.map(|color| {
+        Arc::new(solid_image_gradient(color.for_scheme(cx.color_scheme)).compute_in(&cx.lengths, cx.color_scheme))
+    });
+    if slots.is_empty() {
+        return color.map(BackgroundSource::Gradient);
+    }
+    if color.is_none() && slots.len() == 1 {
+        return Some(BackgroundSource::Image(slots[0], density));
+    }
+    Some(BackgroundSource::Fallbacks { slots, density, color })
 }
 
 fn parse_background_image(input: &mut ValueParser<'_>) -> Option<BackgroundImage> {
@@ -7954,6 +8550,7 @@ fn compute_background_image(image: &BackgroundImage, _: &ComputeContext<'_>) -> 
         // A style attribute or a var() substitution cannot initiate a load.
         BackgroundImage::None
         | BackgroundImage::Url(_)
+        | BackgroundImage::ImageFn(_)
         | BackgroundImage::Gradient(_)
         | BackgroundImage::ContextGradient(_) => None,
     }
@@ -8736,7 +9333,6 @@ fn kept(declaration: PropertyDeclaration, value: &[ComponentValue]) -> PropertyD
         | D::ContainIntrinsicInlineSize(_)
         | D::ContainIntrinsicBlockSize(_)
         | D::WillChange(_)
-        | D::MixBlendMode(_)
         | D::TextWrapStyle(_)
         | D::TextJustify(_)
         | D::TextAutospace(_)
@@ -8783,6 +9379,9 @@ pub fn parse_declaration(
     quirks_mode: QuirksMode,
 ) -> Result<Vec<PropertyDeclaration>, DeclarationError> {
     if let Some(custom) = name.strip_prefix("--") {
+        if custom.is_empty() || !valid_vars(value) {
+            return Err(DeclarationError::InvalidValue);
+        }
         return Ok(vec![PropertyDeclaration::Custom(
             format!("--{custom}"),
             Arc::new(value.to_vec()),
@@ -8810,6 +9409,9 @@ pub fn parse_declaration(
             .collect());
     }
     if contains_var(value) {
+        if !valid_vars(value) {
+            return Err(DeclarationError::InvalidValue);
+        }
         let value = Arc::new(value.to_vec());
         return Ok(match (longhand, shorthand) {
             (Some(id), _) => vec![PropertyDeclaration::WithVariables {
@@ -8888,6 +9490,27 @@ pub fn contains_var(value: &[ComponentValue]) -> bool {
         ComponentValue::Function { name, args } => name.eq_ignore_ascii_case("var") || contains_var(args),
         ComponentValue::Block { contents, .. } => contains_var(contents),
         ComponentValue::Token(_) => false,
+    })
+}
+
+fn var_parts(args: &[ComponentValue]) -> Option<(&str, Option<&[ComponentValue]>)> {
+    let mut parts = args.splitn(2, |a| a.token() == Some(&Token::Comma));
+    let mut first = ValueParser::new(parts.next()?);
+    let Token::Ident(name) = first.next_token()? else {
+        return None;
+    };
+    (name.starts_with("--") && name.len() > 2 && first.is_exhausted()).then(|| (name.as_str(), parts.next()))
+}
+
+/// Check the references before deferring the value, including those inside an unused fallback.
+pub(crate) fn valid_vars(values: &[ComponentValue]) -> bool {
+    values.iter().all(|v| match v {
+        ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("var") => {
+            var_parts(args).is_some_and(|(_, fallback)| fallback.is_none_or(valid_vars))
+        }
+        ComponentValue::Function { args, .. } => valid_vars(args),
+        ComponentValue::Block { contents, .. } => valid_vars(contents),
+        ComponentValue::Token(_) => true,
     })
 }
 
@@ -9056,16 +9679,12 @@ fn substitute(
             .checked_sub(size_of::<ComponentValue>() + payload_bytes(v))?;
         match v {
             ComponentValue::Function { name, args } if name.eq_ignore_ascii_case("var") => {
-                let mut parts = args.splitn(2, |a| matches!(a, ComponentValue::Token(Token::Comma)));
-                let name = parts.next()?.iter().find_map(|a| match a {
-                    ComponentValue::Token(Token::Ident(n)) if n.starts_with("--") => Some(n),
-                    _ => None,
-                })?;
+                let (name, fallback) = var_parts(args)?;
                 // A name can itself be long and repeatedly looked up.
                 budget.bytes = budget.bytes.checked_sub(name.len())?;
                 let replacement = match custom.get(name) {
                     Some(found) => found.as_slice(),
-                    None => parts.next()?,
+                    None => fallback?,
                 };
                 substitute(replacement, custom, depth + 1, budget, out)?;
             }

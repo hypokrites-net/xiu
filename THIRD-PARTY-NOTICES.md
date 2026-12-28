@@ -266,6 +266,7 @@ installation, in `share/doc/rust`.
 | `lhtml-css` | the default style sheets, from the WHATWG's HTML Standard | BSD-3-Clause |
 | `lhtml-layout` | the hyphenation patterns of TeX for American English | their own, a free one |
 | `lhtml-parse` | the names of characters and the list of old document types, from the WHATWG's HTML Standard | BSD-3-Clause |
+| `xiu-app` | icons of the folders, from Microsoft's Fluent UI System Icons | MIT |
 
 ## Texts that are missing
 
@@ -3414,7 +3415,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### lhtml-css 0.11.0, lhtml-parse 0.11.0
+### lhtml-css 0.11.3-dev.7, lhtml-parse 0.11.3-dev.7
 
 ```text
 The parts of this crate that come from the WHATWG's HTML Standard, named at the top of their files, are
@@ -3449,7 +3450,7 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### lhtml-layout 0.11.0
+### lhtml-layout 0.11.3-dev.7
 
 ```text
 US English hyphenation patterns and exceptions (hyph-en-us.hyb)
@@ -6582,6 +6583,32 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### xiu-app 1.0.15-alpha.5
+
+```text
+MIT License
+
+Copyright (c) 2020 Microsoft Corporation
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ### xkbcommon-dl 0.4.2
 
 ```text
@@ -6720,6 +6747,7 @@ freely, subject to the following restrictions:
 - futures-core 0.3.34
 - futures-task 0.3.34
 - futures-util 0.3.34
+- getrandom 0.2.17
 - gl_generator 0.14.0
 - hermit-abi 0.5.3
 - jni 0.22.4
@@ -6779,13 +6807,18 @@ freely, subject to the following restrictions:
 - redox_syscall 0.4.1
 - redox_syscall 0.5.18
 - redox_syscall 0.9.5
+- ring 0.17.14
 - rustc_version 0.4.1
+- rustls 0.23.49
+- rustls-pki-types 1.16.0
+- rustls-webpki 0.103.17
 - rustversion 1.0.23
 - same-file 1.0.6
 - semver 1.0.28
 - serde_derive 1.0.230
 - shlex 2.0.1
 - simd_cesu8 1.2.0
+- subtle 2.6.1
 - syn 2.0.119
 - syn 3.0.10
 - synstructure 0.14.0
@@ -6795,9 +6828,11 @@ freely, subject to the following restrictions:
 - toml_datetime 1.1.3+spec-1.1.0
 - toml_edit 0.25.21+spec-1.1.0
 - toml_parser 1.1.7+spec-1.1.0
+- untrusted 0.9.0
 - version_check 0.9.5
 - vt100 0.18.1
 - walkdir 2.5.1
+- wasi 0.11.1+wasi-snapshot-preview1
 - wasm-bindgen 0.2.130
 - wasm-bindgen-futures 0.4.80
 - wasm-bindgen-macro 0.2.130
@@ -6823,4 +6858,5 @@ freely, subject to the following restrictions:
 - yoke-derive 0.8.4
 - zerocopy-derive 0.8.66
 - zerofrom-derive 0.1.8
+- zeroize 1.9.2
 - zerovec-derive 0.11.7

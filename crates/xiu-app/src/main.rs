@@ -178,6 +178,37 @@ mod controls_source {
         );
     }
 
+    /// No test closes a window. Every way to close it goes through `ask_close`: there quitting comes before any
+    /// question, takes the window off the screen before the slow part of its end, and leaves the event loop running
+    /// until the tabs have ended.
+    #[test]
+    fn quitting_hides_the_window_first_and_the_loop_waits_for_the_tabs() {
+        let window = flat(&code(WINDOW)).replace(' ', "");
+        for pinned in [
+            "fnclose(&mutself,event_loop:&ActiveEventLoop){self.ask_close(event_loop,CloseTarget::Window);}",
+            "{ifself.quits(target){self.quit(event_loop);}elseifself.request_next_close(target){",
+            "ifletSome(plan)=&mutself.shutdown{matchplan.tick(self.started.elapsed()){Some(at)=>",
+            "None=>{self.closing=Self::limit_exit(EXIT_LIMIT);self.leave_screen();event_loop.exit();}",
+            // On Windows the window stays, hidden: it hears a sign-out, and the driver goes after the tabs.
+            "#[cfg(not(windows))]self.leave_screen();event_loop.set_control_flow(ControlFlow::Poll);",
+            "shell.set_asks_to_quit(self.store.load_ask_quit().map_or_else(",
+        ] {
+            assert!(window.contains(pinned), "window.rs: {pinned}");
+        }
+        let quit = window.split_once("fnquit(").unwrap().1;
+        let quit = quit.split_once("fnfinish_close(").unwrap().0;
+        let hidden = quit.find("window.set_visible(false);").unwrap();
+        // A tab that never answers cannot keep the hidden Xiu running for ever.
+        let limited = quit
+            .find("self.closing=Self::limit_exit(QUIT_LIMIT);")
+            .unwrap();
+        assert!(hidden < limited && limited < quit.find("self.leave_screen();").unwrap());
+        for once in ["self.closing=", "self.leave_screen();"] {
+            assert_eq!(quit.matches(once).count(), 1, "{once}");
+        }
+        assert!(!quit.contains("event_loop.exit()"));
+    }
+
     /// The source with its line breaks and indentation folded to single spaces.
     fn flat(source: &str) -> String {
         source.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -299,22 +330,38 @@ let b = \"//\"; "
         let w = flat(&code(WINDOW)).replace(' ', "");
         assert_eq!(w.matches("self.draw_or_recover(event_loop);").count(), 2);
         assert_eq!(w.matches("self.draw()").count(), 1);
+        // so does the one that the frames a second need for themselves
+        let frames = flat(&code(include_str!("window/frames.rs"))).replace(' ', "");
+        assert_eq!(
+            frames.matches("self.draw_or_recover(event_loop);").count(),
+            1
+        );
+        assert_eq!(frames.matches("self.draw()").count(), 0);
+        // the first frame goes the way of all others, and nothing else draws
+        assert_eq!(w.matches("self.first_frame(event_loop)").count(), 1);
         for pinned in [
-            "ifguarded(||self.draw()).is_none(){self.recover_drawing(event_loop,",
-            "}elseifself.device_lost{self.recover_drawing(event_loop,",
-            "}elseifself.surface_lost{self.recover_drawing(event_loop,",
-            "}else{self.recover_fault(event_loop);}",
+            "letdrawn=guarded(||self.draw());self.recover_fault(event_loop,drawn.err());",
+            "letdrawn=guarded(||self.first_frame(event_loop));self.recover_fault(event_loop,drawn.err());",
+            "ifletSome((why,fault))=self.drawing_fault(panic){self.recover_drawing(event_loop,why,Some(fault));}",
+            "self.device_lost=renderer.lost();ifself.device_lost||renderer.errors().any(){return;}matchself.first.after(",
+            "renderer.set_tube(tube);ifrenderer.errors().any(){return;}",
+            "without_error(&renderer.errors().clone(),renderer.prepare_term(term,look,extras),),",
+            "self.graphics=Some(renderer.errors().clone());self.trace.backend=Some(renderer.backend());",
+            "xiu.trace.folder=xiu_core::profile_store::profiles_folder(",
+            "FirstStep::GiveUp=>{self.trace.keep(Fault::here(Kind::NotPresented));",
             "Next::Renew=>self.surface_lost=true,",
-            "ifself.renderer_fault{self.recover_drawing(event_loop,",
-            "self.recover_fault(event_loop);ifself.rebuild.take_due(",
+            "self.recover_fault(event_loop,None);ifself.rebuild.take_due(",
+            // a window that was never shown gets no event that would start the renderer again
+            "if!self.revealed&&letSome(due)=self.rebuild.due(){event_loop.set_control_flow(ControlFlow::WaitUntil(self.started+due));}",
+            "on_renderer(renderer,&mutself.renderer_fault,|renderer|{letmoved=",
             "on_renderer(renderer,&mutself.renderer_fault,|r|{r.resize((now.width,now.height));});",
             "on_renderer(renderer,&mutself.renderer_fault,|r|{r.set_scale(scale_factor);});",
             "renderer.set_scheme(name);",
             "ifself.rebuild.take_due(self.started.elapsed()){self.rebuild_renderer(event_loop);}",
             "self.motion.wheel_idle,rebuild]",
             "matchguarded(||event_loop.run_app(&mutxiu)){",
-            "lettext=xiu.crashed();",
-            "self.closing=Self::limit_exit();",
+            "Err(fault)=>{lettext=xiu.crashed(fault);",
+            "self.closing=Self::limit_exit(EXIT_LIMIT);",
         ] {
             assert!(w.contains(pinned), "window.rs: {pinned}");
         }
@@ -369,7 +416,10 @@ let b = \"//\"; "
             "scene_input::ime_area(self.html_caret().or(renderer.field_caret()),renderer.last_presented(),cursor,)"
         ));
         assert!(w.contains("leteffect=self.ime_input(now,event);"));
-        assert!(w.contains("ifrenderer.set_console(self.surfaces.console().unwrap_or(&default))||moved{self.reflow(self.size());"));
+        assert!(w.contains("letconsole=self.surfaces.console().unwrap_or(&default);"));
+        assert!(w.contains(
+            "changed=renderer.set_console(console)||moved;});ifchanged{self.reflow(self.size());"
+        ));
         assert!(w.contains(".is_some_and(|shell|renderer.set_row_at(shell.row_at()));"));
         // A window that opens, and one whose graphics device was lost, have the row where it was kept.
         assert!(w.contains("shell.set_row_at(self.store.load_tabs().map_or_else("));

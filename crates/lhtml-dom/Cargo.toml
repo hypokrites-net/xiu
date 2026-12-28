@@ -2,7 +2,7 @@
 [package]
 name = "lhtml-dom"
 description = "The page renderer's document tree: an arena of nodes, the document's quirks mode and its base URL"
-version = "0.11.0"
+version = "0.11.3-dev.30"
 edition = "2024"
 rust-version = "1.89"
 license.workspace = true

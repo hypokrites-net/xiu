@@ -29,6 +29,12 @@ pub fn resolve_url(url: &str) -> Result<Launch, &'static str> {
         Refusal::Scheme => "Unknown session URL scheme",
         Refusal::Syntax => "Invalid session URL",
         Refusal::Refused => "Session URL refused",
+        Refusal::Login => {
+            "An address takes no password, and a telnet one no name: type them in the tab when asked"
+        }
+        Refusal::Secure => {
+            "ftps is not there: this Xiu has no library for its certificates. Use sftp:// if the server has it"
+        }
     })
 }
 
@@ -501,8 +507,8 @@ impl Profiles {
             }
             // Reject embedded credentials even in older kept data before
             // list, show or the settings screen can display the URL.
-            if let Some(body) = p.url.strip_prefix("ssh://") {
-                crate::session_url::ssh_endpoint(body).map_err(|_| "Invalid session URL")?;
+            if !crate::session_url::remote_is_valid(&p.url) {
+                return Err("Invalid session URL");
             }
             if !p.program.is_empty() {
                 if p.url != "shell://" {

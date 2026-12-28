@@ -1,11 +1,14 @@
 //! One close per tab. The PTY closer owns the questions, choices and timeouts.
 use super::io::{CloseAction, CloseTarget};
 use super::{CONSOLE, Tab};
+use std::sync::Arc;
 use std::time::Duration;
 use xiu_core::menu::{Action, Menu, Scope};
 use xiu_core::question;
+use xiu_pty::Proc;
 use xiu_pty::close::{Act, Choice, Closer, Runs};
 use xiu_pty::running::{besides_own_program, besides_started_shell, is_opaque};
+use xiu_pty::session::Session;
 
 pub(super) struct Close {
     target: CloseTarget,
@@ -47,6 +50,58 @@ fn action(choice: Choice) -> Action {
         Choice::CloseNow => Action::CloseNow,
         Choice::Cancel => Action::Cancel,
         Choice::EndForcibly => Action::EndForcibly,
+    }
+}
+
+/// What a tab was started as, by which it is told what runs in it: the same for the close of the tab and for the end
+/// of the window.
+#[derive(Clone)]
+pub(super) struct StartedAs {
+    telnet: Option<Arc<super::telnet::Link>>,
+    for_files: bool,
+    ssh: bool,
+    named: bool,
+    program: String,
+    profile: String,
+}
+
+impl StartedAs {
+    /// Of a session with processes. Telnet has none.
+    fn runs(&self, session: &Session) -> Runs {
+        self.runs_among(session.running().as_deref(), session.pid())
+    }
+
+    fn runs_among(&self, procs: Option<&[Proc]>, pid: u32) -> Runs {
+        if self.for_files {
+            // Nothing is on the way before the folder is there, and then this tab is no terminal any more.
+            return Runs::Idle;
+        }
+        let besides = if self.named {
+            besides_own_program(procs, pid, &self.program, &self.profile)
+        } else {
+            besides_started_shell(procs, pid, &self.program)
+        };
+        let opaque = if self.ssh {
+            Some(super::start::SSH)
+        } else {
+            is_opaque(&self.profile).then_some(self.profile.as_str())
+        };
+        Runs::from(besides, opaque)
+    }
+
+    /// The same after Ctrl+C, from the session alone: a client that has ended carries nothing any more.
+    pub(super) fn still_runs(&self, session: &Session) -> Runs {
+        if let Some(link) = &self.telnet {
+            return match link.phase() {
+                super::telnet::Phase::Connected => Runs::Opaque(super::telnet::TELNET.into()),
+                _ => Runs::Idle,
+            };
+        }
+        let procs = session.running();
+        if session.is_closed() || procs.as_ref().is_some_and(Vec::is_empty) {
+            return Runs::Idle;
+        }
+        self.runs_among(procs.as_deref(), session.pid())
     }
 }
 
@@ -138,18 +193,27 @@ impl Tab {
     }
 
     fn runs(&self) -> Runs {
-        let (procs, pid) = (self.session.running(), self.session.pid());
-        let besides = if self.named {
-            besides_own_program(procs.as_deref(), pid, &self.program, &self.profile)
-        } else {
-            besides_started_shell(procs.as_deref(), pid, &self.program)
-        };
-        let opaque = if self.ssh.is_some() {
-            Some(super::start::SSH)
-        } else {
-            is_opaque(&self.profile).then_some(self.profile.as_str())
-        };
-        Runs::from(besides, opaque)
+        if self.telnet.is_some() {
+            // Before the connection and after it there is nothing that could be lost.
+            return if self.accepts_input() {
+                Runs::Opaque(super::telnet::TELNET.into())
+            } else {
+                Runs::Idle
+            };
+        }
+        self.started().runs(&self.session)
+    }
+
+    /// What the end of the window needs to know of this tab, which may be stuck then.
+    pub(super) fn started(&self) -> StartedAs {
+        StartedAs {
+            telnet: self.telnet.clone(),
+            for_files: self.for_files(),
+            ssh: self.ssh.is_some(),
+            named: self.named,
+            program: self.program.clone(),
+            profile: self.profile.clone(),
+        }
     }
 
     pub(crate) fn close_target(&self) -> Option<CloseTarget> {

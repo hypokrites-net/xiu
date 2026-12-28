@@ -14,12 +14,15 @@ use crate::Direction;
 /// an independent vowel. ZWJ preserves the conjunct, ZWNJ prevents it.
 pub fn suppress_tracking(text: &str, cluster: Range<usize>) -> bool {
     let end = cluster.end;
+    let Some(unit) = text.get(cluster) else {
+        return false;
+    };
     if text[end..].starts_with('\u{9af}')
         && (text[..end].ends_with('\u{9cd}') || text[..end].ends_with("\u{9cd}\u{200d}"))
     {
         return true;
     }
-    text[cluster].starts_with(cursive_letter)
+    unit.starts_with(cursive_letter)
 }
 
 /// Tracking cursive letters would pull joined forms apart. Test the cluster's
@@ -34,12 +37,19 @@ pub fn cursive_letter(c: char) -> bool {
         ) || c == '\u{640}') // Arabic tatweel has Script=Common.
 }
 
+/// A Unicode Private Use Area code point (BMP, plane 15 or plane 16).
+pub fn private_use(c: char) -> bool {
+    matches!(c as u32, 0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd)
+}
+
 /// Formatting controls and tabs have no advance of their own.
 pub fn zero_width_control(c: char) -> bool {
+    // Unicode §13.5: MONGOLIAN VOWEL SEPARATOR selects a final vowel
+    // form. Its GL line-break class does not imply a spacing glyph.
     matches!(c, '\t' | '\n' | '\r')
         || matches!(
             c,
-            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+            '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
         )
 }
 
@@ -108,6 +118,9 @@ fn tailored_opportunities(text: &str, keep_hangul: bool) -> Vec<(usize, BreakOpp
         if keep_hangul {
             if first.script() == unicode_script::Script::Hangul && first.is_alphabetic() {
                 proxy.push('a');
+                if unit.ends_with('\u{200d}') {
+                    proxy.push('\u{200d}');
+                }
             } else {
                 proxy.push_str(unit);
             }
@@ -291,21 +304,11 @@ pub fn bidi_runs(text: &str, base: Option<Direction>) -> Vec<BidiRun> {
 /// The paragraph direction UAX #9 finds for `text` (rules P2 and P3: its first strong
 /// character), or `None` when it has none.
 pub fn paragraph_direction(text: &str) -> Option<Direction> {
-    let info = BidiInfo::new(text, None);
-    let paragraph = info.paragraphs.first()?;
-    let has_strong = text[paragraph.range.clone()].chars().any(|c| {
-        matches!(
-            unicode_bidi::bidi_class(c),
-            unicode_bidi::BidiClass::L | unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
-        )
-    });
-    has_strong.then(|| {
-        if paragraph.level.is_rtl() {
-            Direction::Rtl
-        } else {
-            Direction::Ltr
-        }
-    })
+    match unicode_bidi::get_base_direction(text) {
+        unicode_bidi::Direction::Ltr => Some(Direction::Ltr),
+        unicode_bidi::Direction::Rtl => Some(Direction::Rtl),
+        unicode_bidi::Direction::Mixed => None,
+    }
 }
 
 /// The visual order of one line's items given their levels (UAX #9 rule L2): the result's
@@ -338,6 +341,11 @@ impl Script {
         std::str::from_utf8(&self.0).unwrap_or("Zzzz")
     }
 
+    /// OpenType assigns both Japanese syllabaries the same script tag, kana.
+    pub fn is_kana(self) -> bool {
+        matches!(&self.0, b"Hira" | b"Kana")
+    }
+
     /// Common and Inherited: characters that take the script of the text around them.
     pub fn is_shared(self) -> bool {
         self == Script::COMMON || self == Script::INHERITED
@@ -353,7 +361,11 @@ pub fn script_runs(text: &str) -> Vec<(Range<usize>, Script)> {
         let end = offset + c.len_utf8();
         let script = Script::of(c);
         match runs.last_mut() {
-            Some((range, run_script)) if script.is_shared() || *run_script == script => range.end = end,
+            Some((range, run_script))
+                if script.is_shared() || *run_script == script || (script.is_kana() && run_script.is_kana()) =>
+            {
+                range.end = end
+            }
             Some((range, run_script)) if run_script.is_shared() => {
                 range.end = end;
                 *run_script = script;

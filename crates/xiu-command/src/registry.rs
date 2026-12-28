@@ -173,11 +173,13 @@ pub fn complete(
     if registered && !help {
         match words.as_slice() {
             ["overlay"] => choices.extend(["on", "off", "toggle"]),
-            ["mystify" | "times"] => choices.extend(["on", "off"]),
+            ["mystify" | "times" | "frames"] => choices.extend(["on", "off"]),
             ["scene"] => choices.push("reset"),
             ["row"] => choices.extend(crate::builtin::ROW_VERBS),
             ["opacity"] => choices.extend(crate::builtin::OPACITY_VERBS),
             ["right-click"] => choices.extend(["menu", "program"]),
+            ["new-tabs"] => choices.extend(["page", "default"]),
+            ["recent"] => choices.extend(["on", "off", "clear"]),
             ["opacity", "cells" | "blur"] => choices.extend(["on", "off"]),
             ["scheme", "set"] => {
                 choices.push("none");

@@ -640,7 +640,7 @@ pub(crate) mod tests {
 
     fn package(name: &str, licence: Option<&str>, kind: &str, own: bool) -> Value {
         json!({
-            "id": name, "name": name, "version": if own { "1.0.0" } else { "0.4.2" },
+            "id": name, "name": name, "version": if own { "1.2.0" } else { "0.4.2" },
             "source": if own { None } else { Some(LOG) }, "license": licence,
             "manifest_path": format!("{name}/Cargo.toml"),
             "targets": [{ "kind": [kind], "name": if name == "app" { "liminal-xiu" } else if name == "cli" { "xiu" } else { name } }],
@@ -688,7 +688,7 @@ pub(crate) mod tests {
     pub fn sample_lock() -> Vec<Locked> {
         let one = |name: &str, own: bool| Locked {
             name: name.into(),
-            version: if own { "1.0.0" } else { "0.4.2" }.into(),
+            version: if own { "1.2.0" } else { "0.4.2" }.into(),
             source: (!own).then(|| LOG.into()),
         };
         let mut all: Vec<_> = ["log", "x11", "cc", "quick", "derive", "syn"]
@@ -721,7 +721,7 @@ pub(crate) mod tests {
             texts: &sample_texts,
         };
         notices(
-            Version::parse("1.0.0.7").unwrap(),
+            Version::parse("1.2.0.7").unwrap(),
             system,
             &["liminal-xiu", "xiu"],
             &source,
@@ -735,7 +735,7 @@ pub(crate) mod tests {
     #[test]
     fn the_notices_list_what_is_linked_and_only_that() {
         let text = run(&sample(), System::Linux).unwrap();
-        assert!(text.starts_with("# Notices of Xiu 1.0.0.7 for linux-x86_64\n"));
+        assert!(text.starts_with("# Notices of Xiu 1.2.0.7 for linux-x86_64\n"));
         assert!(text.contains(&plain(OWN)), "{text}");
         let crates = "\n## Crates in the programs\n\n| Crate | Licence | Taken |\n| --- | --- | --- |\n\
             | log 0.4.2 | MIT OR Apache-2.0 | MIT |\n| x11 0.4.2 | GPL-2.0-only OR Zlib | Zlib |\n\n## Rust";
@@ -743,7 +743,7 @@ pub(crate) mod tests {
         // one text for both crates that have it, whatever its line ends, and none of a side that is not taken
         let one = "\n### log 0.4.2, x11 0.4.2\n\n```text\nPermission\nis granted.\n```\n";
         assert!(text.contains(one), "{text}");
-        for not in ["copyleft", "Terms and conditions", "app 1.0.0", "missing"] {
+        for not in ["copyleft", "Terms and conditions", "app 1.2.0", "missing"] {
             assert!(!text.contains(not), "{not}");
         }
     }
@@ -787,7 +787,7 @@ pub(crate) mod tests {
             locked: &locked,
             texts,
         };
-        let version = Version::parse("1.0.0.7").unwrap();
+        let version = Version::parse("1.2.0.7").unwrap();
         notices(version, System::Linux, &["liminal-xiu", "xiu"], &source)
     }
 
@@ -991,7 +991,7 @@ pub(crate) mod tests {
             locked: &sample_lock(),
             texts: &texts,
         };
-        let version = Version::parse("1.0.0.7").unwrap();
+        let version = Version::parse("1.2.0.7").unwrap();
         let error = notices(version, System::Linux, &["liminal-xiu"], &source).unwrap_err();
         assert!(
             error.to_string().contains("what texts.rs says of it"),
@@ -1019,6 +1019,7 @@ pub(crate) mod tests {
             "Copyright © WHATWG",
             "Gerard D.C. Kuiken",
             "Copyright © WHATWG",
+            "Microsoft Corporation",
         ]) {
             assert!(text.contains(notice), "{name}");
             assert!(page.contains(&plain(text)), "{name}");
@@ -1070,7 +1071,7 @@ pub(crate) mod tests {
 
         let mut data = sample();
         data["packages"][0]["version"] = json!("0.23.6");
-        assert!(why(&data).contains("app is 0.23.6, the build 1.0.0.7 needs 1.0.0"));
+        assert!(why(&data).contains("app is 0.23.6, the build 1.2.0.7 needs 1.2.0"));
         let mut data = sample();
         data["packages"][2]["version"] = json!("0.4.3");
         assert!(why(&data).contains("log 0.4.3: not in Cargo.lock"));

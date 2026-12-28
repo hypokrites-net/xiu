@@ -12,14 +12,15 @@ hand.
 
 ## What it can do
 
-- Tabs with your shell, WSL (on Windows), or another computer over SSH. A profile keeps the settings of a kind of tab:
+- Tabs with your shell, WSL (on Windows), or another computer over SSH or Telnet. A profile keeps the settings of a kind of tab:
   what it starts, the folder, colours, font and history.
 - The usual ways to select, copy and paste, with a question before a paste that could run several commands.
 - Search in the history, links you can open, and a window that can be used without the mouse.
 - Programs get 256 and 24-bit colours, mouse reports, and the kitty keyboard protocol.
   [docs/CAPABILITIES.md](docs/CAPABILITIES.md) has the details.
 - A small program, `xiu`, that gives commands to an open window, for example to open a tab.
-- Local HTML pages, shown without scripts and without the network.
+- Local HTML pages, shown without scripts and without the network, and the few websites that you choose, without scripts
+  and cookies.
 - Classic mode: one shell drawn as text inside another terminal, for computers without a usable graphics card.
 
 ## Known limits
@@ -37,7 +38,8 @@ hand.
   tried on real desktops.
 - HTML pages have [faults of their own](docs/PAGES.md#known-faults-of-pages).
 - Only x86-64 computers. No macOS, no ARM.
-- There are no ready-made programs to download, and what you build is not signed.
+- An alpha has no ready-made programs to download. From 1.1 on, versions with an even third number get a
+  [setup for Windows](#the-setup-for-windows). Nothing is signed.
 
 ## What you need
 
@@ -67,9 +69,10 @@ target/release/liminal-xiu          # Linux
 target\release\liminal-xiu.exe      # Windows
 ```
 
-The window opens with a row of tabs at the bottom, and your shell hidden. A click on `λ` at the left of the row, or
-`` Ctrl+Shift+` ``, brings the shell up: Windows PowerShell on Windows, the shell of your account on Linux.
-`Ctrl+Shift+T` and then `Enter` open a tab, and `λ` leads back. **Menu**, at the top left, has the settings.
+The window opens with a row of tabs at the bottom, and tab 1 is a page on which you choose what to open. `Enter` opens your
+shell: Windows PowerShell on Windows, the shell of your account on Linux. `Ctrl+Shift+T` opens the next tab. `λ` at the
+left of the row, or `` Ctrl+Shift+` ``, brings up a shell that belongs to the window and puts it away again. **Menu**, at
+the top left, has the settings.
 [docs/GUIDE.md](docs/GUIDE.md) explains the rest.
 
 To try Xiu without leaving settings behind, let it keep them in a folder that you delete afterwards:
@@ -83,6 +86,20 @@ $env:LIMINAL_XIU_STATE = "$PWD\xiu-trial"; target\release\liminal-xiu.exe
 ```
 
 ## Installing, and going back
+
+### The setup for Windows
+
+A release candidate, such as 1.1.0b or 1.2.0, comes with one file, `liminal-xiu-VERSION-setup.exe`. A double click
+installs Xiu for your account alone, without an administrator and without the network. Started again it repairs or
+uninstalls, and the setup of a newer version upgrades. Your settings stay in every case.
+
+The file is not signed, so Windows may say "Windows protected your PC" and name an unknown publisher; **More info** and
+then **Run anyway** start it. Before that, compare what `Get-FileHash liminal-xiu-VERSION-setup.exe` prints in PowerShell
+with the SHA-256 published beside the file, and delete the file if they differ.
+
+[docs/RELEASE.md](docs/RELEASE.md#the-setup-for-windows) has its command line.
+
+### From the source
 
 This puts both programs into Cargo's folder for programs, `.cargo/bin` in your home folder, which rustup adds to `PATH`:
 
@@ -122,8 +139,8 @@ Open an issue at <https://github.com/hypokrites-net/xiu/issues> with
 
 - what `liminal-xiu --version` prints, and your system,
 - what you did, what you expected and what you saw,
-- the log, if the window failed ([how to keep it](docs/GUIDE.md#when-something-does-not-work)). Read it before you send
-  it, and take out what is private.
+- the file `crash.txt` and the log, if the window failed ([where they are](docs/GUIDE.md#when-something-does-not-work)).
+  Read the log before you send it, and take out what is private.
 
 For a security fault see [SECURITY.md](SECURITY.md).
 

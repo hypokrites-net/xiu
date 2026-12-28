@@ -3,8 +3,9 @@
 How to open a page and which keys it takes is in the [guide](GUIDE.md#html-pages). This page is for people who write
 pages for Xiu, or wonder why one looks different than in a browser.
 
-Pages run no scripts and use no network. They are meant for files that you trust. They are the Cargo feature `page`, on by
-default; a Xiu built with `--no-default-features` shows none.
+Pages run no scripts. A page from a file uses no network, and is meant for files that you trust. The pages of a few
+[websites](GUIDE.md#sites-in-xiu) come over `https`; what is different for them is [below](#pages-of-a-website). Both are the
+Cargo feature `page`, on by default; a Xiu built with `--no-default-features` shows none.
 
 ## What a page can use
 
@@ -19,6 +20,19 @@ default; a Xiu built with `--no-default-features` shows none.
 | Links | To another page in the same folder, as `name.html` or `./name.html`, or to a place in the page. A web address opens in the browser after a question |
 | Elements of its own | `lm-tabs`, `lm-menu`, `lm-side`, `lm-api-cards`, `lm-icon` and `lm-theme` work without scripts. [An example](../crates/xiu-draw/tests/fixtures/pages/custom-elements.html) |
 | Forms | Fields, check boxes, radio buttons, lists and sliders can be used. Nothing is sent |
+
+### Pages of a website
+
+| Part | What is allowed |
+| --- | --- |
+| Document | `text/html` or `application/xhtml+xml`, in the encoding that the server or the page names |
+| Files | Only from the page's own origin, which is `https`, the host and the port together, and `data:` addresses. `<base>` does not change that. The page can name no file of the computer. The sizes are those of the table above, and a page has two minutes for all its files; what is not there by then is left out |
+| Redirects | Within the origin |
+| Links | Within the origin in the same tab. Other web addresses, and downloads, open in the browser after a question |
+| Forms, cookies | None is sent, and none is kept |
+
+A page that is loaded again is asked for with its `ETag` and its date, if the server gave them. When the server says that
+nothing has changed, Xiu draws the copy it has; the page's styles, pictures and fonts are fetched again.
 
 ## What a page can look like
 

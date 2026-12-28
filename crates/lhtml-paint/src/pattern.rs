@@ -12,7 +12,7 @@ struct Ramp {
 }
 
 impl Ramp {
-    fn new(g: &Gradient<ComputedLength>, basis: f32, current: Rgba) -> Self {
+    fn new(g: &Gradient<ComputedLength>, basis: f32, current: Rgba, flat_ellipse: bool) -> Self {
         let mut stops: Vec<_> = g
             .stops
             .iter()
@@ -44,12 +44,49 @@ impl Ramp {
             }
             prev = i;
         }
+        // A repeat whose stops all share one place is its last colour, as the
+        // web platform pages normalization-*-degenerate.html expect.
+        if last > 0 && flat_ellipse {
+            let ink = if g.repeating && stops[0].0 != stops[last].0 {
+                Self::average(&stops)
+            } else {
+                stops[last].1.unwrap()
+            };
+            stops.truncate(1);
+            stops[0].1 = Some(ink);
+        }
         Self {
             stops,
             repeat: g.repeating,
             space: g.space,
             hue: g.hue,
         }
+    }
+
+    // CSS Images 3 §3.3: average adjacent colors in premultiplied sRGBA.
+    fn average(stops: &[(f32, Option<Rgba>)]) -> Rgba {
+        let mut colors = stops.iter().filter_map(|&(p, c)| c.map(|c| (p, c)));
+        let (mut start, mut left) = colors.next().unwrap();
+        let mut sum = [0.; 4];
+        let mut total = 0.;
+        for (end, right) in colors {
+            let span = f64::from(end) - f64::from(start);
+            for c in [left, right] {
+                let weight = span * f64::from(c.a);
+                sum[0] += weight * f64::from(c.r);
+                sum[1] += weight * f64::from(c.g);
+                sum[2] += weight * f64::from(c.b);
+                sum[3] += weight;
+                total += span;
+            }
+            (start, left) = (end, right);
+        }
+        let [r, g, b, a] = sum;
+        if a == 0. {
+            return Rgba::TRANSPARENT;
+        }
+        let channel = |v: f64| (v / a).round() as u8;
+        Rgba::new(channel(r), channel(g), channel(b), (a / total).round() as u8)
     }
 
     fn sample(&self, mut x: f64) -> Rgba {
@@ -94,6 +131,7 @@ impl Ramp {
 
 enum Line {
     Linear(f32, f32),
+    Corner(f32, f32, f32),
     Radial(f32, f32),
     Conic(f32),
 }
@@ -147,7 +185,7 @@ impl Painter<'_> {
         for (r, ink) in mesh {
             if let Some((t, mut space, origin)) = text {
                 space.clip = Some(intersect(r, space.clip));
-                if !self.text_runs(t, space, origin, color(ink), true) {
+                if !self.text_runs(t, space, origin, self.blended(color(ink)), true) {
                     return;
                 }
             } else {
@@ -156,7 +194,7 @@ impl Painter<'_> {
                     self.round.and(curve),
                     DisplayItem::Rect {
                         rect: rect(r),
-                        color: color(ink),
+                        color: self.blended(color(ink)),
                         radii: None,
                     },
                 );
@@ -231,12 +269,17 @@ impl Painter<'_> {
             GradientKind::Linear(turns) => {
                 let (a, b) = (turns.rem_euclid(1.) * std::f32::consts::TAU).sin_cos();
                 let snap = |v: f32| if v.abs() < 1e-6 { 0. } else { v };
-                let (a, b) = (snap(a), snap(-b));
+                let (a, b) = if turns.rem_euclid(0.25) == 0.125 {
+                    let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+                    (diagonal.copysign(a), diagonal.copysign(-b))
+                } else {
+                    (snap(a), snap(-b))
+                };
                 (Line::Linear(a, b), a.abs() * w + b.abs() * h)
             }
             GradientKind::Corner(a, b) => {
                 let d = w.hypot(h);
-                (Line::Linear(a * h / d, b * w / d), 2. * w * h / d)
+                (Line::Corner(a * h, b * w, d), 2. * w * h / d)
             }
             GradientKind::Conic(t) => (Line::Conic(t.rem_euclid(1.)), 1.),
             GradientKind::Radial {
@@ -257,10 +300,17 @@ impl Painter<'_> {
                 } else {
                     (rx, ry)
                 };
-                (Line::Radial(rx, ry), rx)
+                // CSS Images 3 §3.2.3: even a zero-radius circle stays circular.
+                let line = if circle {
+                    Line::Radial(1., 1.)
+                } else {
+                    Line::Radial(rx, ry)
+                };
+                (line, rx)
             }
         };
-        let ramp = Ramp::new(g, basis, current);
+        let flat_ellipse = matches!(line, Line::Radial(rx, 0.) if rx > 0.);
+        let ramp = Ramp::new(g, basis, current, flat_ellipse);
         let solid = ramp.stops.len() == 1;
         // Bound the entire fill, including repeats. The display list has no
         // procedural image primitive. Sample a device-aligned mesh at cell
@@ -307,9 +357,28 @@ impl Painter<'_> {
                             Rgba::TRANSPARENT
                         } else {
                             ramp.sample(match line {
-                                Line::Linear(a, b) => (basis * 0.5 + (u - w * 0.5) * a + (v - h * 0.5) * b) as f64,
-                                Line::Radial(rx, ry) => (u as f64 - cx as f64)
-                                    .hypot((v as f64 - cy as f64) * rx as f64 / ry.max(1e-6) as f64),
+                                Line::Linear(a, b) => {
+                                    let (u, v) = (u - w * 0.5, v - h * 0.5);
+                                    // CSS Images 3 §3.1. Points on a perpendicular
+                                    // share one color. Combine equal-magnitude
+                                    // terms before scaling so roundoff cannot
+                                    // put pixels on opposite sides of a hard stop.
+                                    if a == b {
+                                        (basis * 0.5 + (u + v) * a) as f64
+                                    } else if a == -b {
+                                        (basis * 0.5 + (u - v) * a) as f64
+                                    } else {
+                                        (basis * 0.5 + u * a + v * b) as f64
+                                    }
+                                }
+                                Line::Corner(a, b, d) => {
+                                    // Divide once so perpendicular displacements cancel exactly.
+                                    (basis * 0.5 + ((u - w * 0.5) * a + (v - h * 0.5) * b) / d) as f64
+                                }
+                                Line::Radial(_, 0.) => (u as f64 - cx as f64).abs(),
+                                Line::Radial(rx, ry) => {
+                                    (u as f64 - cx as f64).hypot((v as f64 - cy as f64) * rx as f64 / ry as f64)
+                                }
                                 Line::Conic(t) => {
                                     ((u - cx).atan2(cy - v) / std::f32::consts::TAU - t).rem_euclid(1.) as f64
                                 }
@@ -718,7 +787,8 @@ impl Painter<'_> {
             match style {
                 BorderStyle::Dotted => {
                     // Anchor a dot at each join, sharing a common corner only once.
-                    let half = width * 0.5;
+                    let diameter = width.min(length);
+                    let half = diameter * 0.5;
                     let start = (half - path[0].1.at(0.5).x).max(0.);
                     let end = (half - (length - path.last().unwrap().1.at(0.5).x)).max(0.);
                     let span = (len - start - end).max(0.);
@@ -754,7 +824,7 @@ impl Painter<'_> {
                         )
                         .at(0.5);
                         p.x = p.x.max(half).min(length - half);
-                        side.fill(p.x - half, p.y - half, width, width, Some(circle));
+                        side.fill(p.x - half, p.y - half, diameter, diameter, Some(circle));
                     }
                 }
                 BorderStyle::Dashed => {

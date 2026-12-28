@@ -13,12 +13,12 @@ use crate::hints::{HtmlPresentationalHints, PresentationalHints};
 use crate::layers::{BELOW_LAYERS, SheetLayers, SheetUse, UNLAYERED, keyframes_in_effect};
 use crate::media::MediaContext;
 use crate::properties::{
-    ComputeContext, ComputedValues, CssWideKeyword, Direction, FontSize, LonghandId, MEDIUM_FONT_SIZE,
-    PropertyDeclaration, ShorthandId, SubstitutionBudget,
+    ComputeContext, ComputedValues, CssWideKeyword, Direction, FontSize, LonghandId, PropertyDeclaration, ShorthandId,
+    SubstitutionBudget, keyword_pixels,
 };
 use crate::selectors::{
     DomElement, Element, ElementStates, FormStates, MAX_CASCADE_STEPS, MAX_SELECTOR_STEPS, MatchState, MatchingContext,
-    PseudoClass, Specificity, StateUse, search,
+    PseudoClass, RuleIndex, Specificity, StateSubjects, StateUse, search,
 };
 use crate::stylesheet::{
     Appearance, CssRule, Importance, Origin, PaddingAxis, StyleRule, StyleSheet, parse_declaration, parse_padding_pair,
@@ -26,7 +26,7 @@ use crate::stylesheet::{
 };
 use crate::syntax::{ComponentValue, Token};
 use crate::ua::{base_select_style, is_select_dropdown, quirks_stylesheet, ua_stylesheet};
-use crate::values::{FontUnitMetrics, LengthContext, ValueParser};
+use crate::values::{FontUnitMetrics, LengthContext, RootFont, ValueParser};
 use LonghandId as L;
 
 /// Where a declaration ranks: origin and importance first (CSS Cascade 4, 6.1).
@@ -63,6 +63,14 @@ struct Part<'a> {
     /// The tree the host is in.
     outer: Option<NodeId>,
     names: Vec<&'a str>,
+}
+
+impl Part<'_> {
+    /// css-shadow-parts-1 §4: a rule styles the parts of the hosts in its own tree, and with
+    /// `:host` those of the host of its tree.
+    fn is_for(&self, tree_of_rule: Option<NodeId>) -> bool {
+        self.outer == tree_of_rule || Some(self.host) == tree_of_rule
+    }
 }
 
 /// The hosts an element is a part of, inside out: that of the tree it is in, by its `part`
@@ -131,6 +139,7 @@ struct StyledElement {
     base_select: bool,
     base_list: bool,
     picker_icon: Option<Arc<ComputedValues>>,
+    placeholder_color: Option<crate::Rgba>,
     permission_icon: Option<Arc<ComputedValues>>,
     before: Option<Arc<ComputedValues>>,
     first_line: Option<Arc<ComputedValues>>,
@@ -201,7 +210,6 @@ struct LetterRules {
         u32,
     )>,
     media: MediaContext,
-    root_font_size: f32,
 }
 
 impl StyleMap {
@@ -210,12 +218,15 @@ impl StyleMap {
     pub fn content_images(
         &self,
         items: &[crate::properties::ContentItem],
-    ) -> impl Iterator<Item = (usize, usize, f32)> {
+    ) -> impl Iterator<Item = (usize, Arc<[usize]>, f32)> {
         self.content_images
             .get(&(items.as_ptr() as usize))
             .into_iter()
             .flat_map(|list| &list.images)
-            .filter_map(|(at, slot, density)| Some((*at, *slot.get()?, *density)))
+            .filter_map(|image| {
+                let bound: Arc<[usize]> = image.slots.iter().filter_map(|slot| slot.get().copied()).collect();
+                (!bound.is_empty()).then_some((image.at, bound, image.density))
+            })
     }
 
     /// A selector search ran out of work since the last full restyle.
@@ -230,8 +241,8 @@ impl StyleMap {
 
     /// Drops the values of an element that left the document.
     pub fn forget(&mut self, node: NodeId) {
-        if let Some(style) = self.styles.get_mut(node.index()) {
-            *style = None;
+        if let Some(style) = self.styles.get_mut(node.index()).and_then(Option::take) {
+            self.substitutions.remaining += style.substitution_bytes;
         }
     }
 
@@ -272,6 +283,8 @@ impl StyleMap {
     ) -> impl FnMut(NodeId, bool, &ComputedValues) -> Option<Arc<ComputedValues>> + 'a {
         let metrics = RefCell::new(metrics);
         let mut budget = self.substitutions.clone();
+        let root = doc.document_element().and_then(|id| self.get(id));
+        let root_units = OnceCell::new();
         move |node, in_details_content, parent| {
             let styled = self.styles.get(node.index())?.as_ref()?;
             let rules = if in_details_content {
@@ -299,6 +312,8 @@ impl StyleMap {
                     });
                 }
             }
+            let root_metrics =
+                || *root_units.get_or_init(|| root.map_or_else(Default::default, |s| metrics.borrow_mut()(s)));
             let mut style = Computation {
                 doc,
                 media: rules.media,
@@ -310,7 +325,11 @@ impl StyleMap {
             .compute(
                 None,
                 parent,
-                rules.root_font_size,
+                root.map(|s| RootFont {
+                    size: s.font_size,
+                    line_height: s.line_unit(),
+                    metrics: &root_metrics,
+                }),
                 &|s| metrics.borrow_mut()(s),
                 &mut budget,
                 applicable,
@@ -362,6 +381,11 @@ impl StyleMap {
     /// The generated icon of a base-appearance drop-down.
     pub fn picker_icon(&self, node: NodeId) -> Option<&Arc<ComputedValues>> {
         self.styles.get(node.index())?.as_ref()?.picker_icon.as_ref()
+    }
+
+    /// The authored placeholder foreground, if it overrides the widget default.
+    pub fn placeholder_color(&self, node: NodeId) -> Option<crate::Rgba> {
+        self.styles.get(node.index())?.as_ref()?.placeholder_color
     }
 
     /// The element's `::column::scroll-marker`s, if their `content` produces text or an image.
@@ -506,7 +530,7 @@ impl Stylist {
                 host,
                 imports: imports
                     .iter()
-                    .map(|&(number, place)| (number, before + place))
+                    .map(|&(number, place)| (number, before.saturating_add(place)))
                     .collect(),
             })
     }
@@ -536,8 +560,9 @@ impl Stylist {
     }
 
     /// Which interaction pseudo-classes the rules in effect under the current media use.
-    pub fn state_use(&self) -> StateUse {
+    pub fn state_use(&self) -> (StateUse, StateSubjects) {
         let mut used = StateUse::default();
+        let mut subjects = StateSubjects::default();
         let sheets = std::iter::once(ua_stylesheet())
             .chain([quirks_stylesheet(), crate::ua::widget_stylesheet()])
             .chain(
@@ -551,10 +576,13 @@ impl Stylist {
             let mut effective = Vec::new();
             sheet.effective_rules(&self.media, &mut effective);
             for rule in effective {
-                rule.selectors.iter().for_each(|s| used.add_selector(s));
+                for s in &rule.selectors {
+                    used.add_selector(s);
+                    subjects.add_selector(s);
+                }
             }
         }
-        used
+        (used, subjects)
     }
 
     fn held_keyframes<'a>(&'a self, doc: &'a Document) -> HeldKeyframes<'a> {
@@ -611,9 +639,15 @@ impl Stylist {
         sheets.push(everywhere(crate::ua::widget_stylesheet()));
         if root == NodeId::DOCUMENT {
             map.content_images.clear();
+            // A full pass also replaces nodes that are no longer in the traversal.
+            for style in map.styles.drain(..).flatten() {
+                map.substitutions.remaining += style.substitution_bytes;
+            }
         }
         let layers = SheetLayers::new(&sheets, &self.media);
         let mut rules = Vec::new();
+        // Where the rules of each sheet in `sheets` begin.
+        let mut uses = Vec::new();
         let mut settings = Vec::new();
         let mut widget_start = 0;
         for (i, used) in sheets.iter().enumerate() {
@@ -628,6 +662,7 @@ impl Stylist {
                 _ => i,
             };
             let order = u32::try_from(order).unwrap_or(u32::MAX);
+            uses.push(rules.len());
             layers.rules(i, |rule, layer| {
                 if let CssRule::FontSettings(values) = rule
                     && used.host.is_none()
@@ -642,9 +677,14 @@ impl Stylist {
                 }
             });
         }
+        let selectors: Vec<_> = rules.iter().map(|used| used.0.selectors.as_slice()).collect();
+        let index = RuleIndex::new(&selectors, &uses, quirks_mode == QuirksMode::Quirks);
         let mut cx = Cascade {
             widget_start,
             doc,
+            index,
+            found: Vec::new(),
+            twin: None,
             rules,
             inline_images: &self.inline_images,
             absent: self.absent,
@@ -668,10 +708,8 @@ impl Stylist {
             Arc::make_mut(&mut initial.font_rules).merge(values);
         }
         let initial = Arc::new(initial);
-        let mut root_font_size = doc
-            .document_element()
-            .and_then(|n| map.get(n))
-            .map_or(MEDIUM_FONT_SIZE, |s| s.font_size);
+        let mut root_style = doc.document_element().and_then(|n| map.get(n)).cloned();
+        let root_units = OnceCell::new();
         // Each details' first summary inherits from the details. Cache the lookup
         // for this pass so several summary siblings share a single scan.
         let mut summaries = HashMap::new();
@@ -706,16 +744,28 @@ impl Stylist {
                 .parent(node)
                 .and_then(|p| map.styles[p.index()].as_ref())
                 .is_some_and(|p| p.base_list);
+            let root_metrics = || {
+                *root_units.get_or_init(|| {
+                    root_style
+                        .as_ref()
+                        .map_or_else(Default::default, |s| metrics.borrow_mut()(s))
+                })
+            };
+            let root_font = root_style.as_ref().map(|s| RootFont {
+                size: s.font_size,
+                line_height: s.line_unit(),
+                metrics: &root_metrics,
+            });
             let styled = cx.cascade(
                 node,
                 &parent,
                 (appearance, in_base_list),
-                root_font_size,
+                root_font,
                 &|s| metrics.borrow_mut()(s),
                 &mut map.substitutions,
             );
             if doc.parent(node) == Some(NodeId::DOCUMENT) {
-                root_font_size = styled.style.font_size;
+                root_style = Some(styled.style.clone());
             }
             map.styles[node.index()] = Some(styled);
         }
@@ -726,6 +776,15 @@ impl Stylist {
 /// A rule with its origin, the order of its sheet, the host of its tree and its layer.
 type MatchedRule<'a> = (&'a StyleRule, Origin, u32, Option<NodeId>, u32);
 
+/// The last shape inside an SVG whose style can serve the next one, with all that decides it: the
+/// parent's style, what the element takes from around it, and the declarations that apply.
+struct Twin {
+    parent: Arc<ComputedValues>,
+    around: (ComputedAppearance, bool),
+    declarations: Vec<CascadeKey>,
+    styled: StyledElement,
+}
+
 /// One cascade run's state.
 struct Cascade<'a> {
     inline_images: &'a HashMap<String, usize>,
@@ -733,6 +792,10 @@ struct Cascade<'a> {
     source_heights: &'a HashMap<String, f32>,
     doc: &'a Document,
     rules: Vec<MatchedRule<'a>>,
+    index: RuleIndex<'a>,
+    /// What the index found for the last element, kept for its allocation.
+    found: Vec<(usize, usize)>,
+    twin: Option<Twin>,
     widget_start: usize,
     hints: &'a dyn PresentationalHints,
     states: Option<&'a dyn FormStates>,
@@ -876,7 +939,7 @@ impl Cascade<'_> {
         node: NodeId,
         parent: &Arc<ComputedValues>,
         (mut computed_appearance, in_base_list): (ComputedAppearance, bool),
-        root_font_size: f32,
+        root_font: Option<RootFont<'_>>,
         metrics: &dyn Fn(&ComputedValues) -> FontUnitMetrics,
         substitutions: &mut SubstitutionBudget,
     ) -> StyledElement {
@@ -888,15 +951,20 @@ impl Cascade<'_> {
         let mut hints = Vec::new();
         self.hints.hints(self.doc, node, &mut hints);
         let style_attribute = self.doc.attr(node, "style").map(|css| {
-            use crate::properties::BackgroundImage;
             let mut block = parse_style_attribute(css, self.doc.quirks_mode());
             for (decl, _) in &mut block.declarations {
-                if let PropertyDeclaration::BackgroundImage((image, _))
-                | PropertyDeclaration::ListStyleImage((image, _)) = decl
-                    && let BackgroundImage::Url(url) = image
-                    && let Some(&index) = self.inline_images.get(url)
-                {
-                    *image = BackgroundImage::Slot(Arc::new(std::sync::OnceLock::from(index)));
+                match decl {
+                    PropertyDeclaration::BackgroundImage((image, _))
+                    | PropertyDeclaration::ListStyleImage((image, _))
+                    | PropertyDeclaration::Content(Some(crate::properties::Content::Image((image, _)))) => {
+                        image.bind_slots(|url| {
+                            self.inline_images
+                                .get(url)
+                                .copied()
+                                .map(|index| Arc::new(std::sync::OnceLock::from(index)))
+                        });
+                    }
+                    _ => {}
                 }
             }
             block
@@ -904,7 +972,7 @@ impl Cascade<'_> {
 
         // One selector search and one step allowance. A selector list can
         // match the element and either pseudo with different specificities.
-        let mut targets: [Vec<Applicable<'_>>; 15] = Default::default();
+        let mut targets: [Vec<Applicable<'_>>; 16] = Default::default();
         let mut appearance = Vec::new();
         let permission = self.doc.element(node).is_some_and(|e| {
             e.name.ns == lhtml_dom::Namespace::Html
@@ -937,26 +1005,37 @@ impl Cascade<'_> {
             None
         };
         let parts = parts(self.doc, node);
-        'rules: for (index, (rule, origin, order, host, layer)) in self.rules.iter().enumerate() {
-            if index == self.widget_start && !widget && !in_base_list {
+        let mut found = std::mem::take(&mut self.found);
+        found.clear();
+        if self.remaining == 0 {
+            self.truncated = true;
+        } else {
+            // The rules of one use of a sheet are of one tree, so its first one tells of all.
+            let reaches = |start: usize| {
+                let (_, origin, _, host, _) = self.rules[start];
+                origin != Origin::Author
+                    || tree == host
+                    || host == Some(node)
+                    || assigned.is_some_and(|(owner, _)| host == Some(owner))
+                    || parts.iter().any(|part| part.is_for(host))
+            };
+            // What it finds pays for its search below.
+            let steps = self.index.find(element, !parts.is_empty(), reaches, &mut found);
+            self.remaining = self.remaining.saturating_sub(steps);
+        }
+        'rules: for selectors in found.chunk_by(|a, b| a.0 == b.0) {
+            let index = selectors[0].0;
+            if index >= self.widget_start && !widget && !in_base_list {
                 break;
             }
+            let (rule, origin, order, host, layer) = &self.rules[index];
             let slot = assigned.and_then(|(owner, slot)| (*host == Some(owner)).then_some(slot));
+            // Otherwise it is here for a part.
             let reached = *origin != Origin::Author || tree == *host || *host == Some(node) || slot.is_some();
-            // css-shadow-parts-1 §4: a rule styles the parts of the hosts in its own tree, and with
-            // `:host` those of the host of its tree.
-            let part_of = |part: &&Part<'_>| part.outer == *host || Some(part.host) == *host;
-            if !reached && !parts.iter().any(|part| part_of(&part)) {
-                if self.remaining == 0 {
-                    self.truncated = true;
-                    break;
-                }
-                self.remaining -= 1;
-                continue;
-            }
             self.matching.shadow_host = host.map(NodeId::index);
-            let mut specificities = [None; 17];
-            for selector in &rule.selectors {
+            let mut specificities = [None; 18];
+            for &(_, place) in selectors {
+                let selector = &rule.selectors[place];
                 if self.remaining == 0 {
                     self.truncated = true;
                     break 'rules;
@@ -968,7 +1047,7 @@ impl Cascade<'_> {
                 let found = match (slot, selector.slotted_argument()) {
                     _ if selector.part().is_some() => {
                         let mut found = Some(false);
-                        for part in parts.iter().filter(part_of) {
+                        for part in parts.iter().filter(|part| part.is_for(*host)) {
                             found = self
                                 .matching
                                 .match_part(selector, element, part.host, &part.names, &mut left);
@@ -1026,6 +1105,7 @@ impl Cascade<'_> {
                             Some("picker-icon") => 14,
                             Some("permission-icon") if permission => 15,
                             Some("interest-button") if invoker => 16,
+                            Some("placeholder") if self.doc.attr(node, "placeholder").is_some() => 17,
                             Some(name) if name.starts_with("scroll-button(") => {
                                 let (name, state) = match name.split_once(':') {
                                     Some((name, "enabled")) => (name, Some(true)),
@@ -1078,7 +1158,7 @@ impl Cascade<'_> {
                 }
             }
             // Both first-letter targets (4 and 13) keep blocks for layout above.
-            let indices = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16];
+            let indices = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17];
             for (target, i) in targets.iter_mut().zip(indices) {
                 let Some(specificity) = specificities[i] else { continue };
                 for (position, (declaration, importance)) in rule.block.declarations.iter().enumerate() {
@@ -1100,6 +1180,29 @@ impl Cascade<'_> {
                 }
             }
         }
+        self.found = found;
+        // Pictures have thousands of shapes that no box is made for and that are styled alike:
+        // one after the other shares a style, which is large. Elsewhere each element keeps its
+        // own, by which its box is found when a style is swapped.
+        let around = (computed_appearance, in_base_list);
+        let alike = hints.is_empty()
+            && style_attribute.is_none()
+            && self.doc.attr(node, "contenteditable").is_none()
+            && appearance.is_empty()
+            && letter_blocks.is_empty()
+            && button_rules.is_empty()
+            && !invoker
+            && targets[1..].iter().all(Vec::is_empty)
+            && !targets[0].iter().any(|a| depends_on_element(a.declaration))
+            && in_svg_picture(self.doc, node);
+        let twin = alike.then(|| targets[0].iter().map(|a| a.key).collect::<Vec<_>>());
+        if let (Some(declarations), Some(last)) = (&twin, &self.twin)
+            && Arc::ptr_eq(&last.parent, parent)
+            && last.around == around
+            && last.declarations == *declarations
+        {
+            return last.styled.clone();
+        }
         let [
             mut applicable,
             before,
@@ -1116,6 +1219,7 @@ impl Cascade<'_> {
             picker,
             permission_icon,
             interest,
+            placeholder,
         ] = targets;
         let widget_rules = if widget {
             let start = applicable.partition_point(|rule| rule.key.rule < self.widget_start);
@@ -1199,7 +1303,7 @@ impl Cascade<'_> {
                 widget_rules,
             }),
             parent,
-            root_font_size,
+            root_font,
             metrics,
             substitutions,
             applicable,
@@ -1240,11 +1344,28 @@ impl Cascade<'_> {
             button_style(parent, &mut style, input);
         }
         match input_widget(self.doc, node) {
-            Some(InputWidget::TextField) => style.text_field = true,
+            Some(InputWidget::TextField) => {
+                use crate::properties::Overflow;
+                style.text_field = true;
+                // HTML §15.5: the single-line editor clips both the value
+                // and its placeholder to the padding box. Keep this on the
+                // shared field style so focus repaints retain the same clip.
+                if style.overflow_x == Overflow::Clip && style.overflow_y == Overflow::Visible {
+                    style.overflow_y = Overflow::Clip;
+                }
+            }
             Some(InputWidget::Mark) if computed_appearance != ComputedAppearance::None => mark_size(parent, &mut style),
             _ => {}
         }
         style.fieldset_layout = self.doc.is_html_element(node, "fieldset");
+        // HTML §6.8.1. Missing and invalid contenteditable values inherit.
+        style.editable = match self.doc.attr(node, "contenteditable") {
+            Some(v) if v.eq_ignore_ascii_case("false") => false,
+            Some(v) if v.is_empty() || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("plaintext-only") => {
+                true
+            }
+            _ => parent.editable,
+        };
         // css-contain-2 §4.1: `content-visibility: auto` turns on layout, style and
         // paint containment (size containment only while skipped, which is not modelled).
         if style.content_visibility == crate::properties::ContentVisibility::Auto {
@@ -1252,17 +1373,22 @@ impl Cascade<'_> {
             style.contain.paint = true;
         }
         let style = Arc::new(style);
-        let root_font_size = if self.doc.parent(node) == Some(NodeId::DOCUMENT) {
-            style.font_size
+        let root_metrics = || metrics(&style);
+        let root_font = if self.doc.parent(node) == Some(NodeId::DOCUMENT) {
+            Some(RootFont {
+                size: style.font_size,
+                line_height: style.line_unit(),
+                metrics: &root_metrics,
+            })
         } else {
-            root_font_size
+            root_font
         };
         let absent = self.absent;
         let mut generated_in = |around: &Arc<ComputedValues>, rules: Vec<Applicable<'_>>| {
             if !absent && !rules.iter().any(|a| a.declaration.id() == Some(LonghandId::Content)) {
                 return None;
             }
-            let mut child = computation.compute(None, &style, root_font_size, metrics, substitutions, rules);
+            let mut child = computation.compute(None, &style, root_font, metrics, substitutions, rules);
             propagate_decoration(around, &mut child);
             (absent || child.content.is_some()).then(|| Arc::new(child))
         };
@@ -1333,28 +1459,27 @@ impl Cascade<'_> {
             (!blocks.is_empty()).then(|| {
                 Box::new(LetterRules {
                     blocks,
-                    root_font_size,
                     media: self.media,
                 })
             })
         };
         // HTML 15.3.13: only a details element has the slot, whatever rules matched.
         let details_content = self.doc.is_html_element(node, "details").then(|| {
-            let mut slot = computation.compute(None, &style, root_font_size, metrics, substitutions, slot);
+            let mut slot = computation.compute(None, &style, root_font, metrics, substitutions, slot);
             propagate_decoration(&style, &mut slot);
             let slot = Arc::new(slot);
             let mut generated = |rules: Vec<Applicable<'_>>| {
                 if !rules.iter().any(|a| a.declaration.id() == Some(LonghandId::Content)) {
                     return None;
                 }
-                let mut child = computation.compute(None, &slot, root_font_size, metrics, substitutions, rules);
+                let mut child = computation.compute(None, &slot, root_font, metrics, substitutions, rules);
                 propagate_decoration(&slot, &mut child);
                 child.content.is_some().then(|| Arc::new(child))
             };
             let before = generated(slot_before);
             let after = generated(slot_after);
             let first_line = (!slot_line.is_empty())
-                .then(|| Arc::new(computation.compute(None, &slot, root_font_size, metrics, substitutions, slot_line)));
+                .then(|| Arc::new(computation.compute(None, &slot, root_font, metrics, substitutions, slot_line)));
             Box::new(DetailsContent {
                 style: slot,
                 before,
@@ -1369,15 +1494,26 @@ impl Cascade<'_> {
         let has_group = (viewport || style.is_scroll_container())
             && style.scroll_marker_group != crate::properties::ScrollMarkerGroup::None;
         let scroll_marker_group = (has_group && !group.is_empty())
-            .then(|| Arc::new(computation.compute(None, &style, root_font_size, metrics, substitutions, group)));
+            .then(|| Arc::new(computation.compute(None, &style, root_font, metrics, substitutions, group)));
         let first_line = (!line.is_empty())
-            .then(|| Arc::new(computation.compute(None, &style, root_font_size, metrics, substitutions, line)));
-        let permission_icon = permission.then(|| {
-            Arc::new(computation.compute(None, &style, root_font_size, metrics, substitutions, permission_icon))
-        });
-        StyledElement {
+            .then(|| Arc::new(computation.compute(None, &style, root_font, metrics, substitutions, line)));
+        let permission_icon = permission
+            .then(|| Arc::new(computation.compute(None, &style, root_font, metrics, substitutions, permission_icon)));
+        // CSS Pseudo §4.4: ::placeholder inherits from the field. Its
+        // foreground cascades independently of the entered value, without
+        // requiring generated content or changing the field's alignment.
+        let placeholder_color = placeholder
+            .iter()
+            .any(|a| a.declaration.id() == Some(LonghandId::Color))
+            .then(|| {
+                computation
+                    .compute(None, &style, root_font, metrics, substitutions, placeholder)
+                    .color
+            });
+        let styled = StyledElement {
             style,
             appearance: computed_appearance,
+            placeholder_color,
             base_select,
             base_list,
             permission_icon,
@@ -1393,8 +1529,41 @@ impl Cascade<'_> {
             first_letter: first_letter(letter_blocks),
             first_line,
             substitution_bytes: allowance - substitutions.remaining,
+        };
+        if let Some(declarations) = twin {
+            self.twin = Some(Twin {
+                parent: parent.clone(),
+                around,
+                declarations,
+                // the first one is charged for the storage
+                styled: StyledElement {
+                    substitution_bytes: 0,
+                    ..styled.clone()
+                },
+            });
         }
+        styled
     }
+}
+
+/// Whether what the declaration gives may differ between two elements with the same parent:
+/// `attr()` and `sibling-index()` are left in these until the element is known.
+fn depends_on_element(declaration: &PropertyDeclaration) -> bool {
+    matches!(declaration, PropertyDeclaration::WithVariables { .. })
+        || matches!(
+            declaration.id(),
+            Some(L::BackgroundImage | L::MaskImage | L::Content | L::AnimationName)
+        )
+}
+
+/// Whether the element is a part of an SVG picture, with no language of its own.
+fn in_svg_picture(doc: &Document, node: NodeId) -> bool {
+    let svg = |n: &NodeId| doc.element(*n).filter(|e| e.name.ns == lhtml_dom::Namespace::Svg);
+    svg(&node).is_some_and(|e| e.attrs.iter().all(|a| a.name.local != "lang"))
+        && doc
+            .ancestors(node)
+            .map_while(|n| svg(&n))
+            .any(|e| e.name.local == "svg")
 }
 
 /// Whether the element may have an `::interest-button` (Open UI, Interest Invokers): a button that
@@ -1566,10 +1735,13 @@ fn button_style(parent: &Arc<ComputedValues>, style: &mut ComputedValues, input:
 /// handled in layout, except where a block interrupts the inline.
 fn propagate_decoration(parent: &Arc<ComputedValues>, style: &mut ComputedValues) {
     use crate::properties::{Display, Float};
+    // CSS Display 3 §2.7 and Text Decoration 3 §2: an in-flow flex
+    // or grid item is blockified, even when authored as an atomic
+    // inline. Its float is ignored. Absolute children are never items.
+    let item = parent.display != Display::Contents && stretched_item(parent, style);
+    let atomic = style.display.is_inline_level() && style.display != Display::Inline;
     if style.display != Display::Contents
-        && (style.float != Float::None
-            || style.position.is_absolute()
-            || (style.display.is_inline_level() && style.display != Display::Inline))
+        && (style.position.is_absolute() || !item && (style.float != Float::None || atomic))
     {
         return;
     }
@@ -1773,8 +1945,8 @@ fn relative_keyword(parent: &ComputedValues, size: FontSize) -> Option<FontSize>
         FontSize::Smaller => -1,
         _ => return None,
     };
-    let scale = parent.font_size_keyword?;
-    let index = SCALE.iter().position(|&s| s == scale)?;
+    let pixels = parent.font_size_keyword?;
+    let index = SCALE.iter().position(|&s| keyword_pixels(s) == pixels)?;
     SCALE
         .get(index.checked_add_signed(step)?)
         .copied()
@@ -1871,7 +2043,7 @@ impl<'k> Computation<'_, 'k> {
         &self,
         target: Option<ElementTarget<'d>>,
         parent: &ComputedValues,
-        root_font_size: f32,
+        root_font: Option<RootFont<'_>>,
         metrics: &dyn Fn(&ComputedValues) -> FontUnitMetrics,
         substitutions: &mut SubstitutionBudget,
         applicable: Vec<Applicable<'d>>,
@@ -1879,7 +2051,7 @@ impl<'k> Computation<'_, 'k> {
     where
         'k: 'd,
     {
-        self.compute_animated(target, parent, root_font_size, metrics, substitutions, applicable)
+        self.compute_animated(target, parent, root_font, metrics, substitutions, applicable)
             .0
     }
 
@@ -1889,7 +2061,7 @@ impl<'k> Computation<'_, 'k> {
         &self,
         target: Option<ElementTarget<'d>>,
         parent: &ComputedValues,
-        root_font_size: f32,
+        root_font: Option<RootFont<'_>>,
         metrics: &dyn Fn(&ComputedValues) -> FontUnitMetrics,
         substitutions: &mut SubstitutionBudget,
         mut applicable: Vec<Applicable<'d>>,
@@ -1898,7 +2070,7 @@ impl<'k> Computation<'_, 'k> {
         'k: 'd,
     {
         let once = |target, substitutions: &mut SubstitutionBudget, applicable| {
-            self.compute_once(target, parent, root_font_size, metrics, substitutions, applicable)
+            self.compute_once(target, parent, root_font, metrics, substitutions, applicable)
         };
         let animated = applicable
             .iter()
@@ -1937,7 +2109,7 @@ impl<'k> Computation<'_, 'k> {
         &self,
         target: Option<ElementTarget<'d>>,
         parent: &ComputedValues,
-        root_font_size: f32,
+        root_font: Option<RootFont<'_>>,
         metrics: &dyn Fn(&ComputedValues) -> FontUnitMetrics,
         substitutions: &mut SubstitutionBudget,
         mut applicable: Vec<Applicable<'d>>,
@@ -2060,6 +2232,11 @@ impl<'k> Computation<'_, 'k> {
         }
 
         let mut style = ComputedValues::initial();
+        // An important rollback also removes the animation, even if it exposes a normal winner.
+        let important = |id: L| winners[id.index()].is_some_and(|i| applicable[i].key.origin.0 > ANIMATED.0);
+        style.important_opacity = important(L::Opacity);
+        style.important_filter = important(L::Filter);
+        style.important_backdrop_filter = important(L::BackdropFilter);
         for &id in LonghandId::ALL {
             if id.inherited() && (id != LonghandId::FontFamily || substitutions.reserve_families(&parent.font_family)) {
                 style.copy_property(parent, id);
@@ -2091,12 +2268,17 @@ impl<'k> Computation<'_, 'k> {
             lengths: LengthContext {
                 font_metrics: &|| metrics(parent),
                 font_size: parent.font_size,
-                root_font_size,
+                root_font: if node.is_some_and(|n| self.doc.parent(n) == Some(NodeId::DOCUMENT)) {
+                    None
+                } else {
+                    root_font
+                },
                 line_height: parent.line_unit(),
                 viewport_width: self.media.width,
                 viewport_height: self.media.height,
             },
             quirks_mode,
+            color_scheme: parent.color_scheme.used(self.media.color_scheme),
         };
         let units = OnceCell::new();
         let mut resolve = |id: L, winner: &mut Option<usize>, style: &ComputedValues, lengths: &LengthContext| {
@@ -2180,6 +2362,7 @@ impl<'k> Computation<'_, 'k> {
         let early_properties = [
             LonghandId::Direction,
             LonghandId::WritingMode,
+            LonghandId::ColorScheme,
             LonghandId::FontSize,
             LonghandId::FontSizeAdjust,
             LonghandId::FontFamily,
@@ -2216,7 +2399,7 @@ impl<'k> Computation<'_, 'k> {
         }
         // Generic fixed-pitch text has a separate medium size. Only
         // keyword sizes follow a family switch, never explicit lengths.
-        if let Some(scale) = style.font_size_keyword {
+        if let Some(pixels) = style.font_size_keyword {
             use crate::properties::{FontFamily, GenericFamily};
             let mono = matches!(
                 style.font_family.first(),
@@ -2224,7 +2407,7 @@ impl<'k> Computation<'_, 'k> {
             );
             // At medium, 0.8em gives the fixed renderer's 5/8-em cell
             // the same advance as the proportional default's 1/2-em cell.
-            style.font_size = scale * MEDIUM_FONT_SIZE * if mono { 0.8 } else { 1. };
+            style.font_size = pixels * if mono { 0.8 } else { 1. };
         }
         style.source_x_height = None;
         if let Some(heights) = self.source_heights
@@ -2243,6 +2426,7 @@ impl<'k> Computation<'_, 'k> {
             style.source_x_height = heights.get(&name.to_ascii_lowercase()).copied();
         }
         cx.lengths.font_size = style.font_size;
+        cx.color_scheme = style.color_scheme.used(self.media.color_scheme);
         // `lh` (CSS Values 4 §6.1.1) needs the used line height: resolve it next,
         // against the parent's, then let every later length see this element's.
         let mut winner = winners[LonghandId::LineHeight.index()].take();
@@ -2288,6 +2472,24 @@ impl<'k> Computation<'_, 'k> {
                     }
                 }
             }
+        }
+        if let Some(e) = node.and_then(|n| self.doc.element(n))
+            && e.name.ns == lhtml_dom::Namespace::Html
+            && let Some(width) = crate::hints::text_control_width(e)
+        {
+            style.text_control_width = Some(width.to_px(&crate::values::LengthContext {
+                font_metrics: &|| *units.get_or_init(|| metrics(&style)),
+                ..cx.lengths
+            }));
+        }
+        // HTML §15.3.8. A th centers text when its inherited alignment is
+        // start. A cascaded alignment (including inherit) takes precedence.
+        use crate::properties::TextAlign;
+        if winners[L::TextAlign.index()].is_none()
+            && parent.text_align == TextAlign::Start
+            && node.is_some_and(|node| self.doc.is_html_element(node, "th"))
+        {
+            style.text_align = TextAlign::Center;
         }
         // The switch track is twice the mark's inline size. Use the resolved
         // writing mode to put this UA default on the appropriate physical axis.

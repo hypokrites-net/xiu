@@ -30,12 +30,12 @@
 //! - Fetch or decode: images are named by URL in the image table; whoever draws gets
 //!   their pixels.
 //!
-//! Not yet: rounded clips and scrollbars.
+//! Not yet: rounded clips and the viewport's scrollbars.
 
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod hits;
 mod pattern;
@@ -45,8 +45,8 @@ pub use lhtml_display_list as display_list;
 
 use lhtml_css::properties::{
     BackgroundAttachment, BackgroundClip, BackgroundSize, BackgroundSource, BasicShape, BorderCollapse, BorderShape,
-    BorderStyle as CssBorderStyle, ClipPath, ComputedCornerRadius, Display, FillRule, Float, GeometryBox, Overflow,
-    PointerEvents, Position, RepeatMode, ShapeRadius, TextOrientation, Visibility, VisualBox, WritingMode,
+    BorderStyle as CssBorderStyle, ClipPath, ComputedCornerRadius, Display, FillRule, Float, GeometryBox, MixBlendMode,
+    Overflow, PointerEvents, Position, RepeatMode, ShapeRadius, TextOrientation, Visibility, VisualBox, WritingMode,
 };
 use lhtml_css::values::{ComputedLength, ComputedLengthOrAuto};
 use lhtml_css::{ComputedValues, Rgba};
@@ -59,7 +59,7 @@ use lhtml_dom::NodeId;
 use lhtml_layout::{BoxFragment, Fragment, FragmentKind, FragmentTree, ImageInfo, Rect as LayoutRect, TextFragment};
 use lhtml_text::{FaceSource, FontId, TextSystem};
 
-/// Half the extent of a clip that does not clip an axis (`overflow: clip visible`).
+/// Extent left open on either side of a shadow slice or line clamp.
 const UNBOUNDED: f32 = 1.0e7;
 
 /// Pushes open around a transform: what is nested deeper than a transform may still open one
@@ -168,6 +168,7 @@ pub fn paint_with_hits(
         background_indices: HashMap::new(),
         shadow_strips: HashMap::new(),
         stroke_clips: None,
+        blend_layer: None,
         gradient_budget: 8 * MAX_ITEMS,
         fonts: HashMap::new(),
         canvas_node: canvas.and_then(|b| b.node),
@@ -177,6 +178,8 @@ pub fn paint_with_hits(
         round: Rounds::default(),
         points: 0,
         frames: RefCell::default(),
+        late_bars: HashSet::new(),
+        bars_hidden: tree.scroll_bars_hidden,
         open_frames: Vec::new(),
         frame_floor: 0,
         frame: None,
@@ -276,6 +279,15 @@ fn rect(r: lhtml_layout::Rect) -> Rect {
     Rect::new(px(r.x), px(r.y), px(r.width).max(0.0), px(r.height).max(0.0))
 }
 
+/// A clip can span both signs of a CSS length, and scrollable content includes padding.
+fn clip_extent(v: f32) -> f32 {
+    if v.is_nan() {
+        0.
+    } else {
+        v.clamp(0., display_list::MAX_COORDINATE)
+    }
+}
+
 fn border_style(s: CssBorderStyle) -> BorderStyle {
     match s {
         CssBorderStyle::None => BorderStyle::None,
@@ -356,6 +368,139 @@ fn supported_filters(b: &BoxFragment) -> &[lhtml_css::properties::FilterFunction
     &style.filter
 }
 
+/// compositing-1 §5: one channel of `mix-blend-mode` in 0..=1.
+fn blend_channel(mode: MixBlendMode, cs: f32, cb: f32) -> f32 {
+    match mode {
+        MixBlendMode::Normal => cs,
+        MixBlendMode::Multiply => cs * cb,
+        MixBlendMode::Screen => cs + cb - cs * cb,
+        MixBlendMode::Overlay => blend_channel(MixBlendMode::HardLight, cb, cs),
+        MixBlendMode::Darken => cs.min(cb),
+        MixBlendMode::Lighten => cs.max(cb),
+        MixBlendMode::ColorDodge => {
+            if cb == 0. {
+                0.
+            } else if cs == 1. {
+                1.
+            } else {
+                (cb / (1. - cs)).min(1.)
+            }
+        }
+        MixBlendMode::ColorBurn => {
+            if cb == 1. {
+                1.
+            } else if cs == 0. {
+                0.
+            } else {
+                1. - ((1. - cb) / cs).min(1.)
+            }
+        }
+        MixBlendMode::HardLight => {
+            if cs <= 0.5 {
+                blend_channel(MixBlendMode::Multiply, 2. * cs, cb)
+            } else {
+                blend_channel(MixBlendMode::Screen, 2. * cs - 1., cb)
+            }
+        }
+        MixBlendMode::SoftLight => {
+            let d = if cb <= 0.25 {
+                ((16. * cb - 12.) * cb + 4.) * cb
+            } else {
+                cb.sqrt()
+            };
+            if cs <= 0.5 {
+                cb - (1. - 2. * cs) * cb * (1. - cb)
+            } else {
+                cb + (2. * cs - 1.) * (d - cb)
+            }
+        }
+        MixBlendMode::Difference => (cb - cs).abs(),
+        MixBlendMode::Exclusion => cb + cs - 2. * cb * cs,
+        MixBlendMode::PlusLighter => (cs + cb).min(1.),
+        MixBlendMode::PlusDarker => (cs + cb - 1.).max(0.),
+        MixBlendMode::Hue | MixBlendMode::Saturation | MixBlendMode::Color | MixBlendMode::Luminosity => cs,
+    }
+}
+
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn clip_color(mut c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    if n < 0. {
+        for ch in &mut c {
+            *ch = l + (*ch - l) * l / (l - n);
+        }
+    }
+    if x > 1. {
+        for ch in &mut c {
+            *ch = l + (*ch - l) * (1. - l) / (x - l);
+        }
+    }
+    c
+}
+
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let mut i = [0, 1, 2];
+    i.sort_by(|&a, &b| c[a].total_cmp(&c[b]));
+    let [min, mid, max] = i;
+    if c[max] > c[min] {
+        let mut out = [0.; 3];
+        out[mid] = (c[mid] - c[min]) * s / (c[max] - c[min]);
+        out[max] = s;
+        out
+    } else {
+        [0.; 3]
+    }
+}
+
+fn blend_rgb(mode: MixBlendMode, cs: [f32; 3], cb: [f32; 3]) -> [f32; 3] {
+    match mode {
+        MixBlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        MixBlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        MixBlendMode::Color => set_lum(cs, lum(cb)),
+        MixBlendMode::Luminosity => set_lum(cb, lum(cs)),
+        _ => std::array::from_fn(|i| blend_channel(mode, cs[i], cb[i])),
+    }
+}
+
+/// Whether a layer painted in the area `below` lies under all of a layer in the area `above`.
+fn lies_under(below: BackgroundClip, above: BackgroundClip) -> bool {
+    use BackgroundClip::Box;
+    match (below, above) {
+        (Box(VisualBox::BorderBox), _) => true,
+        (Box(VisualBox::PaddingBox), Box(above)) => above != VisualBox::BorderBox,
+        _ => below == above,
+    }
+}
+
+fn mix_blend(mode: MixBlendMode, src: Color, dst: Color) -> Color {
+    if mode.is_normal() || src.a == 0 || dst.a == 0 {
+        return src;
+    }
+    let to = |c: u8| f32::from(c) / 255.;
+    let byte = |v: f32| (v.clamp(0., 1.) * 255. + 0.5) as u8;
+    let cs = [to(src.r), to(src.g), to(src.b)];
+    let cb = [to(dst.r), to(dst.g), to(dst.b)];
+    let sa = to(src.a);
+    let da = to(dst.a);
+    let blended = blend_rgb(mode, cs, cb);
+    let out: [f32; 3] = std::array::from_fn(|i| sa * (1. - da) * cs[i] + sa * da * blended[i] + (1. - sa) * da * cb[i]);
+    Color::rgba(byte(out[0]), byte(out[1]), byte(out[2]), byte(sa + da * (1. - sa)))
+}
+
 fn filter_group(filters: &[lhtml_css::properties::FilterFunction], opacity: &mut f32) -> display_list::FilterGroup {
     use lhtml_css::properties::FilterFunction::*;
     let mut group = display_list::FilterGroup::default();
@@ -414,11 +559,13 @@ fn makes_stacking_context(b: &BoxFragment) -> bool {
     matches!(b.style.position, Position::Fixed | Position::Sticky)
         || (positioned(b) && b.style.z_index.is_some())
         || b.is_transform_root()
+        || b.style.contain.any
         || b.style.mask_image.is_some()
         || !b.style.clip_path.is_none()
         || !supported_filters(b).is_empty()
         || !b.style.backdrop_filter.functions.is_empty()
         || b.style.opacity < 1.0
+        || !b.style.mix_blend_mode.is_normal()
 }
 
 fn positioned(b: &BoxFragment) -> bool {
@@ -590,7 +737,7 @@ impl Space {
             || !b.style.filter.is_empty()
             || !b.style.backdrop_filter.functions.is_empty()
             || b.style.will_change.backdrop_root
-            || b.style.blend_root
+            || !b.style.mix_blend_mode.is_normal()
             || !b.style.clip_path.is_none();
         if !b.passes_sticky() {
             next.block = LayoutRect::new(next.x, next.y, b.content.width, b.content.height);
@@ -656,8 +803,7 @@ impl Space {
         } else if b.contains_floats() {
             next.float_edge = None;
         }
-        let root = b.is_transform_root();
-        if root {
+        if b.is_transform_root() || b.style.contain.any {
             next.fixed = Holder {
                 clip: next.clip,
                 round: next.round,
@@ -667,15 +813,8 @@ impl Space {
                 by_box: true,
             };
         }
-        // Containment holds absolute and fixed boxes too: they scroll with it.
-        if root || b.style.contain.any {
-            next.fixed.scroll = next.scroll;
-            next.fixed.by_box = true;
-        }
         if b.holds_absolute() {
             next.absolute_scroll = next.scroll;
-        }
-        if positioned(b) || root {
             next.absolute = next.clip;
             next.absolute_round = next.round;
             next.absolute_frame = next.frame;
@@ -695,7 +834,7 @@ fn overflow_clip_area(b: &BoxFragment, x: f32, y: f32) -> LayoutRect {
     let edge = pattern::visual_box(b, margin.edge).translate(x, y);
     let padding = b.padding_box().translate(x, y);
     let axis = |o: Overflow, start: f32, size: f32, clip_start: f32, clip_size: f32| match o {
-        Overflow::Visible => (-UNBOUNDED, 2. * UNBOUNDED),
+        Overflow::Visible => (-lhtml_css::MAX_LENGTH, 2. * lhtml_css::MAX_LENGTH),
         _ if !replaced && o != Overflow::Clip && margin.edge == VisualBox::BorderBox => (start, size),
         _ => {
             let mut lo = clip_start - margin.margin;
@@ -915,7 +1054,19 @@ struct Cell<'a> {
 }
 
 impl<'a> Cell<'a> {
-    fn new(cell: &'a BoxFragment, slot: LayoutRect) -> Self {
+    fn new(cell: &'a BoxFragment, collapsed: bool) -> Self {
+        // Collapsed grid lines run through the middle of the winning borders.
+        let slot = if collapsed {
+            let p = cell.padding_box();
+            LayoutRect::new(
+                p.x - cell.border.left * 0.5,
+                p.y - cell.border.top * 0.5,
+                p.width + cell.border.horizontal() * 0.5,
+                p.height + cell.border.vertical() * 0.5,
+            )
+        } else {
+            cell.border_box()
+        };
         Cell {
             slot,
             cell,
@@ -940,33 +1091,34 @@ impl<'a> Cell<'a> {
 /// A transformed row takes its cells away, not the group's background behind them. A float
 /// or an absolutely positioned box is a block, whatever its `display` says (§9.7).
 fn track_cells(b: &BoxFragment) -> Option<Vec<Cell<'_>>> {
-    fn collect<'a>(b: &'a BoxFragment, cells: &mut Vec<Cell<'a>>) {
-        let (x, y) = (b.content.x, b.content.y);
-        for child in b.children.iter() {
-            let Fragment::Box(c) = child else { continue };
-            match c.style.display {
-                Display::TableCell => cells.push(Cell::new(c, c.border_box()).translate(x, y)),
-                Display::TableRow => {
-                    let start = cells.len();
-                    collect(c, cells);
-                    for cell in &mut cells[start..] {
-                        *cell = cell.translate(x, y);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let track = matches!(
+    let row = b.style.display == Display::TableRow;
+    let group = matches!(
         b.style.display,
-        Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+        Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
     );
     let block = b.style.float != Float::None || b.style.position.is_absolute();
-    if !track || block || b.style.border_collapse == BorderCollapse::Collapse {
+    let collapsed = b.style.border_collapse == BorderCollapse::Collapse;
+    if block || !(row || group && !collapsed) {
         return None;
     }
+    // CSS Tables 3 §4.1. A row's background is positioned in the row's
+    // box and painted behind each cell that originates there, including
+    // the portion of a spanning cell that extends into a later row.
     let mut cells = Vec::new();
-    collect(b, &mut cells);
+    let (x, y) = (b.content.x, b.content.y);
+    for child in b.children.iter() {
+        let Fragment::Box(c) = child else { continue };
+        if c.style.display == Display::TableCell {
+            cells.push(Cell::new(c, collapsed).translate(x, y));
+        } else if group && c.style.display == Display::TableRow {
+            cells.extend(c.children.iter().filter_map(|child| match child {
+                Fragment::Box(cell) if cell.style.display == Display::TableCell => {
+                    Some(Cell::new(cell, false).translate(x + c.content.x, y + c.content.y))
+                }
+                _ => None,
+            }));
+        }
+    }
     Some(cells)
 }
 
@@ -986,18 +1138,7 @@ fn column_cells(siblings: &[Fragment], track: LayoutRect, collapsed: bool, rtl: 
             let Fragment::Box(c) = child else { continue };
             match c.style.display {
                 Display::TableCell => {
-                    let area = if collapsed {
-                        let p = c.padding_box();
-                        LayoutRect::new(
-                            p.x - c.border.left * 0.5,
-                            p.y - c.border.top * 0.5,
-                            p.width + c.border.horizontal() * 0.5,
-                            p.height + c.border.vertical() * 0.5,
-                        )
-                    } else {
-                        c.border_box()
-                    };
-                    let cell = Cell::new(c, area).translate(offset.0, offset.1);
+                    let cell = Cell::new(c, collapsed).translate(offset.0, offset.1);
                     let slot = cell.slot;
                     let starts_in = if rtl {
                         slot.right() > track.x + 0.5 && slot.right() <= track.right() + 0.5
@@ -1067,14 +1208,21 @@ fn blur_breaks(lo: f32, hi: f32, reach: f32, curve: f32, from: f32, to: f32) -> 
     let span = 2.0 * reach + curve;
     // One pixel, coarser past 64 cells a ramp, finer when the ramp is under a pixel.
     let step = (span / 64.0).max(1.0).min(span);
+    // Cells wider than a pixel end on whole pixels: at a whole scale no pixel is then blended by
+    // two of them, and a drawer can take them as one picture (lhtml_display_list's
+    // `prepare_for_draw`) unless the box is very large for its number of cells.
+    let whole = |at: f32| if step > 1.0 { at.round() } else { at };
     let mut edges = vec![from, to];
     for (start, end) in [(lo - reach, lo + reach + curve), (hi - reach - curve, hi + reach)] {
-        let mut at = start;
-        while at <= end {
-            edges.push(at);
-            at += step;
+        // A small step can round away at large coordinates. Bound the ramp by its sample count.
+        for i in 0..64 {
+            let at = start + i as f32 * step;
+            if at >= end {
+                break;
+            }
+            edges.push(whole(at));
         }
-        edges.push(end);
+        edges.push(whole(end));
     }
     edges.retain(|e| (from..=to).contains(e));
     edges.sort_by(f32::total_cmp);
@@ -1329,7 +1477,7 @@ fn tile_size(image: &ImageInfo, style: &ComputedValues, i: usize, area: (f32, f3
     let (w, h) = area;
     let ratio = image.svg.map_or(Some(image.width / image.height), |s| s.ratio);
     let density = match style.background_image.at(i) {
-        Some(BackgroundSource::Image(_, d)) => *d,
+        Some(BackgroundSource::Image(_, d) | BackgroundSource::Fallbacks { density: d, .. }) => *d,
         _ => 1.,
     };
     let (nw, nh) = image
@@ -1342,6 +1490,8 @@ fn tile_size(image: &ImageInfo, style: &ComputedValues, i: usize, area: (f32, f3
             (Some(x), Some(y)) => (x, y),
             (Some(x), None) => (x, ratio.map_or(nh, |r| x / r)),
             (None, Some(y)) => (ratio.map_or(nw, |r| y * r), y),
+            // css-images-3 §4.1 and §4.3: a percentage on an SVG's root is no natural
+            // size, so it leaves the tile as wide or high as the area; it does not scale it.
             (None, None) => (nw, nh),
         },
     };
@@ -1484,10 +1634,7 @@ fn clip_rect(b: &BoxFragment, space: Space) -> Space {
         (border.x + right.unwrap_or(border.width) - x).max(0.),
         (border.y + bottom.unwrap_or(border.height) - y).max(0.),
     );
-    Space {
-        clip: Some(intersect(area, space.clip)),
-        ..space
-    }
+    space.cut(&ShapeClip::area(area))
 }
 
 fn geometry_box(b: &BoxFragment, x: f32, y: f32, geometry: GeometryBox) -> LayoutRect {
@@ -1728,10 +1875,18 @@ fn clip_path(b: &BoxFragment, space: Space) -> Option<ShapeClip> {
     let ClipPath::Clip { geometry, shape } = &b.style.clip_path else {
         return None;
     };
-    Some(resolve_clip_shape(
-        geometry_box(b, space.x, space.y, *geometry),
-        shape.as_ref(),
-    ))
+    let area = geometry_box(b, space.x, space.y, *geometry);
+    let mut clip = resolve_clip_shape(area, shape.as_ref());
+    // A geometry box on its own includes its corner shaping (css-masking-1 §5.1).
+    if shape.is_none() {
+        let border = rect(b.border_box().translate(space.x, space.y));
+        if let Some(outer) = radii(&b.style, &border) {
+            let rect = rect(area);
+            let radii = outset_radii(border, outer, edge_offsets(border, rect));
+            clip.round = (!radii.is_zero()).then_some(Round { rect, radii });
+        }
+    }
+    Some(clip)
 }
 
 /// CSS 2.2 Appendix E, steps 3, 8 and 9. Walk lines as well as blocks to keep tree
@@ -1742,10 +1897,18 @@ fn collect_layers<'a>(
     children: &'a [Fragment],
     space: Space,
     layers: &mut Vec<(&'a BoxFragment, Space)>,
+    outlines: &mut Vec<(&'a BoxFragment, Space)>,
+    scrollers: &mut Vec<(&'a BoxFragment, Space)>,
     frames: &RefCell<Frames>,
     strips: &mut HashMap<NodeId, ShadowStrip>,
 ) {
-    for child in children {
+    let mut stack = vec![(children.iter(), space)];
+    while let Some((siblings, origin)) = stack.last_mut() {
+        let Some(child) = siblings.next() else {
+            stack.pop();
+            continue;
+        };
+        let space = *origin;
         match child {
             Fragment::Box(b) => {
                 if matches!(b.kind, FragmentKind::Inline | FragmentKind::Block)
@@ -1777,10 +1940,18 @@ fn collect_layers<'a>(
                     layers.push((b, space));
                 }
                 if !makes_stacking_context(b) {
-                    collect_layers(&b.children, space.inside(b, frames), layers, frames, strips);
+                    if b.style.outline_width > 0.
+                        && b.style.outline_style != lhtml_css::properties::OutlineStyle::Line(CssBorderStyle::None)
+                    {
+                        outlines.push((b, space));
+                    }
+                    if b.scrollable_overflow.is_some() {
+                        scrollers.push((b, space));
+                    }
+                    stack.push((b.children.iter(), space.inside(b, frames)));
                 }
             }
-            Fragment::Line(line) => collect_layers(&line.children, space.offset(line.rect), layers, frames, strips),
+            Fragment::Line(line) => stack.push((line.children.iter(), space.offset(line.rect))),
             Fragment::Text(_) => {}
         }
     }
@@ -1798,6 +1969,9 @@ struct Painter<'a> {
     // While tessellating border-area for an image, collect the stroke geometry
     // instead of emitting solid-color draws.
     stroke_clips: Option<Vec<(Rect, Option<Radii>)>>,
+    /// `background-blend-mode` for a layer that is not one opaque colour: blend
+    /// each of its pixels with this box's own backdrop, never the page behind it.
+    blend_layer: Option<(MixBlendMode, Color)>,
     fonts: HashMap<(FontId, bool), Option<FontIndex>>,
     canvas_node: Option<NodeId>,
     /// At most one rectangular clip is open, even for deeply nested scrollers.
@@ -1812,6 +1986,9 @@ struct Painter<'a> {
     /// The scroll frames met, those open (outermost first), how many of them a sticky
     /// box being drawn keeps open, and the frame of what is being drawn.
     frames: RefCell<Frames>,
+    /// The frames whose scroll bars are drawn after a layer in them, not after the in-flow contents.
+    late_bars: HashSet<usize>,
+    bars_hidden: bool,
     open_frames: Vec<usize>,
     frame_floor: usize,
     frame: Option<usize>,
@@ -1870,8 +2047,8 @@ impl Painter<'_> {
             id: info.id,
             clip: rect(clip),
             content: Size {
-                width: px(info.content.0 + clip.width - info.clip.width).max(0.0),
-                height: px(info.content.1 + clip.height - info.clip.height).max(0.0),
+                width: clip_extent(info.content.0 + clip.width - info.clip.width),
+                height: clip_extent(info.content.1 + clip.height - info.clip.height),
             },
             offset: Point {
                 x: px(info.offset.0),
@@ -2070,13 +2247,20 @@ impl Painter<'_> {
     /// Makes `clip` and `rounds` the open clip, in the current frame, with room kept for
     /// `more` items after; false, and nothing opened, past the limit.
     fn open_clip(&mut self, clip: Option<LayoutRect>, rounds: [Option<Round>; MAX_ROUNDS + 1], more: usize) -> bool {
-        let push = (self.clip, self.rounds) != (clip, rounds);
         if !self.open_to(self.frame, more + self.clip_cost(clip, rounds)) {
             return false;
         }
-        if push {
+        // Changing frames closes even an identical clip. Reserve its pushes and pops again.
+        if (self.clip, self.rounds) != (clip, rounds) {
+            if self.list.items.len() + self.open + more + self.clip_cost(clip, rounds) > MAX_ITEMS {
+                self.reached(LimitReached::Items);
+                return false;
+            }
             self.close_clip();
-            let square = clip.map(|area| (rect(area), None));
+            let square = clip.map(|area| {
+                let (w, h) = (clip_extent(area.width), clip_extent(area.height));
+                (Rect::new(px(area.x), px(area.y), w, h), None)
+            });
             for (rect, radii) in square
                 .into_iter()
                 .chain(rounds.iter().flatten().map(|r| (r.rect, Some(r.radii))))
@@ -2093,6 +2277,80 @@ impl Painter<'_> {
 
     fn take_space(&mut self, space: &Space) {
         self.round = space.round;
+    }
+
+    /// The one opaque colour behind all of `bounds` in the items before `end`: the last
+    /// opaque rectangle that covers it whole with nothing painted over a part of it since,
+    /// or the canvas. A stacking context is isolated (compositing-1 §3), so only the items
+    /// of the innermost open one count. None where there is no such colour.
+    fn opaque_cover(&self, bounds: LayoutRect, end: usize) -> Option<Color> {
+        if bounds.width <= 0. || bounds.height <= 0. {
+            return None;
+        }
+        let items = &self.list.items[..end.min(self.list.items.len())];
+        let mut open = Vec::new();
+        for (at, item) in items.iter().enumerate() {
+            match item {
+                DisplayItem::PushStackingContext { .. } => open.push(at),
+                DisplayItem::PopStackingContext => drop(open.pop()),
+                _ => {}
+            }
+        }
+        // The outermost one is the root element's, which lies on the canvas.
+        let start = open.last().map_or(0, |at| at + 1);
+        let mut found = match self.list.background.a {
+            _ if open.len() > 1 => None,
+            0 => Some(Color::WHITE),
+            255 => Some(self.list.background),
+            _ => None,
+        };
+        // What a clip or a layer changes is not known as one colour.
+        let mut inside = 0;
+        let mut layers = Vec::new();
+        for item in &items[start..] {
+            match item {
+                DisplayItem::Rect { rect: r, color, radii } => {
+                    let part = intersect(LayoutRect::new(r.x, r.y, r.width, r.height), Some(bounds));
+                    if part == bounds && color.a == 255 && radii.is_none() && inside == 0 {
+                        found = Some(*color);
+                    } else if part.width > 0. && part.height > 0. && color.a > 0 {
+                        found = None;
+                    }
+                }
+                DisplayItem::PushStackingContext { opacity, .. } => {
+                    let layer = i32::from(*opacity < 1.);
+                    layers.push(layer);
+                    inside += layer;
+                }
+                DisplayItem::PopStackingContext => inside -= layers.pop().unwrap_or(0),
+                DisplayItem::PushClip { .. } => inside += 1,
+                DisplayItem::PopClip => inside -= 1,
+                _ => found = None,
+            }
+        }
+        found
+    }
+
+    /// Bakes `mode` into the group's opaque fills: one pass over the box's items.
+    fn blend_items(&mut self, first: usize, mode: MixBlendMode, dst: Color) {
+        if mode.is_normal() || dst.a != 255 {
+            return;
+        }
+        let end = self.list.items.len();
+        for item in &mut self.list.items[first.min(end)..] {
+            match item {
+                DisplayItem::Rect { color, .. } if color.a == 255 => *color = mix_blend(mode, *color, dst),
+                DisplayItem::Text(run) if run.color.a == 255 => run.color = mix_blend(mode, run.color, dst),
+                DisplayItem::Border { colors, .. } => {
+                    for c in [&mut colors.top, &mut colors.right, &mut colors.bottom, &mut colors.left] {
+                        if c.a == 255 {
+                            *c = mix_blend(mode, *c, dst);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Reconstruct a flat backdrop inside the border box before drawing the
@@ -2310,25 +2568,42 @@ impl Painter<'_> {
         let mut layers = Vec::new();
         // The root's overflow applies to the viewport, not its own padding box.
         let inside = if root {
-            space.offset(b.content)
+            let mut inside = space.offset(b.content);
+            if b.is_transform_root() || b.style.contain.any {
+                inside.fixed.by_box = true;
+                inside.fixed.scroll = inside.scroll;
+            }
+            inside
         } else {
             space.inside(b, &self.frames)
         };
-        collect_layers(&b.children, inside, &mut layers, &self.frames, &mut self.shadow_strips);
+        let mut outlines = Vec::new();
+        let mut scrollers = Vec::new();
+        collect_layers(
+            &b.children,
+            inside,
+            &mut layers,
+            &mut outlines,
+            &mut scrollers,
+            &self.frames,
+            &mut self.shadow_strips,
+        );
         // Stable sort preserves tree order within each level, including auto
         // and explicit zero. Negative contexts go above this box's background
         // and below all in-flow descendants.
         layers.sort_by_key(|(inner, _)| stacking_level(inner));
         let split = layers.partition_point(|(inner, _)| stacking_level(inner) < 0);
+        let mut bars = self.bars_over_layers(&scrollers, &layers[split..]);
         self.decorations(b, space, &[]);
         for &(inner, origin) in &layers[..split] {
             self.deferred_box(inner, origin, true);
         }
         self.contents(b, inside);
-        for &(inner, origin) in &layers[split..] {
+        for (at, &(inner, origin)) in layers[split..].iter().enumerate() {
             self.deferred_box(inner, origin, makes_stacking_context(inner));
+            self.bars_after_layer(&mut bars, at);
         }
-        self.overlays(b, space);
+        self.context_overlays(b, space, &outlines);
         self.close_frames(0);
         self.layers -= usize::from(counted);
         if !filters.matrices.is_empty() {
@@ -2346,6 +2621,15 @@ impl Painter<'_> {
             let area = snapped(b.border_box().translate(space.x, space.y));
             self.gradient_mask(g, b.style.color, area, first);
         }
+        // css-backgrounds-4 `background-clip: text` / `border-area` and compositing-1
+        // `mix-blend-mode`: the clipped layer is this box's group, blended with the
+        // backdrop inside the box, not a layer of the window.
+        if !b.style.mix_blend_mode.is_normal() {
+            let bounds = intersect(snapped(b.border_box().translate(space.x, space.y)), space.clip);
+            if let Some(dst) = self.opaque_cover(bounds, first.saturating_sub(1)) {
+                self.blend_items(first, b.style.mix_blend_mode, dst);
+            }
+        }
         self.open -= 1;
         self.list.push(DisplayItem::PopStackingContext);
         self.end_cut(cut);
@@ -2356,7 +2640,7 @@ impl Painter<'_> {
     fn whole(&mut self, b: &BoxFragment, space: Space, following: &[Fragment]) {
         self.decorations(b, space, following);
         self.contents(b, space.inside(b, &self.frames));
-        self.overlays(b, space);
+        self.scroll_bars(b, space);
     }
 
     fn contents(&mut self, b: &BoxFragment, inside: Space) {
@@ -2452,7 +2736,7 @@ impl Painter<'_> {
                         self.replaced(b, inside);
                     }
                     self.inline_content(&b.children, inside);
-                    self.overlays(b, space);
+                    self.scroll_bars(b, space);
                 }
                 Fragment::Line(line) => self.line_contents(&line.children, space.offset(line.rect)),
                 Fragment::Text(t) => self.text_fragment(t, space, None),
@@ -2470,24 +2754,95 @@ impl Painter<'_> {
         }
     }
 
-    /// What is drawn over a box's contents: its scroll bar's thumb and its outline.
-    fn overlays(&mut self, b: &BoxFragment, space: Space) {
-        if let Some(thumb) = &b.scroll_thumb
-            && b.style.visibility == Visibility::Visible
-        {
+    // CSS 2 Appendix E.2 step 10: paint outlines in tree order after
+    // positive layers, within the owning context and with the ancestor
+    // clips captured for each fragment.
+    fn context_overlays(&mut self, b: &BoxFragment, space: Space, outlines: &[(&BoxFragment, Space)]) {
+        self.scroll_bars(b, space);
+        self.outline(b, space);
+        for &(inner, origin) in outlines {
+            self.outline(inner, origin);
+        }
+    }
+
+    /// Those of a context's `scrollers` with some of its `layers` in them, each with the last such
+    /// layer: their bars are drawn right after it, over what they scroll and under what comes later.
+    /// The next to draw is the last of the answer, an inner one before those around it.
+    fn bars_over_layers<'a>(
+        &mut self,
+        scrollers: &[(&'a BoxFragment, Space)],
+        layers: &[(&BoxFragment, Space)],
+    ) -> Vec<(usize, &'a BoxFragment, Space)> {
+        if scrollers.is_empty() {
+            return Vec::new();
+        }
+        let frames = self.frames.borrow();
+        let mut last = HashMap::new();
+        for (at, (_, space)) in layers.iter().enumerate().rev() {
+            let mut frame = space.frame;
+            // the frames around one that a later layer is in are known already
+            while let Some(f) = frame.filter(|f| !last.contains_key(f)) {
+                last.insert(f, at);
+                frame = frames.list[f].parent;
+            }
+        }
+        let frame_of = |b: &BoxFragment| frames.by_id.get(&(b.node?.index() as u32)).copied();
+        let mut bars = Vec::new();
+        for &(b, space) in scrollers {
+            if let Some((f, &at)) = frame_of(b).and_then(|f| Some((f, last.get(&f)?))) {
+                self.late_bars.insert(f);
+                bars.push((at, b, space));
+            }
+        }
+        // a stable sort: the scrollers are in tree order, outer ones first
+        bars.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        bars
+    }
+
+    /// Apart from [`context`](Self::context), which nests as deep as the page and must stay small
+    /// on the stack.
+    fn bars_after_layer(&mut self, bars: &mut Vec<(usize, &BoxFragment, Space)>, layer: usize) {
+        while let Some((_, scroller, origin)) = bars.pop_if(|(last, ..)| *last == layer) {
+            self.draw_scroll_bars(scroller, origin);
+        }
+    }
+
+    /// The bars of a box whose in-flow contents were just drawn, unless they wait for a layer.
+    fn scroll_bars(&mut self, b: &BoxFragment, space: Space) {
+        if b.scrollable_overflow.is_none() {
+            return;
+        }
+        let id = b.node.map(|n| n.index() as u32);
+        let frame = id.and_then(|id| self.frames.borrow().by_id.get(&id).copied());
+        if !frame.is_some_and(|f| self.late_bars.contains(&f)) {
+            self.draw_scroll_bars(b, space);
+        }
+    }
+
+    /// Without `scrollbar-color` only the thumb is drawn, so that what lies under the track is seen.
+    fn draw_scroll_bars(&mut self, b: &BoxFragment, space: Space) {
+        if self.bars_hidden || b.style.visibility != Visibility::Visible {
+            return;
+        }
+        let colors = b.style.scrollbar_color.map(|c| c.map(|c| b.style.resolve_color(c)));
+        for bar in b.scroll_bars().into_iter().flatten() {
             self.frame = space.frame;
             self.take_space(&space);
-            let thumb = thumb.translate(space.x + b.content.x, space.y + b.content.y);
-            self.add(
-                space.clip,
-                DisplayItem::Rect {
-                    rect: rect(snapped(thumb)),
-                    color: Color::rgba(0x76, 0x76, 0x76, 200),
-                    radii: None,
-                },
-            );
+            let parts = match colors {
+                Some([thumb, track]) => [Some((bar.track, color(track))), Some((bar.thumb, color(thumb)))],
+                None => [None, Some((bar.thumb, Color::rgba(0x76, 0x76, 0x76, 200)))],
+            };
+            for (part, color) in parts.into_iter().flatten().filter(|(_, color)| color.a > 0) {
+                self.add(
+                    space.clip,
+                    DisplayItem::Rect {
+                        rect: rect(snapped(part.translate(space.x, space.y))),
+                        color,
+                        radii: None,
+                    },
+                );
+            }
         }
-        self.outline(b, space);
     }
 
     fn outline(&mut self, b: &BoxFragment, space: Space) {
@@ -2654,12 +3009,24 @@ impl Painter<'_> {
             let cells = track_override.or_else(|| track_cells(b));
             let layers = style.background_image.indices();
             let bottom = layers.end - 1;
+            let blending = style
+                .background_image
+                .indices()
+                .any(|i| !style.background_blend_mode.at(i).is_normal());
+            // What the layers so far leave behind the next one: one colour and the area that has it, `None` where
+            // there is no single one. At first nothing is there, in every area.
+            let mut backdrop = Some((Color::rgba(0, 0, 0, 0), BackgroundClip::Box(VisualBox::BorderBox)));
             for i in layers.rev() {
-                let fill = (i == bottom && background.a > 0).then(|| color(background));
-                let image = style.background_image.at(i).is_some();
-                if fill.is_none() && !image {
-                    continue;
+                self.blend_layer = None;
+                let mode = *style.background_blend_mode.at(i);
+                let color_fill = (i == bottom && background.a > 0).then(|| color(background));
+                let area_of = *style.background_clip.at(i);
+                if let Some(ink) = color_fill {
+                    backdrop = (ink.a == 255).then_some((ink, area_of));
                 }
+                let behind = backdrop
+                    .filter(|(_, below)| lies_under(*below, area_of))
+                    .map(|(ink, _)| ink);
                 let local = b
                     .scrollable_overflow
                     .filter(|_| *style.background_attachment.at(i) == BackgroundAttachment::Local);
@@ -2670,6 +3037,29 @@ impl Painter<'_> {
                     })
                 };
                 let origin = layer_area(*style.background_origin.at(i));
+                let has_image =
+                    style.background_image.at(i).is_some() && (!blending || self.layer_paints(style, i, origin));
+                let blend_fill = (blending && has_image)
+                    .then(|| self.uniform_layer_color(style, i))
+                    .flatten()
+                    .and_then(|src| {
+                        if mode.is_normal() {
+                            Some(src)
+                        } else {
+                            Some(mix_blend(mode, src, behind?))
+                        }
+                    });
+                let image = has_image && blend_fill.is_none();
+                if let Some(ink) = blend_fill {
+                    backdrop = Some((ink, area_of));
+                } else if image {
+                    backdrop = None;
+                }
+                if color_fill.is_none() && blend_fill.is_none() && !image {
+                    continue;
+                }
+                let fills = [color_fill, blend_fill];
+                self.blend_layer = behind.filter(|_| image && !mode.is_normal()).map(|ink| (mode, ink));
                 let mut edge = match *style.background_clip.at(i) {
                     BackgroundClip::Box(edge) => edge,
                     BackgroundClip::Text => {
@@ -2687,9 +3077,21 @@ impl Painter<'_> {
                                     Fragment::Line(_) => true,
                                 })
                                 .unwrap_or(following.len());
-                            self.background_text(&following[..end], space, fill, image);
+                            let children = &following[..end];
+                            for ink in fills.into_iter().flatten() {
+                                self.background_text(children, space, Some(ink), None);
+                            }
+                            if image.is_some() {
+                                self.background_text(children, space, None, image);
+                            }
                         } else {
-                            self.background_text(&b.children, space.inside(b, &self.frames), fill, image);
+                            let inside = space.inside(b, &self.frames);
+                            for ink in fills.into_iter().flatten() {
+                                self.background_text(&b.children, inside, Some(ink), None);
+                            }
+                            if image.is_some() {
+                                self.background_text(&b.children, inside, None, image);
+                            }
                         }
                         self.frame = space.frame;
                         self.take_space(&space);
@@ -2708,7 +3110,7 @@ impl Painter<'_> {
                             bottom: stroke(style.border_bottom_style),
                             left: stroke(style.border_left_style),
                         };
-                        if let Some(ink) = fill {
+                        for ink in fills.into_iter().flatten() {
                             self.patterned(
                                 space.clip,
                                 border_box,
@@ -2791,7 +3193,7 @@ impl Painter<'_> {
                             },
                             |painter, clip| {
                                 let cell = snapped(cell.slot);
-                                if let Some(ink) = fill {
+                                for ink in fills.into_iter().flatten() {
                                     let item = DisplayItem::Rect {
                                         rect: rect(cell),
                                         color: ink,
@@ -2799,7 +3201,9 @@ impl Painter<'_> {
                                     };
                                     painter.add(clip, item);
                                 }
-                                painter.background_image(style, i, origin, intersect(cell, clip), None);
+                                if image {
+                                    painter.background_image(style, i, origin, intersect(cell, clip), None);
+                                }
                             },
                         );
                     }
@@ -2807,7 +3211,7 @@ impl Painter<'_> {
                 }
                 if let Some(shape) = border_shape {
                     self.shaped_background(Some((b, shape)), space, |painter, area| {
-                        if let Some(ink) = fill {
+                        for ink in fills.into_iter().flatten() {
                             let item = DisplayItem::Rect {
                                 rect: painted,
                                 color: ink,
@@ -2815,12 +3219,14 @@ impl Painter<'_> {
                             };
                             painter.add(area, item);
                         }
-                        painter.background_image(style, i, origin, intersect(clip, area), None);
+                        if image {
+                            painter.background_image(style, i, origin, intersect(clip, area), None);
+                        }
                     });
                     continue;
                 }
                 let shape = corners.map_or(painted, |r| background_shape(painted, r));
-                if let Some(ink) = fill {
+                for ink in fills.into_iter().flatten() {
                     self.add(
                         if shape == painted {
                             space.clip
@@ -2834,13 +3240,15 @@ impl Painter<'_> {
                         },
                     );
                 }
-                self.background_image(
-                    style,
-                    i,
-                    origin,
-                    intersect(clip, space.clip),
-                    corners.map(|radii| Round { rect: shape, radii }),
-                );
+                if image {
+                    self.background_image(
+                        style,
+                        i,
+                        origin,
+                        intersect(clip, space.clip),
+                        corners.map(|radii| Round { rect: shape, radii }),
+                    );
+                }
             }
         }
         if let Some((border, corners, clip, padding)) = shadow {
@@ -3317,6 +3725,86 @@ impl Painter<'_> {
         self.round = round;
     }
 
+    /// Missing, transparent and empty images leave the backdrop for the next blend intact.
+    fn layer_paints(&self, style: &ComputedValues, i: usize, area: LayoutRect) -> bool {
+        let loaded = |&slot: &usize| self.backgrounds.get(slot).is_some_and(Option::is_some);
+        let gradient = match style.background_image.at(i) {
+            Some(BackgroundSource::Image(slot, _)) if loaded(slot) => None,
+            Some(BackgroundSource::Fallbacks { slots, .. }) if slots.iter().any(loaded) => None,
+            Some(BackgroundSource::Gradient(g) | BackgroundSource::Fallbacks { color: Some(g), .. }) => Some(g),
+            _ => return false,
+        };
+        let mut area = match *style.background_attachment.at(i) {
+            BackgroundAttachment::Fixed if !style.within_transform => self.viewport,
+            _ => area,
+        };
+        if let Some(g) = gradient {
+            if !g
+                .stops
+                .iter()
+                .any(|(c, _)| c.is_some_and(|c| style.resolve_color(c).a > 0))
+            {
+                return false;
+            }
+            area = snapped(area);
+        }
+        let positive = |axis: usize, extent| match *style.background_size.at(i) {
+            BackgroundSize::Explicit(s) => s[axis]
+                .resolve(Some(extent))
+                .map_or(gradient.is_none() || extent > 0., |v| v > 0.),
+            _ => extent > 0.,
+        };
+        positive(0, area.width) && positive(1, area.height)
+    }
+
+    /// One opaque colour for a layer whose image is a single colour (a constant
+    /// gradient, or `image()` colour with no loaded source) and whose tiles fill
+    /// its area, whatever their size: they repeat both ways without a gap.
+    fn uniform_layer_color(&self, style: &ComputedValues, i: usize) -> Option<Color> {
+        let repeat = style.background_repeat.at(i);
+        if [repeat.x, repeat.y]
+            .iter()
+            .any(|mode| !matches!(mode, RepeatMode::Repeat | RepeatMode::Round))
+        {
+            return None;
+        }
+        let g = match style.background_image.at(i) {
+            Some(BackgroundSource::Gradient(g)) => g.as_ref(),
+            Some(BackgroundSource::Fallbacks {
+                color: Some(g), slots, ..
+            }) => {
+                if slots
+                    .iter()
+                    .any(|&slot| self.backgrounds.get(slot).is_some_and(Option::is_some))
+                {
+                    return None;
+                }
+                g.as_ref()
+            }
+            _ => return None,
+        };
+        let mut found = None;
+        for (stop, _) in &g.stops {
+            let Some(stop) = *stop else {
+                continue;
+            };
+            let ink = color(style.resolve_color(stop));
+            match found {
+                None => found = Some(ink),
+                Some(prev) if prev != ink || g.hue == lhtml_css::values::Hue::Longer => return None,
+                _ => {}
+            }
+        }
+        found.filter(|ink| ink.a == 255)
+    }
+
+    fn blended(&self, src: Color) -> Color {
+        match self.blend_layer {
+            Some((mode, dst)) => mix_blend(mode, src, dst),
+            None => src,
+        }
+    }
+
     /// Size and position the image before clipping it to the painting area.
     fn background_image(
         &mut self,
@@ -3329,6 +3817,20 @@ impl Painter<'_> {
         let slot = match style.background_image.at(i) {
             Some(BackgroundSource::Gradient(g)) => return self.gradient(g, (style, i), area, clip, curve, None),
             Some(BackgroundSource::Image(slot, _)) => *slot,
+            Some(BackgroundSource::Fallbacks { slots, color, .. }) => {
+                match slots
+                    .iter()
+                    .find(|slot| self.backgrounds.get(**slot).is_some_and(Option::is_some))
+                {
+                    Some(&slot) => slot,
+                    None => {
+                        if let Some(g) = color {
+                            return self.gradient(g, (style, i), area, clip, curve, None);
+                        }
+                        return;
+                    }
+                }
+            }
             _ => return,
         };
         let Some(Some(image)) = self.backgrounds.get(slot) else {
@@ -3383,6 +3885,18 @@ impl Painter<'_> {
         if columns == 0 || rows == 0 {
             return;
         }
+        // A raster with just one texel on an axis samples identically across
+        // that axis. Stretch it once over adjoining copies, retaining the
+        // original clip and any space between tiles. SVG rasterizes at tile size.
+        let join = |pixels: f32, size: f32, stride: f32, count: usize| {
+            if image.svg.is_none() && image.orientation == 1 && pixels == 1. && stride == size {
+                (count as f32 * size, 1)
+            } else {
+                (size, count)
+            }
+        };
+        let (w, columns) = join(image.width, w, dx, columns);
+        let (h, rows) = join(image.height, h, dy, rows);
         // Reserve a complete layer and both clip operations before looping.
         // A huge box with a tiny tile must never expand into an unbounded list.
         let remaining = MAX_ITEMS
@@ -3437,7 +3951,12 @@ impl Painter<'_> {
             let (x, y) = (inside.x + b.scroll_offset.0, inside.y + b.scroll_offset.1);
             let content = LayoutRect::new(x, y, b.content.width, b.content.height);
             let transparent = b.style.pointer_events == PointerEvents::None;
-            self.recorder.content(node, inside.around(), content, transparent);
+            let mut hit = inside;
+            let (ox, oy) = (x - b.content.x, y - b.content.y);
+            if let Some(round) = overflow_clip_round(b, ox, oy, b.border_box().translate(ox, oy)) {
+                hit.round = hit.round.with(round);
+            }
+            self.recorder.content(node, hit.around(), content, transparent);
         }
         let Some(image) = &b.image else {
             return;
@@ -3536,7 +4055,7 @@ impl Painter<'_> {
         ];
         let width = u64::from(at.width.round().max(1.) as u32) + u64::from(overflow[0] + overflow[2]);
         let height = u64::from(at.height.round().max(1.) as u32) + u64::from(overflow[1] + overflow[3]);
-        if width * height > MAX_SVG_RASTER_PIXELS || width.max(height) > 32767 {
+        if width.max(height) > 32767 || width * height > MAX_SVG_RASTER_PIXELS {
             return [0; 4];
         }
         overflow
@@ -3982,7 +4501,9 @@ impl Painter<'_> {
                 let last = t.glyphs.get(end).map_or(t.text.len(), |g| g.cluster as usize);
                 let monotonic = glyphs.windows(2).all(|w| w[0].cluster <= w[1].cluster);
                 let (text, base) = match t.text.get(first..last) {
-                    Some(slice) if monotonic && first <= last => (slice.to_string(), first as u32),
+                    Some(slice) if monotonic && glyphs.last().is_none_or(|g| g.cluster as usize <= last) => {
+                        (slice.to_string(), first as u32)
+                    }
                     _ => (t.text.clone(), 0),
                 };
                 self.glyphs += glyphs.len();

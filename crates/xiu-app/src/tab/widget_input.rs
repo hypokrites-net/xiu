@@ -75,6 +75,7 @@ impl Surfaces {
             tabs: Some(xiu_render::TabBars {
                 tabs: &labels,
                 active: self.marked(look.shown),
+                news: self.news,
                 address: prompt.as_deref(),
                 suggestions: suggestions.as_deref().unwrap_or_default(),
                 chosen: self.address.as_ref().and_then(address::Address::chosen),
@@ -94,6 +95,8 @@ impl Surfaces {
                 .or_else(|| tab.and_then(Tab::status))
                 .or(hover)
                 .or(look.tip),
+            frames: self.frames.as_ref().map(|frames| frames.text()),
+            version: Some(xiu_command::VERSION),
             sign: self.sign.as_ref().map(|(sign, _)| sign.as_str()),
             flash: flash_at.is_some_and(|now| tab.is_some_and(|t| t.flashing(now))),
         };
@@ -122,9 +125,11 @@ impl Surfaces {
         let text = match stop {
             Stop::Tab(CONSOLE) => {
                 let state = self.tabs.console_info().state;
-                format!("Console  ·  {state}  ·  Ctrl+Alt+Home")
+                let news = if self.news { "  ·  new output" } else { "" };
+                format!("Console  ·  {state}{news}  ·  Ctrl+Alt+Home")
             }
             Stop::Tab(id) => self.tab_lines(id)?.join("  ·  "),
+            Stop::Plugin(at) => self.plugin_hint(at)?,
             _ => "New tab  ·  Ctrl+Shift+T".into(),
         };
         Some((stop, text))

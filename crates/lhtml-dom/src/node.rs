@@ -162,9 +162,13 @@ impl Element {
         if attrs.is_empty() {
             return;
         }
-        let mut seen: std::collections::HashSet<_> = self.attrs.iter().map(|a| &a.name).collect();
+        // The prefix does not tell two attributes apart.
+        fn name(attr: &Attribute) -> (&Option<Namespace>, &str) {
+            (&attr.name.ns, &attr.name.local)
+        }
+        let mut seen: std::collections::HashSet<_> = self.attrs.iter().map(name).collect();
         // Decide before moving the attributes so the index can borrow all names.
-        let keep: Vec<_> = attrs.iter().map(|a| seen.insert(&a.name)).collect();
+        let keep: Vec<_> = attrs.iter().map(|a| seen.insert(name(a))).collect();
         let mut keep = keep.into_iter();
         attrs.retain(|_| keep.next().unwrap());
     }

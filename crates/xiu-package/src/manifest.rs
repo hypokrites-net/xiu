@@ -8,7 +8,7 @@ use crate::notices::{Source, notices};
 use crate::pins::{Pin, pins, workspace_version};
 use crate::texts::{RUST_COMMIT, RUST_VERSION};
 use crate::version::Version;
-use crate::{Refused, Result, pe};
+use crate::{Refused, Result, pe, product};
 
 /// The manifest's and the notices' names in a flat folder: finished binaries side by side, and Windows' package.
 pub const FLAT: Place = Place {
@@ -84,7 +84,7 @@ impl Mode {
     pub fn programs(self, system: System) -> &'static [&'static str] {
         match (self, system) {
             (Self::Desktop, System::Linux) => &["liminal-xiu", "xiu"],
-            (Self::Desktop, System::Windows) => &["liminal-xiu", "xiu", "xiu-package"],
+            (Self::Desktop, System::Windows) => product::PROGRAMS,
         }
     }
 }
@@ -137,7 +137,7 @@ impl Manifest {
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Self {
             format: 1,
-            product: "liminal-xiu".into(),
+            product: product::ID.into(),
             version: version.to_string(),
             cargo_version: version.cargo(),
             system,
@@ -163,8 +163,11 @@ impl Manifest {
         let found: Self =
             serde_json::from_slice(bytes).map_err(|e| Refused::one(format!("manifest: {e}")))?;
         let mut why = Vec::new();
-        if found.format != 1 || found.product != "liminal-xiu" {
-            return Err(Refused::one("manifest: not one of Liminal Xiu in format 1"));
+        if found.format != 1 || found.product != product::ID {
+            return Err(Refused::one(format!(
+                "manifest: not one of {} in format 1",
+                product::NAME
+            )));
         }
         if found.version()?.cargo() != found.cargo_version {
             why.push(format!(
@@ -236,7 +239,7 @@ pub fn program_file(program: &str, system: System) -> String {
 }
 
 /// The commit of the Rust that built a program: the paths of its standard library begin with `/rustc/COMMIT/`.
-fn rust_commit(program: &[u8]) -> Option<&str> {
+pub(crate) fn rust_commit(program: &[u8]) -> Option<&str> {
     const MARK: &[u8] = b"/rustc/";
     let paths = program.windows(MARK.len()).enumerate();
     paths.filter(|(_, w)| *w == MARK).find_map(|(at, _)| {
@@ -247,7 +250,7 @@ fn rust_commit(program: &[u8]) -> Option<&str> {
 }
 
 /// Whether a file starts as a 64-bit x86 program of the system does (ELF, or PE).
-fn is_program(bytes: &[u8], system: System) -> bool {
+pub(crate) fn is_program(bytes: &[u8], system: System) -> bool {
     match system {
         System::Linux => {
             bytes.starts_with(b"\x7fELF\x02\x01") && bytes.get(18..20) == Some(&[0x3e, 0])
@@ -391,7 +394,7 @@ pub(crate) mod tests {
     }
 
     fn run(folder: &mut Fake, version: &str, mode: Mode) -> Result<Manifest> {
-        run_with(folder, version, mode, "1.0.0")
+        run_with(folder, version, mode, "1.2.0")
     }
 
     fn run_with(folder: &mut Fake, version: &str, mode: Mode, cargo: &str) -> Result<Manifest> {
@@ -422,16 +425,16 @@ pub(crate) mod tests {
 
     #[test]
     fn the_same_input_gives_the_same_bytes() {
-        let mut first = made("1.0.0.7");
+        let mut first = made("1.2.0.7");
         let bytes = first.read("manifest.json").unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(text.starts_with(
-            "{\n  \"format\": 1,\n  \"product\": \"liminal-xiu\",\n  \"version\": \"1.0.0.7\",\n  \
-             \"cargo_version\": \"1.0.0\",\n  \"system\": \"linux-x86_64\",\n  \"mode\": \"desktop\",\n"
+            "{\n  \"format\": 1,\n  \"product\": \"liminal-xiu\",\n  \"version\": \"1.2.0.7\",\n  \
+             \"cargo_version\": \"1.2.0\",\n  \"system\": \"linux-x86_64\",\n  \"mode\": \"desktop\",\n"
         ), "{text}");
         assert!(text.ends_with("}\n") && !text.contains('\r'));
         // again in the same folder, and in one whose files were made in another order
-        run(&mut first, "1.0.0.7", Mode::Desktop).unwrap();
+        run(&mut first, "1.2.0.7", Mode::Desktop).unwrap();
         assert_eq!(first.read("manifest.json").unwrap(), bytes);
         let mut second = Fake::default();
         for name in ["xiu", "liminal-xiu"] {
@@ -439,7 +442,7 @@ pub(crate) mod tests {
                 .create(name, &first.read(name).unwrap(), true)
                 .unwrap();
         }
-        run(&mut second, "1.0.0.7", Mode::Desktop).unwrap();
+        run(&mut second, "1.2.0.7", Mode::Desktop).unwrap();
         assert_eq!(second.read("manifest.json").unwrap(), bytes);
         assert_eq!(
             second.read("NOTICES.txt").unwrap(),
@@ -450,7 +453,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_folder_has_the_programs_of_a_release_and_nothing_else() {
-        let why = |folder: &mut Fake, mode| run(folder, "1.0.0.7", mode).unwrap_err().to_string();
+        let why = |folder: &mut Fake, mode| run(folder, "1.2.0.7", mode).unwrap_err().to_string();
         let mut desktop = binaries(System::Linux, Mode::Desktop, "");
         let xiu = desktop.read("xiu").unwrap();
         desktop.remove_file("xiu").unwrap();
@@ -462,7 +465,7 @@ pub(crate) mod tests {
         );
         desktop.remove_file("other").unwrap();
         assert_eq!(
-            run(&mut desktop, "1.0.0.7", Mode::Desktop)
+            run(&mut desktop, "1.2.0.7", Mode::Desktop)
                 .unwrap()
                 .files
                 .len(),
@@ -492,10 +495,10 @@ pub(crate) mod tests {
             folder.create("xiu.exe", bytes, true).unwrap();
             let metadata = sample().to_string();
             let build = Build {
-                version: Version::parse("1.0.0.7").unwrap(),
+                version: Version::parse("1.2.0.7").unwrap(),
                 system: System::Windows,
                 mode: Mode::Desktop,
-                cargo_toml: "[workspace.package]\nversion = \"1.0.0\"\n",
+                cargo_toml: "[workspace.package]\nversion = \"1.2.0\"\n",
                 source: Source {
                     metadata: &metadata,
                     locked: &sample_lock(),
@@ -533,7 +536,7 @@ pub(crate) mod tests {
             program.extend(with(commit));
             folder.remove_file("xiu").unwrap();
             folder.create("xiu", &program, true).unwrap();
-            let made = run(&mut folder, "1.0.0.7", Mode::Desktop);
+            let made = run(&mut folder, "1.2.0.7", Mode::Desktop);
             assert_eq!(made.is_ok(), good, "{commit}");
             if let Err(why) = made {
                 assert!(
@@ -548,17 +551,17 @@ pub(crate) mod tests {
     #[test]
     fn the_build_is_made_from_its_cargo_version() {
         let mut folder = binaries(System::Linux, Mode::Desktop, "");
-        let error = run_with(&mut folder, "1.0.0.7", Mode::Desktop, "0.23.6")
+        let error = run_with(&mut folder, "1.2.0.7", Mode::Desktop, "0.23.6")
             .unwrap_err()
             .to_string();
-        assert_eq!(error, "Cargo.toml is 0.23.6: the build 1.0.0.7 needs 1.0.0");
-        let error = run_with(&mut folder, "1.0.0.7", Mode::Desktop, "1.0.0-alpha")
+        assert_eq!(error, "Cargo.toml is 0.23.6: the build 1.2.0.7 needs 1.2.0");
+        let error = run_with(&mut folder, "1.2.0.7", Mode::Desktop, "1.2.0-alpha")
             .unwrap_err()
             .to_string();
         let want =
-            "Cargo.toml is 1.0.0-alpha, which is not a release: the build 1.0.0.7 needs 1.0.0";
+            "Cargo.toml is 1.2.0-alpha, which is not a release: the build 1.2.0.7 needs 1.2.0";
         assert_eq!(error, want);
-        let error = run(&mut folder, "1.0.1.7", Mode::Desktop)
+        let error = run(&mut folder, "1.2.1.7", Mode::Desktop)
             .unwrap_err()
             .to_string();
         assert!(error.contains("odd SUB"));
@@ -566,16 +569,16 @@ pub(crate) mod tests {
 
     #[test]
     fn a_changed_manifest_is_refused() {
-        let good = String::from_utf8(made("1.0.0.7").read("manifest.json").unwrap()).unwrap();
+        let good = String::from_utf8(made("1.2.0.7").read("manifest.json").unwrap()).unwrap();
         let read = |text: &str| Manifest::read(text.as_bytes(), &FLAT);
         read(&good).unwrap();
         let hash = good.split("\"sha256\": \"").nth(1).unwrap()[..64].to_owned();
         for (from, to, why) in [
             ("\"format\": 1", "\"format\": 2", "format 1"),
-            ("\"1.0.0.7\"", "\"1.0.1.7\"", "odd SUB"),
+            ("\"1.2.0.7\"", "\"1.2.1.7\"", "odd SUB"),
             (
-                "\"cargo_version\": \"1.0.0\"",
-                "\"cargo_version\": \"1.0.2\"",
+                "\"cargo_version\": \"1.2.0\"",
+                "\"cargo_version\": \"1.2.2\"",
                 "not Cargo's",
             ),
             ("  \"format\"", " \"format\"", "not in the form"),

@@ -134,6 +134,34 @@ pub fn compose(
     }
 }
 
+/// The mode that a surface is configured with first, `default` wherever that decides nothing. On Windows a graphics
+/// driver can keep a surface to the kind it had first: one that began solid no longer offers any other mode, though it
+/// did before. So it begins with the one that a see-through window needs, and a solid window has all of its alpha.
+pub(crate) fn at_start(
+    offered: &[wgpu::CompositeAlphaMode],
+    default: wgpu::CompositeAlphaMode,
+    windows: bool,
+) -> wgpu::CompositeAlphaMode {
+    let named = wgpu::CompositeAlphaMode::PreMultiplied;
+    if windows && offered.contains(&named) {
+        named
+    } else {
+        default
+    }
+}
+
+/// `mode` while the surface offers it, else the one that every surface has: to ask for another is an error.
+pub(crate) fn still_offered(
+    offered: &[wgpu::CompositeAlphaMode],
+    mode: wgpu::CompositeAlphaMode,
+) -> wgpu::CompositeAlphaMode {
+    if offered.contains(&mode) {
+        mode
+    } else {
+        wgpu::CompositeAlphaMode::Auto
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +187,39 @@ mod tests {
         assert!(Glass::new(50, false, true).unwrap().open());
         assert!(!Glass::FULL.open());
         assert_eq!(Glass::FULL.share(), 1.0);
+    }
+
+    /// Why: a driver took back the mode of a window that had begun solid, and asking for it ended Xiu.
+    #[test]
+    fn a_window_begins_with_the_mode_it_may_need_and_asks_for_none_that_is_gone() {
+        use wgpu::CompositeAlphaMode::Auto;
+        assert_eq!(
+            at_start(&[Opaque, PreMultiplied], Auto, true),
+            PreMultiplied
+        );
+        assert_eq!(at_start(&[Opaque], Auto, true), Auto);
+        // Elsewhere a surface keeps what it offers, and a solid window stays as it always was.
+        assert_eq!(at_start(&[Opaque, PreMultiplied], Auto, false), Auto);
+        assert_eq!(
+            still_offered(&[Opaque, PreMultiplied], PreMultiplied),
+            PreMultiplied
+        );
+        assert_eq!(still_offered(&[Opaque], PreMultiplied), Auto);
+        assert_eq!(still_offered(&[Opaque], Auto), Auto);
+    }
+
+    /// No window in tests: these are the places where the surface is configured, kept as they are written.
+    #[test]
+    fn the_surface_is_configured_with_these_modes_alone() {
+        let source: String = include_str!("lib.rs").split_whitespace().collect();
+        let (source, _) = source.split_once("#[cfg(test)]modtests{").unwrap();
+        let first = "config.alpha_mode=glass::at_start(&offered.alpha_modes,config.alpha_mode,cfg!(windows));\
+                     surface.configure(device,&config);";
+        let again = "self.alpha_modes=self.surface.get_capabilities(&self.offers).alpha_modes;\
+                     self.config.alpha_mode=glass::still_offered(&self.alpha_modes,self.config.alpha_mode);\
+                     self.errors.step();self.surface.configure(&self.device,&self.config);";
+        assert!(source.contains(first) && source.contains(again));
+        assert_eq!(source.matches("surface.configure(").count(), 2);
     }
 
     #[test]

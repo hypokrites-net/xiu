@@ -101,6 +101,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return;
         };
         let mut menu = menu::tab_menu(id, lines);
+        let telnet = self.surfaces.get_mut(id).and_then(|tab| tab.telnet_menu());
+        // Before the row for a new tab, which is not about this one.
+        let at = menu.items.len().min(2);
+        let slot = self.surfaces.tabs.by_id_mut(id);
+        let files = slot.and_then(|slot| slot.files_menu());
+        menu.items.splice(at..at, telnet.into_iter().chain(files));
         menu.above = self
             .shell
             .as_ref()
@@ -126,9 +132,16 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.pointer.focus = controls::Focus::default();
         match choice {
             Action::Root => self.choose(ROOT),
-            Action::NewTab => self.ask_address(),
+            Action::NewTab => self.new_tab(true, &tabs::Launchers::native()),
             Action::RenameTab => self.ask_name(id),
             Action::CloseTab => self.close_child(id),
+            Action::Telnet(ask) => {
+                let now = self.started.elapsed().as_millis() as u64;
+                if let Some(tab) = self.surfaces.get_mut(id) {
+                    tab.telnet_ask(now, ask);
+                }
+            }
+            Action::FilesThere => self.open_files_there(id, &tabs::Launchers::native()),
             _ => {}
         }
     }
@@ -152,6 +165,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             tab.osc52(),
             self.window_menu(),
         );
+        // Before the row that leads to the window's menu.
+        let last = menu.items.len() - 1;
+        let files = self.surfaces.tabs.current().and_then(|s| s.files_menu());
+        let own = tab.telnet_menu().into_iter().chain(files);
+        menu.items.splice(last..last, own);
+        menu::mark_frames(&mut menu.items, self.surfaces.frames.is_some());
         menu.at = Some((at.0 as u32, at.1 as u32));
         if exclusive && let Some(row) = menu.items.iter_mut().find(|i| i.action == Action::Find) {
             row.enabled = Err("keyboard in use");
@@ -173,7 +192,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.keyboard.page.open_keyboard();
                 self.transfer_owner();
             }
-            NewTab => self.ask_address(),
+            NewTab => self.new_tab(true, &tabs::Launchers::native()),
             Terminal(n, action) => {
                 if let Err(reason) = self.terminal_command(now, n, action) {
                     self.surfaces.message = Some(reason.into());
@@ -330,6 +349,11 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             }
             Action::ToggleTimes => self.set_times(self.surfaces.times.is_none()),
             Action::ToggleClipboard if tab.accepts_input() => tab.toggle_osc52(),
+            Action::Telnet(ask) => tab.telnet_ask(now, ask),
+            Action::FilesThere => {
+                let id = tab.id;
+                self.open_files_there(id, &tabs::Launchers::native());
+            }
             _ => {}
         }
     }

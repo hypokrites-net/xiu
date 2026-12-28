@@ -177,7 +177,7 @@ impl TreeBuilder {
                     || end == "table"
                     || (self.mode == InCell && (SECTIONS.contains(&end) || end == "tr"))
                 {
-                    if !end.is_empty() && !self.in_scope(&[end], Boundary::Table) {
+                    if self.mode == InCell && !end.is_empty() && !self.in_scope(&[end], Boundary::Table) {
                         self.error("table end tag outside table scope");
                         return Step::Done;
                     }

@@ -525,23 +525,25 @@ pub fn ico() -> Vec<u8> {
     out
 }
 
+/// Adds one resource to a compiled resource file.
+pub fn put(out: &mut Vec<u8>, kind: u16, number: u16, data: &[u8]) {
+    out.extend((data.len() as u32).to_le_bytes());
+    // the length of this header
+    out.extend(32u32.to_le_bytes());
+    for value in [0xffff, kind, 0xffff, number] {
+        out.extend(value.to_le_bytes());
+    }
+    // no version, no flags, for every language
+    out.extend([0; 16]);
+    out.extend(data);
+    out.resize(out.len().next_multiple_of(4), 0);
+}
+
 /// The same as a compiled resource file, which Microsoft's linker puts into a program. Windows shows the icon with
 /// the lowest number for a program, and this is number 1.
 pub fn resource() -> Vec<u8> {
     const ICON: u16 = 3;
     const ICONS: u16 = 14;
-    fn put(out: &mut Vec<u8>, kind: u16, number: u16, data: &[u8]) {
-        out.extend((data.len() as u32).to_le_bytes());
-        // the length of this header
-        out.extend(32u32.to_le_bytes());
-        for value in [0xffff, kind, 0xffff, number] {
-            out.extend(value.to_le_bytes());
-        }
-        // no version, no flags, for every language
-        out.extend([0; 16]);
-        out.extend(data);
-        out.resize(out.len().next_multiple_of(4), 0);
-    }
     let images = images();
     let mut out = Vec::new();
     // an empty one says that numbers have 32 bits here

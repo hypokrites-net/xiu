@@ -7,7 +7,7 @@ use lhtml_css::properties::{
 
 mod subgrid;
 mod tracks;
-use subgrid::{Across, ParentAxis};
+use subgrid::{Across, ColumnBaselineProbe, ParentAxis};
 use tracks::{Axis, Breadth, Contribution, Track, TrackSizing};
 
 // CSS Grid §6.2. Normal stretches ordinary items, but preserves
@@ -23,16 +23,16 @@ fn stretches_inline(item: &crate::box_tree::LayoutBox, alignment: A) -> bool {
     stretches(item, alignment) || (alignment == A::Normal && !matches!(item.kind, BoxKind::Replaced(_)))
 }
 
-fn percentage_max(max: ComputedLengthOrNone) -> bool {
-    matches!(max, ComputedLengthOrNone::Length(length) if !matches!(length, ComputedLength::Px(_)))
-}
-
-fn percentage_size(size: ComputedLengthOrAuto) -> bool {
-    matches!(size, ComputedLengthOrAuto::Length(length) if !matches!(length, ComputedLength::Px(_)))
-}
-
 fn percentage_height(t: &ComputedValues) -> bool {
     percentage_size(t.height) || percentage_size(t.min_height) || percentage_max(t.max_height)
+}
+
+pub(super) fn lane_tolerance_uses_containing_height(style: &ComputedValues) -> bool {
+    style.writing_mode == WritingMode::HorizontalTb
+        && style.grid_flow.lanes
+        && style.grid_flow.column
+        && matches!(style.fit_tolerance, FitTolerance::Length(length) if !matches!(length, ComputedLength::Px(_)))
+        && percentage_height(style)
 }
 
 /// An item's minimum contribution (css-grid-2 §12.5): its outer size if that is definite, or
@@ -121,6 +121,7 @@ pub(super) struct Subgrid {
     columns: Option<Inherited>,
     rows: Option<Inherited>,
     row_contributions: Vec<(Slot, f32, f32)>,
+    column_baselines: RowBaselines,
     // Baseline distances in local row coordinates: the parent's on the way in, those of the
     // subgrid's own items on the way out.
     row_baselines: Vec<(usize, bool, f32)>,
@@ -132,6 +133,7 @@ impl BaselineGroup {
             axis: BaselineAxis::Row,
             line,
             reversed: last,
+            orthogonal_row: false,
         }
     }
 }
@@ -483,9 +485,9 @@ struct Item {
     row: Slot,
     fragment: Option<BoxFragment>,
     needs_height: bool,
-    /// The inline alignment of an item whose height, once its row is known, gives it its width
-    /// through a ratio.
+    /// Inline alignment to reapply when resolving the item's width against its final row.
     transfers: Option<A>,
+    shared_orthogonal_baseline: bool,
     last_content_baseline: bool,
     column_content_offset: f32,
     /// Whether the item is a subgrid in the columns and in the rows of the grid.
@@ -516,21 +518,25 @@ struct BaselineGroup {
     axis: BaselineAxis,
     line: usize,
     reversed: bool,
+    orthogonal_row: bool,
 }
 
 #[derive(Clone, Copy)]
 struct SharedBaseline {
     distance: f32,
     anchored: bool,
+    members: usize,
 }
 
 fn add_baseline(groups: &mut HashMap<BaselineGroup, SharedBaseline>, key: BaselineGroup, distance: f32, anchor: bool) {
     let group = groups.entry(key).or_insert(SharedBaseline {
         distance,
         anchored: anchor,
+        members: 0,
     });
     group.distance = group.distance.max(distance);
     group.anchored |= anchor;
+    group.members += 1;
 }
 
 // Distances are measured from the margin edge facing the shared track edge.
@@ -623,18 +629,47 @@ fn item_baseline(
     } else {
         slot.range().start
     };
-    Some((BaselineGroup { axis, line, reversed }, distance))
+    // CSS Align 3 §9.2: keep a synthesized row baseline whose self edge
+    // faces the other way separate until its compatible peers are known.
+    let orthogonal_row =
+        axes.vertical() && axis == BaselineAxis::Row && !parallel && (t.direction == Direction::Rtl) != axes.reversed();
+    Some((
+        BaselineGroup {
+            axis,
+            line,
+            reversed,
+            orthogonal_row,
+        },
+        distance,
+    ))
 }
 
 // CSS Align 3 §9 and Grid 2 §11: content alignment adds padding on
 // the shared side. Normal grid alignment acts as stretch for ordinary
 // items, so measure their contents before filling the remaining space.
-fn content_baseline(align: A, content: A) -> Option<A> {
+fn content_baseline(item: &crate::LayoutBox, align: A, track_reversed: bool) -> Option<A> {
+    let style = &item.style;
+    let content = style.align_content;
+    if !matches!(content, A::Baseline | A::LastBaseline)
+        || matches!(item.kind, BoxKind::Replaced(_))
+        || uses_flex_layout(style) && !style.flex_direction.row()
+    {
+        return None;
+    }
+    // A track-relative edge must coincide with the item's own edge.
+    let opposite = GridAxes(style.writing_mode).reversed() != track_reversed;
     match (align, content) {
-        (A::SelfStart | A::Start, A::Baseline) | (A::SelfEnd | A::End, A::LastBaseline) => Some(content),
-        (A::Normal | A::Stretch, A::Baseline | A::LastBaseline) => Some(content),
+        (A::SelfStart, A::Baseline) | (A::SelfEnd, A::LastBaseline) | (A::Normal | A::Stretch, _) => Some(content),
+        (A::Start | A::End, _) if (align == A::End) ^ opposite == (content == A::LastBaseline) => Some(content),
         _ => None,
     }
+}
+
+// CSS Align 3 §§5.4, 9.2: coordinated last-baseline participants
+// already share their end margin edge, even if none stretches. First
+// baselines still require a self-aligned or stretching member.
+fn anchors_baseline(align: A, baseline: A, stretch: bool) -> bool {
+    align == baseline || baseline == A::LastBaseline || stretch
 }
 
 // Children stay in physical coordinates while the grid works in track
@@ -941,8 +976,7 @@ fn relative_track(track: &GridTrack) -> bool {
 }
 
 pub(super) fn lane_repeat_transfers_min_height(style: &ComputedValues) -> bool {
-    style.grid_flow.lanes
-        && !style.grid_flow.column
+    (!style.grid_flow.lanes || !style.grid_flow.column)
         && style.grid_columns.auto_repeat.is_some()
         && style.aspect_ratio.is_some()
         && style.writing_mode == WritingMode::HorizontalTb
@@ -1077,6 +1111,21 @@ impl LaneContributions {
 }
 
 impl Axis {
+    // Reversed placement starts scrolling at the last track. Only the
+    // overflowing part moves before the origin. Line numbers never move.
+    fn reverse_overflow(&mut self, alignment: A) {
+        if matches!(alignment, A::Normal | A::Stretch | A::FlexStart)
+            && let (Some(basis), Some(&last), Some(&size)) = (self.basis, self.offsets.last(), self.sizes.last())
+        {
+            let shift = basis - (last + size);
+            if shift < 0. {
+                for offset in &mut self.offsets {
+                    *offset += shift;
+                }
+            }
+        }
+    }
+
     fn slice(&self, lines: Lines, slot: Slot, reverse: bool, gap: Option<f32>, edges: (f32, f32)) -> Inherited {
         let gap = gap.unwrap_or(self.gap);
         // Centre each new gutter on the parent gutter. Outer edges
@@ -1096,6 +1145,18 @@ impl Axis {
             });
         }
         Inherited { lines, tracks, gap }
+    }
+}
+
+// Both placement and the scroll origin follow the same logical axes.
+pub(crate) fn reversed_axes(style: &ComputedValues) -> (bool, bool) {
+    let d = style.grid_lanes_direction;
+    if !style.grid_flow.lanes {
+        (false, false)
+    } else if style.grid_flow.column {
+        (d.fill_reverse, d.track_reverse)
+    } else {
+        (d.track_reverse, d.fill_reverse)
     }
 }
 
@@ -1401,7 +1462,7 @@ impl Layout<'_> {
             };
             let orthogonal = GridAxes(t.writing_mode).vertical() != axes.vertical();
             let justify = if orthogonal && !s.grid_flow.lanes {
-                content_baseline(self_align, t.align_content).unwrap_or(self_align)
+                content_baseline(child, self_align, s.direction == Direction::Rtl).unwrap_or(self_align)
             } else {
                 self_align
             };
@@ -1434,10 +1495,13 @@ impl Layout<'_> {
                 && (!axes.vertical() && !matches!(t.writing_mode, WritingMode::VerticalLr | WritingMode::VerticalRl)
                     || !matches!(child.kind, BoxKind::Block | BoxKind::InlineBlock)
                     || !matches!(t.display, Display::Block | Display::FlowRoot | Display::InlineBlock)
-                    || !child
-                        .children
-                        .iter()
-                        .all(|&id| matches!(self.tree.get(id).kind, BoxKind::Text(_) | BoxKind::LineBreak))
+                    // A definite row also fixes the available inline size
+                    // of nested atomic inlines in an orthogonal column.
+                    || !child.children.iter().all(|&id| match self.tree.get(id).kind {
+                        BoxKind::Text(_) | BoxKind::LineBreak => true,
+                        BoxKind::InlineBlock => orthogonal && !axes.vertical() && height.is_some(),
+                        _ => false,
+                    })
                     || t.aspect_ratio.is_some()
                     || [t.width, t.min_width, t.margin_top, t.margin_bottom]
                         .into_iter()
@@ -1458,19 +1522,29 @@ impl Layout<'_> {
                 let width = self.grid_item_intrinsic_inline(i.id, height, align, axes).1;
                 self.grid_item(i.id, ContainingBlock { width, height }, None, None, axes)
             } else if orthogonal {
-                let extras = p.vertical() + b.vertical() + m.vertical();
-                let inline = specified.unwrap_or_else(|| {
-                    if let Some(height) = height {
-                        let available = (height - extras).max(0.);
-                        if stretches(child, align) && !t.margin_top.is_auto() && !t.margin_bottom.is_auto() {
-                            return available;
+                // CSS Grid 3 §6.2 and CSS Sizing 3 §5.1: measure the
+                // grid-axis baseline at the item's used size. A vertical
+                // item's intrinsic height is its own inline-size keyword.
+                let inline = if matches!(t.height, ComputedLengthOrAuto::Intrinsic(_))
+                    || matches!(t.min_height, ComputedLengthOrAuto::Intrinsic(_))
+                    || matches!(t.max_height, ComputedLengthOrNone::Intrinsic(_))
+                {
+                    None
+                } else {
+                    let extras = p.vertical() + b.vertical() + m.vertical();
+                    let inline = specified.unwrap_or_else(|| {
+                        if let Some(height) = height {
+                            let available = (height - extras).max(0.);
+                            if stretches(child, align) && !t.margin_top.is_auto() && !t.margin_bottom.is_auto() {
+                                return available;
+                            }
+                            let (min, max) = self.vertical_intrinsic_inline(i.id);
+                            return clamp(available, (min - extras).max(0.), (max - extras).max(0.));
                         }
-                        let (min, max) = self.vertical_intrinsic_inline(i.id);
-                        return clamp(available, (min - extras).max(0.), (max - extras).max(0.));
-                    }
-                    (self.vertical_intrinsic_inline(i.id).1 - extras).max(0.)
-                });
-                let inline = clamp(inline, min, max);
+                        (self.vertical_intrinsic_inline(i.id).1 - extras).max(0.)
+                    });
+                    Some(clamp(inline, min, max))
+                };
                 self.vertical_box(
                     i.id,
                     ContainingBlock { width: 0., height },
@@ -1478,7 +1552,7 @@ impl Layout<'_> {
                         margin_basis: 0.,
                         block_basis: None,
                         width: None,
-                        height: Some(inline),
+                        height: inline,
                     },
                 )
             } else {
@@ -1503,7 +1577,6 @@ impl Layout<'_> {
                     scrollable_overflow: None,
                     scroll_offset: (0., 0.),
                     scroll_origin: (0., 0.),
-                    scroll_thumb: None,
                     border_gap: None,
                     flex_baselines: [None; 2],
                 }
@@ -1521,7 +1594,7 @@ impl Layout<'_> {
                         &mut groups,
                         key,
                         distance,
-                        justify == self_align || stretches_inline(child, self_align),
+                        anchors_baseline(self_align, justify, stretches_inline(child, self_align)),
                     );
                 }
             }
@@ -1578,8 +1651,8 @@ impl Layout<'_> {
         if lane_repeat_transfers_min_height(style)
             && let Some(min) = transferred_minimum(style, height_basis, p, e)
         {
-            // A minimum uses the smallest repeat count that meets it.
-            // The resulting track sum contributes to the shrink-to-fit width.
+            // CSS Sizing 4 §4.4 transfers the block minimum through the ratio.
+            // CSS Grid 2 §7.2.3.2 then uses the smallest repeat count that meets it.
             across.min = across.min.max(min);
         }
         let down = AxisSpace::new(style, true, height, p.vertical() + e.vertical());
@@ -1723,7 +1796,12 @@ impl Layout<'_> {
         let s = &logical;
         let (p, e) = self.grid_edges(id, 0., axes);
         let edges = p.vertical() + e.vertical();
-        let (height, lower, upper) = block_heights(s, None, edges);
+        let containing_height = if axes.vertical() {
+            None
+        } else {
+            self.intrinsic_row_heights.get(&id).copied().flatten()
+        };
+        let (height, lower, upper) = block_heights(s, containing_height, edges);
         let height = height.map(|height| clamp(height, lower, upper));
         let down = AxisSpace::new(s, true, height, edges);
         let template = self.repeat_template(b, down, 0., true);
@@ -1754,7 +1832,17 @@ impl Layout<'_> {
         let tolerance = match s.fit_tolerance {
             FitTolerance::Normal => s.font_size,
             FitTolerance::Infinite => f32::INFINITY,
-            FitTolerance::Length(length) => length.resolve(height).max(0.),
+            FitTolerance::Length(length) => {
+                // CSS Grid 3 §4.2: percentages use the grid-axis content
+                // size. During shrink-to-fit, fixed rows can establish this
+                // size even when the preferred block size is auto.
+                let all = Slot {
+                    start: Some(0),
+                    span: placement.rows,
+                };
+                let basis = height.or_else(|| y.fixed_extent(all).map(|size| clamp(size, lower, upper)));
+                length.resolve(basis).max(0.)
+            }
         };
         let gap = s.column_gap.resolve(None).unwrap_or_default();
         let mut stacks = [(); 2].map(|()| (vec![0f32; placement.rows], 0, 0f32));
@@ -2060,6 +2148,7 @@ impl Layout<'_> {
                 fragment,
                 needs_height: false,
                 transfers: None,
+                shared_orthogonal_baseline: false,
                 last_content_baseline: false,
                 column_content_offset: 0.,
                 subgridded: [false; 2],
@@ -2328,6 +2417,19 @@ impl Layout<'_> {
         }
     }
 
+    // The vertical inline measurements include edges resolved against
+    // zero. Substitute those from layout at the grid area's actual width.
+    fn orthogonal_row_sizes(&mut self, id: BoxId, f: &BoxFragment) -> (f32, f32) {
+        let (min, max) = self.vertical_intrinsic_inline(id);
+        let style = &self.tree.get(id).style;
+        let (p, b) = self.table_edges(id, 0.);
+        let extra = f.padding.vertical() + f.border.vertical() + f.margin.vertical()
+            - p.vertical()
+            - b.vertical()
+            - margins_auto_zero(style, 0.).vertical();
+        (min + extra, max + extra)
+    }
+
     // Measure the grid-axis contributions before choosing packing windows.
     // Treat the row area as indefinite during this probe so percentages
     // against the eventual track size do not feed back into these sizes.
@@ -2361,7 +2463,7 @@ impl Layout<'_> {
             };
             if let Some(columns) = parent.subgridded_by(child) {
                 let projected = if columns {
-                    self.subgrid_column_contributions(item.id, slot, parent, None)
+                    self.subgrid_column_contributions(item.id, slot, parent, None, None)
                 } else {
                     let gap = parent.row_gap_within(child);
                     let known = self.baselines_within(item.id, parent, slot, gap, width, known);
@@ -2392,12 +2494,24 @@ impl Layout<'_> {
                 let f = self.grid_item(item.id, area, None, None, axes);
                 let height = f.margin_box().height;
                 let edges = f.padding.vertical() + f.border.vertical();
+                // CSS Grid 3 §3.4: measure each automatic item before it
+                // stretches into a particular lane. Text running along
+                // the row's sizing axis can wrap at its min-content size.
+                let (min, max) = if !axes.vertical()
+                    && style.writing_mode != WritingMode::HorizontalTb
+                    && style.height.is_auto()
+                    && style.aspect_ratio.is_none()
+                {
+                    self.orthogonal_row_sizes(item.id, &f)
+                } else {
+                    (height, height)
+                };
                 let minimum = minimum_contribution(
                     style,
                     [style.height, style.min_height],
                     style.overflow_y.scrolls(),
                     (edges, f.margin.vertical()),
-                    height,
+                    min,
                     axis.fixed_maximum(slot),
                 );
                 let align = if style.align_self == A::Auto {
@@ -2408,19 +2522,19 @@ impl Layout<'_> {
                 if matches!(align, A::Baseline | A::LastBaseline) {
                     for slot in contributions(item.row, axis.sizes.len()) {
                         if percentage_height(style) && axis.fixed_extent(slot).is_none() {
-                            plain.add(slot, minimum, height, height);
+                            plain.add(slot, minimum, min, max);
                             continue;
                         }
                         let Some((key, distance)) = item_baseline(&f, BaselineAxis::Row, align, slot, false, axes)
                         else {
-                            plain.add(slot, minimum, height, height);
+                            plain.add(slot, minimum, min, max);
                             continue;
                         };
                         add_baseline(&mut baselines, key, distance, true);
-                        aligned.push((slot, key, distance, minimum, height));
+                        aligned.push((slot, key, distance, minimum, min, max));
                     }
                 } else {
-                    plain.add(item.row, minimum, height, height);
+                    plain.add(item.row, minimum, min, max);
                 }
             }
         }
@@ -2450,10 +2564,10 @@ impl Layout<'_> {
                 .map(|&(slot, minimum, _, height)| (slot, minimum, height)),
         );
         sizing.extend(plain.expand(axis.sizes.len()));
-        for (slot, key, distance, minimum, height) in aligned {
+        for (slot, key, distance, minimum, min, max) in aligned {
             let shim = baselines[&key].distance - distance;
-            asked.push((slot, minimum + shim, height + shim));
-            sizing.push((slot, minimum + shim, height + shim, height + shim));
+            asked.push((slot, minimum + shim, max + shim));
+            sizing.push((slot, minimum + shim, min + shim, max + shim));
         }
         (sizing, asked)
     }
@@ -2592,16 +2706,7 @@ impl Layout<'_> {
             Arc::make_mut(&mut style).height = ComputedLengthOrAuto::Length(ComputedLength::Px(size));
         }
         if let BoxKind::Replaced(content) = &child.kind {
-            // Cyclic percentage widths and maximums have a zero basis for
-            // min-content, but remain indefinite for max-content (Sizing 3 §5.2).
-            let size = |basis| replaced_dimensions(&style, content, basis, height, p, b).0 + outer;
-            let max = size(None);
-            let min = if percentage_size(t.width) || percentage_max(t.max_width) {
-                size(Some(0.)).min(max)
-            } else {
-                max
-            };
-            return (min, max);
+            return replaced_intrinsic_widths(&style, content, height, p, b, outer);
         }
         let (preferred, lower, upper) = block_heights(&style, height, p.vertical() + b.vertical());
         let (min, max) = self.with_intrinsic_height(id, preferred.map(|h| clamp(h, lower, upper)), |layout| {
@@ -2644,7 +2749,7 @@ impl Layout<'_> {
     // Inline wrappers and anonymous blocks forward their parent's basis.
     fn collect_intrinsic_row_heights(&self, id: BoxId, height: f32, heights: &mut HashMap<BoxId, Option<f32>>) {
         let parent = self.tree.get(id);
-        if lane_repeat_transfers_min_height(&parent.style) {
+        if lane_repeat_transfers_min_height(&parent.style) || lane_tolerance_uses_containing_height(&parent.style) {
             heights.insert(id, Some(height));
             return;
         }
@@ -2668,7 +2773,7 @@ impl Layout<'_> {
             if b.style.position.is_absolute() || b.style.writing_mode != WritingMode::HorizontalTb {
                 continue;
             }
-            if lane_repeat_transfers_min_height(&b.style) {
+            if lane_repeat_transfers_min_height(&b.style) || lane_tolerance_uses_containing_height(&b.style) {
                 heights.insert(child, Some(height));
                 continue;
             }
@@ -2733,13 +2838,7 @@ impl Layout<'_> {
         let s = &style;
         let lanes = self.packs_lanes(id, b);
         let direction = s.grid_lanes_direction;
-        let (reverse_x, reverse_y) = if !lanes {
-            (false, false)
-        } else if s.grid_flow.column {
-            (direction.fill_reverse, direction.track_reverse)
-        } else {
-            (direction.track_reverse, direction.fill_reverse)
-        };
+        let (reverse_x, reverse_y) = if lanes { reversed_axes(s) } else { (false, false) };
         let justify_content = match (inline_alignment(s.justify_content, axes), s.direction) {
             (A::Left, Direction::Rtl) => A::End,
             (A::SafeLeft, Direction::Rtl) => A::SafeEnd,
@@ -2848,6 +2947,11 @@ impl Layout<'_> {
         };
         let measure_lane_rows = horizontal
             && (content_rows
+                // Stretching to a fixed row during placement must not
+                // enlarge the same item's other possible rows.
+                || y.tracks.iter().any(|t| t.is_fixed())
+                    && y.tracks.iter().any(|t| t.is_intrinsic())
+                    && items.iter().any(|i| i.fragment.is_none() && i.row.start.is_none())
                 || y.tracks.contains(&Track::AUTO)
                     && (rows_template.auto_repeat.is_some()
                         || items.iter().any(|i| {
@@ -2979,6 +3083,9 @@ impl Layout<'_> {
             x.size(&mut [], TrackSizing::Layout);
         }
         x.finish(if horizontal { A::Stretch } else { justify_content });
+        if vertical && direction.track_reverse && s.is_scroll_container() {
+            x.reverse_overflow(justify_content);
+        }
         // What percentages of rows and gaps are of, and the free space for flexible and stretched
         // rows, is the height that the rows give the container within its limits (§12.1). The
         // resulting overflow does not feed back into the intrinsic height.
@@ -3013,13 +3120,14 @@ impl Layout<'_> {
         };
         // First baselines share a start row, last baselines an end row.
         // Measure from the corresponding outer edge so margins participate.
-        let mut groups = RowBaselines::new();
+        let mut groups = std::mem::take(&mut inherited.column_baselines);
         for (line, last, distance) in inherited.row_baselines.drain(..) {
             groups.insert(
                 BaselineGroup::row(line, last),
                 SharedBaseline {
                     distance,
                     anchored: true,
+                    members: 1,
                 },
             );
         }
@@ -3027,6 +3135,7 @@ impl Layout<'_> {
         // start: were each level to find out for itself, the work would double with every one.
         let known_baselines = groups.clone();
         let mut row_contributions = Vec::new();
+        let mut orthogonal_min_content = HashMap::new();
         let sized_lane_rows = measure_lane_rows.then(|| {
             let (mut sizes, asked) =
                 self.lane_row_contributions(&items, &y, parent_rows, x.sizes[0], align_items, &known_baselines);
@@ -3075,10 +3184,12 @@ impl Layout<'_> {
                     Some(height) if ratio_minimum => height.max(y.extent(all(rows))),
                     Some(height) => height,
                     None => {
-                        let (p, e) = (axes.edges(edges.0), axes.edges(edges.1));
-                        let edge = p.vertical() + e.vertical();
-                        let min = resolve_size(s.min_height, None).map_or(0., |v| content_size(v, s, edge));
-                        let max = content_size(resolve_max(s.max_height, None), s, edge);
+                        let containing_height = if axes.vertical() {
+                            None
+                        } else {
+                            self.intrinsic_row_heights.get(&id).copied().flatten()
+                        };
+                        let (_, min, max) = block_heights(s, containing_height, p.vertical() + e.vertical());
                         clamp(y.extent(all(rows)), min, max)
                     }
                 };
@@ -3138,6 +3249,7 @@ impl Layout<'_> {
         };
         let mut reflow = Vec::new();
         let mut sharing = Vec::new();
+        let mut orthogonal_sharing = std::collections::BTreeMap::new();
         for (index, i) in items.iter_mut().enumerate().filter(|(_, i)| i.fragment.is_none()) {
             let auto_row = i.row.start.is_none();
             let original = if horizontal { i.row } else { i.col };
@@ -3158,23 +3270,28 @@ impl Layout<'_> {
             } else {
                 t.justify_self
             };
-            // With one inherited row the grid pass sizes implicit columns.
-            // Its normal alignment must fill them, including ratio items.
-            let justify =
-                if !lanes && s.grid_flow.lanes && cy.is_some_and(|r| r.tracks.len() == 1) && justify == A::Normal {
+            let justify = if !lanes && s.grid_flow.lanes && s.grid_flow.column && justify == A::Normal {
+                if cy.is_some_and(|r| r.tracks.len() == 1) {
+                    // With one inherited row the grid pass sizes implicit
+                    // columns. Fill those sized columns, including ratio items.
                     A::Stretch
                 } else {
-                    flow_alignment(inline_alignment(justify, axes), reverse_x)
-                };
+                    // CSS Grid 3 §6.4: normal preserves the item's own stack
+                    // size even when one subgrid uses the regular sizing pass.
+                    A::Start
+                }
+            } else {
+                flow_alignment(inline_alignment(justify, axes), reverse_x)
+            };
             let column_cyclic = x.fixed_extent(i.col).is_none()
                 && ([t.width, t.min_width].into_iter().any(percentage_size) || percentage_max(t.max_width));
             let child_axes = GridAxes(t.writing_mode);
             let parallel = child_axes.vertical() == axes.vertical();
             let inline_content = (!parallel && !s.grid_flow.lanes && !column_cyclic)
-                .then(|| content_baseline(justify, t.align_content))
+                .then(|| content_baseline(child, justify, s.direction == Direction::Rtl))
                 .flatten();
             let inline_baseline = inline_content.unwrap_or(justify);
-            let inline_anchor = inline_content.is_none() || stretches_inline(child, justify);
+            let inline_anchor = anchors_baseline(justify, inline_baseline, stretches_inline(child, justify));
             // Without a shared baseline an orthogonal item falls back
             // to its own block-start (block-end for last baseline).
             let justify = if matches!(justify, A::Baseline | A::LastBaseline) && !parallel && !column_cyclic {
@@ -3236,7 +3353,7 @@ impl Layout<'_> {
                 t.align_self
             };
             let content_align = parallel
-                .then(|| content_baseline(align, t.align_content))
+                .then(|| content_baseline(child, align, axes.reversed()))
                 .flatten()
                 .filter(|_| !s.grid_flow.lanes || matches!(align, A::Start | A::SelfStart | A::End | A::SelfEnd));
             let stretch = area
@@ -3252,6 +3369,22 @@ impl Layout<'_> {
             let sub_x = !horizontal && parent_columns.subgridded_by(child).is_some();
             let sub_y = !vertical && parent_rows.subgridded_by(child).is_some();
             i.subgridded = [sub_x, sub_y];
+            // CSS Grid 2 §12.1 sizes an orthogonal item's inline axis along
+            // the grid's rows. Its intrinsic inline contributions can differ,
+            // and its final lines wrap to the row breadth once that is known.
+            // An intrinsic size in the other axis also depends on that wrap.
+            // Preserve its measured contribution until both axes can be resolved together.
+            let orthogonal_inline = standalone
+                && !parallel
+                && !axes.vertical()
+                && !sub_x
+                && !sub_y
+                && t.height.is_auto()
+                && !matches!(
+                    t.width,
+                    ComputedLengthOrAuto::Intrinsic(_) | ComputedLengthOrAuto::FitContent(_)
+                )
+                && t.aspect_ratio.is_none();
             // The columns of an orthogonal subgrid along rows that wait for their items. These
             // are measured on their own, and laid out once the rows have sizes.
             let measured_rows = sub_y && !parallel && area.height.is_none();
@@ -3271,7 +3404,9 @@ impl Layout<'_> {
             i.needs_height = !vertical
                 && area.height.is_none()
                 && !sub_y
-                && (percentage_height(t) || t.height.is_auto() && stretches(child, align) && depends_on_stretch());
+                && (orthogonal_inline
+                    || percentage_height(t)
+                    || t.height.is_auto() && stretches(child, align) && depends_on_stretch());
             let mut forced = forced;
             let mut stretch = stretch;
             // A start-aligned ratio item does not stretch to its track.
@@ -3324,14 +3459,44 @@ impl Layout<'_> {
             };
             let measured = self.subgrid.take();
             let mut shared = None;
-            if measured_rows {
+            if sub_y && !parallel {
                 let across = Across {
                     parent: parent_columns,
                     axis: &x,
                     align: s.justify_items,
                     slot: i.col,
                 };
-                row_contributions.extend(self.subgrid_column_contributions(i.id, i.row, parent_rows, Some(across)));
+                let mut baselines = Vec::new();
+                if measured_rows
+                    || child.children.iter().any(|&id| {
+                        let align = self.tree.get(id).style.justify_self;
+                        matches!(
+                            if align == A::Auto {
+                                child.style.justify_items
+                            } else {
+                                align
+                            },
+                            A::Baseline | A::LastBaseline
+                        )
+                    })
+                {
+                    let sizes = self.subgrid_column_contributions(
+                        i.id,
+                        i.row,
+                        parent_rows,
+                        Some(across),
+                        Some(ColumnBaselineProbe {
+                            shared: &known_baselines,
+                            measured: &mut baselines,
+                        }),
+                    );
+                    if measured_rows {
+                        row_contributions.extend(sizes);
+                    }
+                }
+                if !baselines.is_empty() {
+                    orthogonal_sharing.insert(index, (baselines, measured_rows));
+                }
             } else if sub_y
                 && let Some((_, context)) = measured
                 && let Some(rows) = context.rows
@@ -3405,11 +3570,16 @@ impl Layout<'_> {
             if let Some(baselines) = shared {
                 sharing.push((index, baselines, forced, area.height.is_none(), justify));
             }
-            if sub_y && area.height.is_none() {
+            if sub_y && (area.height.is_none() || orthogonal_sharing.contains_key(&index)) {
                 reflow.push((index, forced, justify));
             }
             let ratio = t.aspect_ratio.is_some() || matches!(child.kind, BoxKind::Replaced(_));
-            i.transfers = (i.needs_height && percentage_height(t) && ratio && t.width.is_auto() && forced.is_none())
+            // CSS Grid 2 §§6.2 and 12.1: a non-stretched orthogonal item's
+            // fit-content block size follows the wrap at its final inline size.
+            i.transfers = (i.needs_height
+                && t.width.is_auto()
+                && forced.is_none()
+                && (orthogonal_inline && !stretches_inline(child, justify) || percentage_height(t) && ratio))
                 .then_some(justify);
             if horizontal {
                 f.content.x += inline_position(pos, rect.width);
@@ -3439,19 +3609,26 @@ impl Layout<'_> {
                 if definite.is_none() && !sub_y {
                     let row = if auto_row { Slot { start: None, ..i.row } } else { i.row };
                     let edges = f.padding.vertical() + f.border.vertical();
+                    let (min_content, max_content) = if orthogonal_inline && area.height.is_none() {
+                        let sizes = self.orthogonal_row_sizes(i.id, &f);
+                        orthogonal_min_content.insert(contribution, sizes.0);
+                        sizes
+                    } else {
+                        (rect.height, rect.height)
+                    };
                     let minimum = if standalone || horizontal && cy.is_none() {
                         minimum_contribution(
                             t,
                             [t.height, t.min_height],
                             t.overflow_y.scrolls() || row.span > 1 && y.is_flexible(row),
                             (edges, f.margin.vertical()),
-                            rect.height,
+                            min_content,
                             y.fixed_maximum(row),
                         )
                     } else {
                         rect.height
                     };
-                    row_contributions.push((row, minimum, rect.height));
+                    row_contributions.push((row, minimum, max_content));
                 }
                 // A percentage depending on its own intrinsic row would
                 // introduce a cycle. Use the fallback edge in that case.
@@ -3464,7 +3641,7 @@ impl Layout<'_> {
                             key,
                             distance,
                             self_baseline,
-                            self_baseline || stretches(child, align),
+                            anchors_baseline(align, alignment, stretches(child, align)),
                             (definite.is_none()).then_some(contribution),
                         );
                     }
@@ -3478,6 +3655,32 @@ impl Layout<'_> {
         for (_, baselines, ..) in &sharing {
             for &(key, distance) in baselines {
                 add_baseline(&mut groups, key, distance, true);
+            }
+        }
+        for (baselines, _) in orthogonal_sharing.values() {
+            for &(key, distance) in baselines {
+                add_baseline(&mut groups, key, distance, true);
+            }
+        }
+        for (&index, (baselines, measured_rows)) in &orthogonal_sharing {
+            if *measured_rows && reaches_further(&groups, baselines) && self.budget.take(1, 0) {
+                let item = &items[index];
+                let across = Across {
+                    parent: parent_columns,
+                    axis: &x,
+                    align: s.justify_items,
+                    slot: item.col,
+                };
+                row_contributions.extend(self.subgrid_column_contributions(
+                    item.id,
+                    item.row,
+                    parent_rows,
+                    Some(across),
+                    Some(ColumnBaselineProbe {
+                        shared: &groups,
+                        measured: &mut Vec::new(),
+                    }),
+                ));
             }
         }
         for (index, baselines, forced, unsized_rows, justify) in &sharing {
@@ -3515,10 +3718,47 @@ impl Layout<'_> {
                 );
             }
         }
+        // CSS Align 3 §§9.1–9.3: a group of orthogonal peers in a row
+        // synthesizes baselines in the alignment context's writing mode.
+        // A lone item facing the opposite edge keeps its self fallback.
+        let shared_rows: Vec<_> = groups
+            .iter()
+            .filter(|(key, group)| key.orthogonal_row && group.members > 1)
+            .map(|(&key, &group)| (key, group.distance))
+            .collect();
+        for (key, distance) in shared_rows {
+            let alongside = BaselineGroup {
+                orthogonal_row: false,
+                ..key
+            };
+            if let Some(group) = groups.get_mut(&alongside) {
+                group.distance = group.distance.max(distance);
+                let shared = group.distance;
+                groups.get_mut(&key).unwrap().distance = shared;
+            }
+        }
+        // CSS Align 3 §§4.2, 9.3: safe self-end/start applies to
+        // the whole baseline group. When aligned to inline-end, the
+        // largest start-side overflow displaces every member equally.
+        let mut overflow = HashMap::new();
+        for &(index, key, distance, self_aligned, _) in &participants {
+            if key.axis == BaselineAxis::Column && self_aligned && key.reversed != (s.direction == Direction::Rtl) {
+                let item = &items[index];
+                let width = item.fragment.as_ref().unwrap().margin_box().width;
+                let excess = width + (groups[&key].distance - distance) - x.extent(item.col);
+                if excess > 0. {
+                    let shift = overflow.entry(key).or_insert(0f32);
+                    *shift = shift.max(excess);
+                }
+            }
+        }
         for (index, key, distance, self_aligned, contribution) in participants {
             let item = &mut items[index];
             let f = item.fragment.as_mut().unwrap();
             let group = &groups[&key];
+            if key.orthogonal_row {
+                item.shared_orthogonal_baseline = group.members > 1;
+            }
             if !group.anchored {
                 continue;
             }
@@ -3527,12 +3767,18 @@ impl Layout<'_> {
                 let (_, minimum, maximum) = &mut row_contributions[contribution];
                 *minimum += shim;
                 *maximum += shim;
+                if let Some(min_content) = orthogonal_min_content.get_mut(&contribution) {
+                    *min_content += shim;
+                }
             }
             if key.axis == BaselineAxis::Row && !self_aligned {
                 item.last_content_baseline = f.style.align_content == A::LastBaseline;
             }
             match (key.axis, key.reversed, self_aligned) {
-                (BaselineAxis::Column, reversed, true) => f.content.x += if reversed { -shim } else { shim },
+                (BaselineAxis::Column, reversed, true) => {
+                    let shift = shim - overflow.get(&key).copied().unwrap_or_default();
+                    f.content.x += if reversed { -shift } else { shift };
+                }
                 (BaselineAxis::Column, reversed, false) => {
                     let child = self.tree.get(item.id);
                     let logical = axes.style(&child.style);
@@ -3557,10 +3803,16 @@ impl Layout<'_> {
                         let min = content_size(resolve_size(t.min_width, Some(width)).unwrap_or_default(), t, edge);
                         let max = content_size(resolve_max(t.max_width, Some(width)), t, edge);
                         f.content.width = clamp((width - edge - f.margin.horizontal()).max(0.), min, max);
-                        // The columns stay at the edge their baselines are measured from.
-                        if reversed {
-                            item.column_content_offset = (f.content.width - natural).max(0.);
-                        }
+                        // A reflow at the stretched width already places
+                        // vertical-rl columns against the right edge. Move
+                        // only the difference to the requested edge.
+                        let from_right = item.needs_height && GridAxes(t.writing_mode).reversed();
+                        let extra = (f.content.width - natural).max(0.);
+                        item.column_content_offset = match (from_right, reversed) {
+                            (false, true) => extra,
+                            (true, false) => -extra,
+                            _ => 0.,
+                        };
                     }
                     let from_right = if stretch {
                         s.direction == Direction::Rtl
@@ -3587,14 +3839,18 @@ impl Layout<'_> {
             height
         } else {
             let mut sizes = Vec::new();
-            for &(row, minimum, height) in &row_contributions {
-                sizes.extend(contributions(row, rows).map(|row| (row, minimum, height, height)));
+            for (index, &(row, minimum, height)) in row_contributions.iter().enumerate() {
+                let min_content = orthogonal_min_content.get(&index).copied().unwrap_or(height);
+                sizes.extend(contributions(row, rows).map(|row| (row, minimum, min_content, height)));
             }
             y.size(&mut sizes, TrackSizing::Layout);
             let height = y.finish(align_content);
             settle(&mut y, &mut sizes, height);
             height
         };
+        if horizontal && direction.track_reverse && s.is_scroll_container() {
+            y.reverse_overflow(align_content);
+        }
         // CSS Grid §12.1: intrinsic rows can change an item's inline
         // contribution. Size the columns again once, then remeasure the rows
         // at those widths. Leave the original layout budget charged for the
@@ -3660,6 +3916,10 @@ impl Layout<'_> {
             // groups. Account for the same insets used by the track slice.
             if parallel && !parent_rows.reversed_in(child) {
                 context.row_baselines = self.baselines_within(i.id, parent_rows, i.row, tracks.gap, width, &groups);
+            } else if let Some((baselines, _)) = orthogonal_sharing.remove(&index) {
+                let insets = parent_rows.baseline_insets(self, i.id, tracks.gap, width);
+                context.column_baselines =
+                    self.column_baselines_within(i.id, parent_rows, i.row, insets, &groups, &baselines);
             }
             context.set(!parallel, tracks);
             if horizontal
@@ -3736,11 +3996,15 @@ impl Layout<'_> {
                 )
                 .0
             };
-            let limit = if matches!(content, A::Stretch | A::Normal | A::FlexStart) {
+            let follows_flow = matches!(content, A::Stretch | A::Normal | A::FlexStart);
+            let limit = if follows_flow {
                 available.max(packed_extent)
             } else {
                 packed_extent
             };
+            // CSS Grid 3 §6.3: normal and stretch align to flow-start,
+            // which remains the far content edge when the stack overflows.
+            let reverse_edge = if follows_flow { available } else { packed_extent };
             ends.fill(limit);
             // Backfilled items can precede earlier siblings. Align in
             // stack order without changing painting order.
@@ -3811,7 +4075,7 @@ impl Layout<'_> {
                 };
                 let remaining = (size + free - used).max(0.);
                 let origin = if direction.fill_reverse {
-                    limit - pos - size - free
+                    reverse_edge - pos - size - free
                 } else {
                     pos
                 };
@@ -3848,11 +4112,25 @@ impl Layout<'_> {
             let rows = (!vertical).then(|| used(cy, written.1, &y, top, &fitted_y));
             self.grids.insert(node, [columns, rows]);
         }
-        let flex_baselines = if vertical && s.writing_mode == WritingMode::HorizontalTb {
+        let mut flex_baselines = if vertical && s.writing_mode == WritingMode::HorizontalTb {
             lane_baselines(&items, &lane_edges)
         } else {
             [None; 2]
         };
+        // CSS Grid 2 §11.6: a nonempty grid can synthesize a baseline
+        // from an item in its first or last occupied row.
+        let edge_items = (!vertical && !axes.vertical()).then(|| {
+            let in_flow = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !self.tree.get(item.id).style.position.is_absolute());
+            let first = in_flow
+                .clone()
+                .min_by_key(|(_, item)| (item.row.range().start, item.col.range().start));
+            let last =
+                in_flow.max_by_key(|(_, item)| (item.row.range().end, item.row.range().start, item.col.range().start));
+            [first.map(|(index, _)| index), last.map(|(index, _)| index)]
+        });
         let block_size = cb.height.unwrap_or(content_height);
         let p = if axes.vertical() { p } else { padding(s, cb.width) };
         let inline_edges = if s.direction == Direction::Rtl {
@@ -3894,6 +4172,22 @@ impl Layout<'_> {
                     align_items
                 } else {
                     t.align_self
+                };
+                // CSS Align 3 §4.2: without a compatible peer, a first or
+                // last baseline falls back to the item's own start or end.
+                let align = if !s.grid_flow.lanes
+                    && axes.vertical()
+                    && t.writing_mode == WritingMode::HorizontalTb
+                    && !t.position.is_absolute()
+                    && !i.shared_orthogonal_baseline
+                {
+                    match align {
+                        A::Baseline => A::SelfStart,
+                        A::LastBaseline => A::SelfEnd,
+                        _ => align,
+                    }
+                } else {
+                    align
                 };
                 let align = block_alignment(flow_alignment(align, reverse_y), axes, t);
                 if t.position.is_absolute() {
@@ -3980,6 +4274,18 @@ impl Layout<'_> {
                         }
                         f.content.height = h;
                     }
+                    // CSS Grid 2 §6.2 and CSS Position 3 §3.1: the used
+                    // stretched height is definite for relative insets, even
+                    // when none of the item's contents needed a second layout.
+                    if stretch && !axes.vertical() {
+                        let edge = f.padding.vertical() + f.border.vertical();
+                        let height = if t.box_sizing == BoxSizing::BorderBox {
+                            f.content.height + edge
+                        } else {
+                            f.content.height
+                        };
+                        Arc::make_mut(&mut f.style).height = ComputedLengthOrAuto::Length(ComputedLength::Px(height));
+                    }
                     // CSS Align 3 §9: after stretch (including a reflow),
                     // keep a last baseline at the item's own block-end.
                     if i.last_content_baseline && f.content.height > natural {
@@ -4000,6 +4306,24 @@ impl Layout<'_> {
                 Fragment::Box(f)
             })
             .collect();
+        if let Some(edge_items) = edge_items {
+            for (index, item) in edge_items.into_iter().enumerate() {
+                if let Some(Fragment::Box(item)) = item.map(|i| &children[i]) {
+                    let natural = |child: &Fragment| match child {
+                        Fragment::Box(b) if !b.style.position.is_absolute() => {
+                            crate::inline::natural_flex_baseline(b, index != 0)
+                        }
+                        _ => None,
+                    };
+                    let baseline = if index == 0 {
+                        children.iter().find_map(natural)
+                    } else {
+                        children.iter().rev().find_map(natural)
+                    };
+                    flex_baselines[index] = Some(baseline.unwrap_or_else(|| item.border_box().bottom()));
+                }
+            }
+        }
         if positioned {
             // Resolve descendant line numbers before auto-fit compaction,
             // just as for direct children in collapse_empty.

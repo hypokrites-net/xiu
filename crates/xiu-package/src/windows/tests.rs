@@ -8,17 +8,21 @@ use crate::version::Version;
 
 const PROGRAMS: &str = r"C:\Users\Zoë B\AppData\Local\Programs";
 const MENU: &str = r"C:\Users\Zoë B\Start Menu\Programs";
+const DESKTOP: &str = r"C:\Users\Zoë B\Desktop";
 const OTHER: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Other";
+/// The PATH of the user before Xiu.
+const PATH: &str = r"%USERPROFILE%\bin;C:\Tools\";
 
-fn folders() -> Folders {
+pub fn folders() -> Folders {
     Folders {
         programs: PROGRAMS.into(),
         menu: MENU.into(),
+        desktop: DESKTOP.into(),
     }
 }
 
 /// The flat folder of a Windows build.
-fn flat(version: &str) -> Fake {
+pub fn flat(version: &str) -> Fake {
     let mut folder = binaries(System::Windows, Mode::Desktop, version);
     folder.create(FLAT.notices, b"notices", false).unwrap();
     let programs = Mode::Desktop
@@ -37,7 +41,7 @@ fn flat(version: &str) -> Fake {
     folder
 }
 
-fn package(version: &str) -> Fake {
+pub fn package(version: &str) -> Fake {
     let mut out = Fake::default();
     stage(&flat(version), &mut out).unwrap();
     out
@@ -45,15 +49,16 @@ fn package(version: &str) -> Fake {
 
 /// One user's computer, with programs of others.
 #[derive(Clone, Default)]
-struct Home {
-    programs: Fake,
+pub struct Home {
+    pub programs: Fake,
     menu: Fake,
-    registry: FakeRegistry,
+    desktop: Fake,
+    pub registry: FakeRegistry,
     own: Option<String>,
 }
 
 impl Home {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let mut home = Self::default();
         home.programs.put("Other/other.exe", b"other");
         home.programs
@@ -62,10 +67,33 @@ impl Home {
         home.registry
             .set(OTHER, "DisplayName", &Value::Text("Other".into()))
             .unwrap();
+        home.desktop.put("Other.lnk", b"other");
+        home.set_path(Value::Expand(PATH.into()));
         home.settle();
         home
     }
-    fn with(versions: &[&str]) -> Self {
+    fn set_path(&mut self, value: Value) {
+        self.registry.set(ENVIRONMENT, "Path", &value).unwrap();
+    }
+    fn path(&self) -> Option<&Value> {
+        self.registry.keys.get(ENVIRONMENT)?.get("Path")
+    }
+    /// Whether the shortcut on the desktop and the folder in PATH are there, whole; and nothing else changed.
+    pub fn has(&self) -> [bool; 2] {
+        let link = self.desktop.open(LINK);
+        if let Some(link) = &link {
+            assert_eq!(link, &folders().shortcut());
+        }
+        assert_eq!(self.desktop.tree.len(), 1 + usize::from(link.is_some()));
+        assert_eq!(self.desktop.open("Other.lnk").unwrap(), b"other");
+        let Some(Value::Expand(path)) = self.path() else {
+            panic!("{:?}", self.path());
+        };
+        let with = format!("{PATH};{PROGRAMS}\\liminal-xiu\\current");
+        assert!(path == PATH || *path == with, "{path}");
+        [link.is_some(), path != PATH]
+    }
+    pub fn with(versions: &[&str]) -> Self {
         let mut home = Self::new();
         for (i, version) in versions.iter().enumerate() {
             let package = package(version);
@@ -82,36 +110,40 @@ impl Home {
     fn settle(&mut self) {
         self.programs.settle();
         self.menu.settle();
+        self.desktop.settle();
         self.registry.settle();
     }
-    fn user(&mut self) -> User<'_> {
+    pub fn user(&mut self) -> User<'_> {
         User {
             folders: folders(),
             programs: &mut self.programs,
             menu: &mut self.menu,
+            desktop: Some(&mut self.desktop),
             registry: &mut self.registry,
             own: self.own.clone(),
         }
     }
-    fn stop_after(&mut self, steps: usize) {
+    pub fn stop_after(&mut self, steps: usize) {
         let clock = Some(Clock::new(steps));
         self.programs.clock = clock.clone();
         self.menu.clock = clock.clone();
+        self.desktop.clock = clock.clone();
         self.registry.clock = clock;
     }
-    fn after(&self, lost: Lost) -> Self {
+    pub fn after(&self, lost: Lost) -> Self {
         Self {
             programs: self.programs.after(lost),
             menu: self.menu.after(lost),
+            desktop: self.desktop.after(lost),
             registry: self.registry.after(lost),
             own: self.own.clone(),
         }
     }
-    fn steps(&self) -> usize {
-        self.programs.steps + self.menu.steps + self.registry.steps
+    pub fn steps(&self) -> usize {
+        self.programs.steps + self.menu.steps + self.desktop.steps + self.registry.steps
     }
     /// The version whose files are in use, whole; and that nothing of others changed.
-    fn files(&self) -> Option<String> {
+    pub fn files(&self) -> Option<String> {
         assert_eq!(self.programs.open("Other/other.exe").unwrap(), b"other");
         assert_eq!(
             self.programs.open("Liminal/Xiu/profiles.txt").unwrap(),
@@ -134,10 +166,14 @@ impl Home {
         Some(version)
     }
     /// The three entries say this version, or are not there.
-    fn assert_entries(&self, version: Option<&str>) {
+    pub fn assert_entries(&self, version: Option<&str>) {
         let Some(version) = version else {
-            assert_eq!(self.registry.keys.keys().collect::<Vec<_>>(), [OTHER]);
+            assert_eq!(
+                self.registry.keys.keys().collect::<Vec<_>>(),
+                [ENVIRONMENT, OTHER]
+            );
             assert_eq!(self.menu.list("").unwrap(), ["Other.lnk"]);
+            assert_eq!(self.has(), [false, false]);
             return;
         };
         let app = &self.registry.keys[APPS];
@@ -220,49 +256,49 @@ fn stop_everywhere(start: &Home, run: Step, old: Option<&str>, new: Option<&str>
 
 #[test]
 fn an_install_stopped_anywhere_can_be_finished_or_removed() {
-    let package = package("1.0.0.2");
+    let package = package("1.2.0.2");
     stop_everywhere(
         &Home::new(),
         &|home| home.user().install(&package),
         None,
-        Some("1.0.0.2"),
+        Some("1.2.0.2"),
     );
 }
 
 #[test]
 fn an_upgrade_stopped_anywhere_has_the_old_or_the_new_files() {
-    let start = Home::with(&["1.0.0.1", "1.0.0.2"]);
-    let package = package("1.0.0.4");
+    let start = Home::with(&["1.2.0.1", "1.2.0.2"]);
+    let package = package("1.2.0.4");
     stop_everywhere(
         &start,
         &|home| home.user().upgrade(&package),
-        Some("1.0.0.2"),
-        Some("1.0.0.4"),
+        Some("1.2.0.2"),
+        Some("1.2.0.4"),
     );
 }
 
 #[test]
 fn a_rollback_stopped_anywhere_has_the_old_or_the_new_files() {
-    let start = Home::with(&["1.0.0.1", "1.0.0.2"]);
+    let start = Home::with(&["1.2.0.1", "1.2.0.2"]);
     stop_everywhere(
         &start,
         &|home| home.user().rollback(),
-        Some("1.0.0.2"),
-        Some("1.0.0.1"),
+        Some("1.2.0.2"),
+        Some("1.2.0.1"),
     );
 }
 
 #[test]
 fn an_uninstall_stopped_anywhere_can_be_finished() {
-    let mut start = Home::with(&["1.0.0.1", "1.0.0.2"]);
+    let mut start = Home::with(&["1.2.0.1", "1.2.0.2"]);
     // by the program in the version itself
-    let own = "liminal-xiu/versions/1.0.0.2/xiu-package.exe";
+    let own = "liminal-xiu/versions/1.2.0.2/xiu-package.exe";
     start.own = Some(own.into());
     start.programs.used.insert(own.into());
     stop_everywhere(
         &start,
         &|home| home.user().uninstall(),
-        Some("1.0.0.2"),
+        Some("1.2.0.2"),
         None,
     );
     // as long as another program is there, this one is: it has to finish
@@ -286,7 +322,7 @@ fn an_uninstall_stopped_anywhere_can_be_finished() {
     let done = home.user().uninstall().unwrap();
     assert_eq!(
         (done.aside.as_deref(), done.before.as_deref()),
-        (Some("aside.exe"), Some("1.0.0.2"))
+        (Some("aside.exe"), Some("1.2.0.2"))
     );
     assert!(home.programs.aside.contains(own));
     assert_eq!(home.user().uninstall().unwrap_err().to_string(), NOTHING);
@@ -294,8 +330,8 @@ fn an_uninstall_stopped_anywhere_can_be_finished() {
 
 #[test]
 fn a_running_xiu_is_told_and_keeps_everything() {
-    let start = Home::with(&["1.0.0.1", "1.0.0.2"]);
-    let running = "liminal-xiu/versions/1.0.0.1/liminal-xiu.exe";
+    let start = Home::with(&["1.2.0.1", "1.2.0.2"]);
+    let running = "liminal-xiu/versions/1.2.0.1/liminal-xiu.exe";
     let mut home = start.clone();
     home.programs.used.insert(running.into());
     let error = home.user().uninstall().unwrap_err().to_string();
@@ -304,12 +340,12 @@ fn a_running_xiu_is_told_and_keeps_everything() {
         (&home.programs.tree, &home.menu.tree),
         (&start.programs.tree, &start.menu.tree)
     );
-    home.assert_entries(Some("1.0.0.2"));
+    home.assert_entries(Some("1.2.0.2"));
     // an upgrade goes on beside it and leaves the version that runs
-    let done = home.user().upgrade(&package("1.0.0.4")).unwrap();
+    let done = home.user().upgrade(&package("1.2.0.4")).unwrap();
     assert_eq!(done.kept, [format!("{running}: in use, close Xiu first")]);
-    verify(&home.programs, "liminal-xiu/versions/1.0.0.1").unwrap();
-    home.assert_entries(Some("1.0.0.4"));
+    verify(&home.programs, "liminal-xiu/versions/1.2.0.1").unwrap();
+    home.assert_entries(Some("1.2.0.4"));
 }
 
 #[test]
@@ -375,7 +411,7 @@ fn an_entry_of_somebody_else_is_never_changed() {
         };
         let error = home
             .user()
-            .install(&package("1.0.0.2"))
+            .install(&package("1.2.0.2"))
             .unwrap_err()
             .to_string();
         assert!(error.contains(why), "{why}: {error}");
@@ -385,7 +421,7 @@ fn an_entry_of_somebody_else_is_never_changed() {
         same(&home);
 
         // it took the place of ours: an uninstall leaves it and says so
-        let mut home = Home::with(&["1.0.0.2"]);
+        let mut home = Home::with(&["1.2.0.2"]);
         home.registry.keys.remove(if why.contains("App Paths") {
             RUN_BOX
         } else {
@@ -396,7 +432,7 @@ fn an_entry_of_somebody_else_is_never_changed() {
         }
         change(&mut home);
         let (link, keys) = (home.menu.open(LINK), home.registry.keys.clone());
-        assert!(home.user().upgrade(&package("1.0.0.4")).is_err());
+        assert!(home.user().upgrade(&package("1.2.0.4")).is_err());
         let done = home.user().uninstall().unwrap();
         assert_eq!(done.kept.len(), 1, "{:?}", done.kept);
         assert!(done.kept[0].contains(why), "{:?}", done.kept);
@@ -416,7 +452,7 @@ fn an_entry_of_somebody_else_is_never_changed() {
 
 #[test]
 fn entries_of_an_older_version_and_of_windows_are_taken_over() {
-    let mut home = Home::with(&["1.0.0.2"]);
+    let mut home = Home::with(&["1.2.0.2"]);
     // an older version wrote less, and other words
     home.registry
         .keys
@@ -432,8 +468,8 @@ fn entries_of_an_older_version_and_of_windows_are_taken_over() {
     link[20] |= 1;
     link.splice(76..76, [4, 0, 9, 9, 0, 0]);
     home.menu.put(LINK, &link);
-    home.user().upgrade(&package("1.0.0.4")).unwrap();
-    home.assert_entries(Some("1.0.0.4"));
+    home.user().upgrade(&package("1.2.0.4")).unwrap();
+    home.assert_entries(Some("1.2.0.4"));
     assert_eq!(
         home.registry.keys[APPS]["DisplayName"],
         Value::Text("Liminal Xiu".into())
@@ -445,7 +481,7 @@ fn entries_of_an_older_version_and_of_windows_are_taken_over() {
 
 #[test]
 fn a_value_that_was_added_stays_and_is_told() {
-    let mut home = Home::with(&["1.0.0.2"]);
+    let mut home = Home::with(&["1.2.0.2"]);
     home.registry
         .set(RUN_BOX, "Path", &Value::Text("mine".into()))
         .unwrap();
@@ -469,32 +505,39 @@ fn a_part_of_a_shortcut_that_is_not_ours_stays() {
     home.menu.put(&half, b"mine");
     let error = home
         .user()
-        .install(&package("1.0.0.2"))
+        .install(&package("1.2.0.2"))
         .unwrap_err()
         .to_string();
     assert_eq!(error, "Start menu, Liminal Xiu.lnk.new: in the way");
+    assert_eq!(home.files(), None);
+    assert_eq!(home.menu.open(&half).unwrap(), b"mine");
+    // an uninstall goes on and says so
+    let mut home = Home::with(&["1.2.0.2"]);
+    home.menu.put(&half, b"mine");
+    let done = home.user().uninstall().unwrap();
+    assert_eq!(done.kept, ["Start menu, Liminal Xiu.lnk.new: in the way"]);
     assert_eq!(home.files(), None);
     assert_eq!(home.menu.open(&half).unwrap(), b"mine");
 }
 
 #[test]
 fn two_installs_one_after_the_other_are_one() {
-    let mut home = Home::with(&["1.0.0.2"]);
-    let done = home.user().install(&package("1.0.0.2")).unwrap();
+    let mut home = Home::with(&["1.2.0.2"]);
+    let done = home.user().install(&package("1.2.0.2")).unwrap();
     assert_eq!(done.before, done.version);
     assert_eq!(home.steps(), 0, "nothing is written again");
     let error = home
         .user()
-        .install(&package("1.0.0.4"))
+        .install(&package("1.2.0.4"))
         .unwrap_err()
         .to_string();
-    assert_eq!(error, "1.0.0.2 is installed here: use upgrade");
-    home.assert_entries(Some("1.0.0.2"));
+    assert_eq!(error, "1.2.0.2 is installed here: use upgrade");
+    home.assert_entries(Some("1.2.0.2"));
 }
 
 #[test]
 fn the_package_is_the_flat_folder_with_the_icon() {
-    let out = package("1.0.0.2");
+    let out = package("1.2.0.2");
     let (manifest, _) = verify(&out, "").unwrap();
     let names: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(names, [FLAT.notices, PROGRAM, ICON, TOOL, "xiu.exe"]);
@@ -506,12 +549,12 @@ fn the_package_is_the_flat_folder_with_the_icon() {
     let mut full = Fake::default();
     full.put("x", b"");
     assert!(
-        stage(&flat("1.0.0.2"), &mut full)
+        stage(&flat("1.2.0.2"), &mut full)
             .unwrap_err()
             .to_string()
             .contains("not empty")
     );
-    let linux = crate::manifest::tests::made("1.0.0.2");
+    let linux = crate::manifest::tests::made("1.2.0.2");
     assert!(
         stage(&linux, &mut Fake::default())
             .unwrap_err()
@@ -521,7 +564,7 @@ fn the_package_is_the_flat_folder_with_the_icon() {
     // without the icon a shortcut would have none
     let error = Home::new()
         .user()
-        .install(&flat("1.0.0.2"))
+        .install(&flat("1.2.0.2"))
         .unwrap_err()
         .to_string();
     assert_eq!(
@@ -590,9 +633,9 @@ fn arguments_come_back_as_they_were() {
 
 #[test]
 fn the_uninstall_command_names_the_folders() {
-    let app = BTreeMap::from_iter(folders().app("1.0.0.2", 1));
+    let app = BTreeMap::from_iter(folders().app("1.2.0.2", 1));
     let line = format!(
-        r#""{PROGRAMS}\liminal-xiu\current\xiu-package.exe" user uninstall --programs "{PROGRAMS}" --menu "{MENU}""#
+        r#""{PROGRAMS}\liminal-xiu\current\xiu-package.exe" user uninstall --programs "{PROGRAMS}" --menu "{MENU}" --desktop "{DESKTOP}""#
     );
     assert_eq!(app["QuietUninstallString"], Value::Text(line.clone()));
     assert_eq!(app["UninstallString"], Value::Text(line + " --wait"));
@@ -607,9 +650,10 @@ fn folders_that_windows_cannot_start_from_are_refused_first() {
         user.folders = Folders {
             programs: programs.into(),
             menu: menu.into(),
+            ..folders()
         };
         let error = user
-            .install(&package("1.0.0.2"))
+            .install(&package("1.2.0.2"))
             .err()
             .map(|e| e.to_string());
         if error.is_some() {
@@ -632,11 +676,185 @@ fn folders_that_windows_cannot_start_from_are_refused_first() {
     }
     assert!(why("C:\\a\"b", MENU).contains("not a path of Windows"));
     // the longest name of the package is the tool's or the program's in its version's folder
-    let longest = r"\liminal-xiu\versions\1.0.0.2\liminal-xiu.exe".len();
+    let longest = r"\liminal-xiu\versions\1.2.0.2\liminal-xiu.exe".len();
     let folder = |len: usize| format!(r"C:\{}", "é".repeat(len - 3));
     assert_eq!(why(&folder(259 - longest), MENU), "");
     assert!(why(&folder(260 - longest), MENU).contains("longer than the 259 characters"));
     assert!(why(PROGRAMS, &folder(250)).contains("Liminal Xiu.lnk.new: longer than"));
+}
+
+const BOTH: Wants = Wants {
+    desktop: Some(true),
+    path: Some(true),
+};
+
+#[test]
+fn an_install_with_shortcut_and_path_stopped_anywhere_can_be_finished_or_removed() {
+    let package = package("1.2.0.2");
+    let run = |home: &mut Home| home.user().put(&package, How::Install, BOTH);
+    stop_everywhere(&Home::new(), &run, None, Some("1.2.0.2"));
+    let mut home = Home::new();
+    run(&mut home).unwrap();
+    assert_eq!(home.has(), [true, true]);
+    assert_eq!(home.registry.told, 1);
+    // as long as the entry in the list of apps is not there, both are asked for again
+    for step in 0.. {
+        let mut stopped = Home::new();
+        stopped.stop_after(step);
+        if run(&mut stopped).is_ok() {
+            break;
+        }
+        let mut home = stopped.after(Lost::Nothing);
+        if home.user().is_entered().unwrap() {
+            assert_eq!(home.has(), [true, true], "step {step}");
+        }
+    }
+    let start = home.clone();
+    stop_everywhere(
+        &start,
+        &|home| home.user().uninstall(),
+        Some("1.2.0.2"),
+        None,
+    );
+}
+
+#[test]
+fn shortcut_and_path_come_and_go_as_they_are_wanted() {
+    let mut home = Home::with(&["1.2.0.2"]);
+    assert_eq!((home.has(), home.registry.told), ([false, false], 0));
+    let newer = package("1.2.0.4");
+    home.user().put(&newer, How::Upgrade, BOTH).unwrap();
+    assert_eq!((home.has(), home.registry.told), ([true, true], 1));
+    assert_eq!(home.user().has(), BOTH);
+    // once more, and without a word about them
+    home.user().repair(&newer, BOTH).unwrap();
+    home.user().repair(&newer, Wants::default()).unwrap();
+    assert_eq!((home.has(), home.registry.told), ([true, true], 1));
+    let none = Wants {
+        desktop: Some(false),
+        path: Some(false),
+    };
+    home.user().repair(&newer, none).unwrap();
+    assert_eq!((home.has(), home.registry.told), ([false, false], 2));
+    assert_eq!(home.user().has(), none);
+    // no desktop folder: told, and the rest goes on
+    let mut user = home.user();
+    user.desktop = None;
+    let done = user.repair(&newer, BOTH).unwrap();
+    assert_eq!(done.kept, ["Desktop: the folder is not there"]);
+    assert_eq!(home.has(), [false, true]);
+}
+
+#[test]
+fn a_path_keeps_every_other_part_and_its_kind() {
+    let ours = format!("{PROGRAMS}\\liminal-xiu\\current");
+    let text = |t: &str| Some(Value::Text(t.into()));
+    let expand = |t: &str| Some(Value::Expand(t.into()));
+    for (before, with, after) in [
+        (None, expand(&ours), None),
+        (expand(""), expand(&ours), None),
+        (text("C:\\a"), text(&format!("C:\\a;{ours}")), text("C:\\a")),
+        (
+            expand("%X%;;\"C:\\b c\";"),
+            expand(&format!("%X%;;\"C:\\b c\";{ours}")),
+            expand("%X%;;\"C:\\b c\""),
+        ),
+        // the user wrote it there before: it is known, and goes with the folder
+        (
+            expand(&format!("C:\\a;\"{}\\\";C:\\b", ours.to_uppercase())),
+            expand(&format!("C:\\a;\"{}\\\";C:\\b", ours.to_uppercase())),
+            expand("C:\\a;C:\\b"),
+        ),
+        // a folder below ours, or one that only begins like it, is not ours
+        (
+            expand(&format!("{ours}\\x;{ours}2")),
+            expand(&format!("{ours}\\x;{ours}2;{ours}")),
+            expand(&format!("{ours}\\x;{ours}2")),
+        ),
+    ] {
+        let mut home = Home::new();
+        match &before {
+            Some(value) => home.set_path(value.clone()),
+            None => {
+                home.registry.keys.remove(ENVIRONMENT);
+            }
+        }
+        home.user()
+            .put(&package("1.2.0.2"), How::Install, BOTH)
+            .unwrap();
+        assert_eq!(home.path(), with.as_ref());
+        assert_eq!(home.user().uninstall().unwrap().kept, Vec::<String>::new());
+        assert_eq!(home.path(), after.as_ref(), "{before:?}");
+    }
+
+    // what cannot be kept is not touched, and the installation goes on
+    let long = Value::Expand("x".repeat(MAX_VARIABLE - 20));
+    for (value, why) in [
+        (Value::Other, "not a text that can be kept"),
+        (long, "too long"),
+    ] {
+        let mut home = Home::new();
+        home.set_path(value.clone());
+        let done = home
+            .user()
+            .put(&package("1.2.0.2"), How::Install, BOTH)
+            .unwrap();
+        assert!(done.kept[0].contains(why), "{:?}", done.kept);
+        assert_eq!((home.path(), home.registry.told), (Some(&value), 0));
+        home.assert_entries(Some("1.2.0.2"));
+        home.user().uninstall().unwrap();
+        assert_eq!(home.path(), Some(&value));
+    }
+    let mut home = Home::new();
+    let mut user = home.user();
+    user.folders.programs = r"C:\a;b".into();
+    let done = user.put(&package("1.2.0.2"), How::Install, BOTH).unwrap();
+    assert!(
+        done.kept[0].contains("cannot stand in it"),
+        "{:?}",
+        done.kept
+    );
+}
+
+#[test]
+fn a_name_in_another_case_is_the_same_path() {
+    let mut home = Home::new();
+    home.registry.keys.remove(ENVIRONMENT);
+    home.registry
+        .set(ENVIRONMENT, "PATH", &Value::Text("C:\\a".into()))
+        .unwrap();
+    home.user()
+        .put(&package("1.2.0.2"), How::Install, BOTH)
+        .unwrap();
+    let names: Vec<&String> = home.registry.keys[ENVIRONMENT].keys().collect();
+    assert_eq!(names, ["PATH"]);
+}
+
+#[test]
+fn a_shortcut_of_somebody_else_on_the_desktop_stays() {
+    let mut home = Home::new();
+    home.desktop.put(LINK, b"mine");
+    let done = home
+        .user()
+        .put(&package("1.2.0.2"), How::Install, BOTH)
+        .unwrap();
+    assert_eq!(
+        done.kept,
+        ["Desktop, Liminal Xiu.lnk: not a shortcut of this installation"]
+    );
+    home.assert_entries(Some("1.2.0.2"));
+    home.user().uninstall().unwrap();
+    assert_eq!(home.desktop.open(LINK).unwrap(), b"mine");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_environment_for_a_start_is_the_accounts_and_not_this_programs() {
+    let account = account_environment().unwrap();
+    let has = |name: &str| account.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+    assert!(has("SystemRoot") && has("Path") && has("USERPROFILE"));
+    // cargo gives it to its tests
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && !has("CARGO_MANIFEST_DIR"));
 }
 
 #[cfg(windows)]

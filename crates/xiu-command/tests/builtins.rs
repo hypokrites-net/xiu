@@ -31,6 +31,9 @@ struct Fake {
     sharp: Option<&'static str>,
     row_on_top: bool,
     right_to_program: bool,
+    new_is_default: bool,
+    recent: Option<usize>,
+    frames: bool,
 }
 
 impl Fake {
@@ -46,6 +49,7 @@ impl Fake {
             row_plugins: ["load", "date", "time", "host"].map(String::from).into(),
             row_colour_sets: ["classic", "vivid"].map(String::from).into(),
             mystify: true,
+            recent: Some(2),
             tabs: (1..=3)
                 .map(|i| TabInfo {
                     title: format!("t{i}"),
@@ -60,7 +64,8 @@ impl Fake {
     /// Anything a command could have changed, for the Query check.
     fn changes(&self) -> String {
         format!(
-            "{:?} {} {} {:?} {} {:?} {} {} {:?} {:?} {:?} {:?} {}",
+            "{:?} {:?} {} {} {:?} {} {:?} {} {} {:?} {:?} {:?} {:?} {}",
+            (self.new_is_default, self.recent, self.frames),
             self.opacity,
             self.right_to_program,
             self.row_on_top,
@@ -173,6 +178,35 @@ impl Context for Fake {
         }
         known
     }
+    fn new_tabs(&self) -> &str {
+        if self.new_is_default {
+            "default"
+        } else {
+            "page"
+        }
+    }
+    fn set_new_tabs(&mut self, to: &str) -> bool {
+        let known = matches!(to, "page" | "default");
+        if known {
+            self.new_is_default = to == "default";
+        }
+        known
+    }
+    fn recent(&self) -> Option<usize> {
+        self.recent
+    }
+    fn set_recent(&mut self, on: bool) {
+        self.recent = on.then(|| self.recent.unwrap_or(0));
+    }
+    fn clear_recent(&mut self) {
+        self.recent = self.recent.map(|_| 0);
+    }
+    fn frames(&self) -> bool {
+        self.frames
+    }
+    fn set_frames(&mut self, on: bool) {
+        self.frames = on;
+    }
     fn mystify(&self) -> bool {
         self.mystify
     }
@@ -261,7 +295,7 @@ fn usage(text: &str) -> String {
     format!("usage: {text}\n")
 }
 
-const TAB: &str = "tab [list|<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]";
+const TAB: &str = "tab [list|<n>|next|prev|new [<url>]|close [<n>]|rename <n> <title>]";
 
 #[test]
 fn every_builtin_answers_each_argument_shape_with_one_status_and_text() {
@@ -370,12 +404,11 @@ fn every_builtin_answers_each_argument_shape_with_one_status_and_text() {
         (&["tab", "99999999999999999999999"], Usage, "", &usage(TAB)),
         (&["tab", "next", "x"], Usage, "", &usage(TAB)),
         (&["tab", "rename", "1", "a\nb"], Usage, "", &usage(TAB)),
-        (&["tab", "new"], Usage, "", &usage(TAB)),
         (
             &["tab", "jump"],
             Usage,
             "",
-            "tab: unknown verb; say list, next, prev, new, close, rename or a tab number\nusage: tab [list|<n>|next|prev|new <url>|close [<n>]|rename <n> <title>]\n",
+            "tab: unknown verb; say list, next, prev, new, close, rename or a tab number\nusage: tab [list|<n>|next|prev|new [<url>]|close [<n>]|rename <n> <title>]\n",
         ),
         (&["tab", "list", "x"], Usage, "", &usage(TAB)),
         (&["root"], Done, "", ""),
@@ -393,6 +426,29 @@ fn every_builtin_answers_each_argument_shape_with_one_status_and_text() {
             "",
             &usage("right-click [menu|program]"),
         ),
+        (&["new-tabs"], Done, "new-tabs: page\n", ""),
+        (&["new-tabs", "default"], Done, "new-tabs: default\n", ""),
+        (
+            &["new-tabs", "both"],
+            Usage,
+            "",
+            &usage("new-tabs [page|default]"),
+        ),
+        (&["recent"], Done, "recent: on (2 kept)\n", ""),
+        (&["recent", "clear"], Done, "recent: on (0 kept)\n", ""),
+        (&["recent", "off"], Done, "recent: off\n", ""),
+        (
+            &["recent", "list"],
+            Usage,
+            "",
+            &usage("recent [on|off|clear]"),
+        ),
+        // Off at first, and asking for it does not switch it.
+        (&["frames"], Done, "frames: off\n", ""),
+        (&["frames", "on"], Done, "frames: on\n", ""),
+        (&["frames", "off"], Done, "frames: off\n", ""),
+        (&["frames", "60"], Usage, "", &usage("frames [on|off]")),
+        (&["tab", "new"], Done, "", ""),
         (&["console"], Done, "", ""),
         (&["console", "1"], Usage, "", &usage("console")),
         (&["tab", "new", "shell://"], Done, "", ""),
@@ -506,8 +562,8 @@ fn help_for_an_unknown_command_lists_the_valid_ones_without_echoing_controls() {
     assert_eq!(status, Status::Usage);
     assert_eq!(
         out.stderr,
-        "help: no such command: zap\u{fffd}; commands: backend, console, help, mystify, opacity, open, \
-         overlay, profile, right-click, root, row, scene, scheme, tab, times, title, version\n"
+        "help: no such command: zap\u{fffd}; commands: backend, console, frames, help, mystify, new-tabs, opacity, \
+         open, overlay, profile, recent, right-click, root, row, scene, scheme, tab, times, title, version\n"
     );
 }
 
@@ -552,13 +608,14 @@ fn the_console_is_listed_as_0_before_the_tabs_and_is_gone_to_by_number_and_name(
     let close = run_in(&registry, &mut ctx, &["tab", "close", "0"]).0;
     assert_eq!(close, Status::Refused);
     assert!(ctx.requests.is_empty());
-    for words in [&["tab", "0"][..], &["console"], &["root"]] {
+    for words in [&["tab", "0"][..], &["console"], &["root"], &["tab", "new"]] {
         assert_eq!(run_in(&registry, &mut ctx, words).0, Status::Done);
     }
     let expected = [
         TabRequest::Select(xiu_command::CONSOLE),
         TabRequest::Console,
         TabRequest::Root,
+        TabRequest::New,
     ];
     assert_eq!(ctx.requests, expected);
 }
